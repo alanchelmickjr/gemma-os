@@ -124,9 +124,46 @@ Published into the live frame bus before every `Gemma-4-26B-A4B-it` invocation:
 }
 ```
 
+### 4.1 Anti-Salience-Inflation Clamping & Frame Budget
+To guarantee the graph never degrades into flat-RAG hoarding:
+1. **Hard Anchor Requirement:** Let $H(v) \in \{0, 1\}$ indicate whether at least one deterministic anchor fired (operator correction $U_{\text{corr}} > 0$, non-zero exit/fault $C_{\text{conseq}} > 0$, open-loop commitment $L_{\text{loop}} > 0$, or explicit rule touch $R_{\text{rule}} > 0$). Whenever $H(v) = 0$, initial salience is clamped at the gate:
+   $$S_0(v) \leftarrow \min\!\bigl(S_0(v),\; \text{SALIENCE\_LLM\_SUBJECTIVE\_CAP}\bigr)$$
+2. **Hard Slot Eviction:** `causal_recalls` is capped at `ATTENTION_FRAME_MAX_RECALL_SLOTS`, `enforced_rules` at `ATTENTION_FRAME_MAX_RULES`, and serialized frame size at `ATTENTION_FRAME_MAX_TOKENS`.
+
 ---
 
-## 5. Embedded SQLite WAL Graph Schema (DDL)
+## 5. `SubagentWorkOrder` Wire Contract (Desktop Gemma $\rightarrow$ Stateless Frontier Subagent)
+
+When Desktop Gemma delegates code generation, testing, or design-harness verification to an external frontier subagent, raw chat pass-through is prohibited. The boundary gate requires a signed/validated `SubagentWorkOrder`:
+
+```json
+{
+  "work_order_id": "wo_20261225_000019",
+  "issued_by_frame_id": "af_20261225_001042",
+  "objective": "Implement SQLite WAL salience graph store matching docs/MEMORY_GRAPH_SPEC.md Section 6 DDL.",
+  "git_branch_required": "feat/salience-graph-store",
+  "write_lease": {
+    "granted": true,
+    "allowed_paths": ["src/desktop_gemma/memory/", "tests/memory/"],
+    "forbidden_paths": ["/dev/mmcblk0p1", "/tmp", ".env"]
+  },
+  "enforced_rules": [
+    "No hardcoded time constants or magic numbers; read all thresholds from typed config.",
+    "TMPDIR and test outputs must stay under DESKTOP_GEMMA_TMP_DIR on verified SSD."
+  ],
+  "acceptance_gate": {
+    "verify_git_diff_scope": true,
+    "required_commands": ["pytest -q tests/memory/"],
+    "reject_unsolicited_files": true
+  }
+}
+```
+
+Any subagent response touching paths outside `write_lease.allowed_paths`, pushing to `main`, introducing magic constants, or failing `acceptance_gate` is deterministically rejected before merge.
+
+---
+
+## 6. Embedded SQLite WAL Graph Schema (DDL)
 
 ```sql
 PRAGMA journal_mode = WAL;

@@ -70,15 +70,33 @@ On unified-memory edge workstations (e.g., AGX Xavier's single `136.5 GB/s` LPDD
 
 ---
 
-## 5. Bidirectional Frontier Symbiosis (Subagents Out, Design Harness In)
+## 5. Inverted Hierarchy & Bidirectional Frontier Symbiosis
 
-Desktop Gemma does **not** try to out-type frontier cloud models at raw boilerplate generation, nor do stateless frontier models replace 24/7 local memory. Instead, the relationship runs in **both directions**:
+### 5.1 Why the Industry Hierarchy Is Inverted
+Standard agent stacks place a **stateless cloud LLM** at the top as "orchestrator" and bolt on a markdown file or vector store underneath. Because an amnesiac cannot direct continuity, every new session restarts from zero and drifts within minutes.
 
-1. **Outbound — Frontier Models as Stateless Subagents to Desktop Gemma:**
-   * Desktop Gemma (`26B-A4B` + `E4B`) holds continuous 24/7 state: operator rules, architectural intent, open loops, causal failure history, and live hardware/repo proprioception.
-   * When implementation or deep multi-file code surgery is needed, Desktop Gemma acts as the **Persistent Engineering Director**—compiling a tight, memory-grounded task brief + rule harness, dispatching stateless frontier coding subagents (Gemini, Claude, Codex) to write the code, and auditing their diffs/test results against the local salience graph before acceptance.
-2. **Inbound — Frontier Models as Design Harnesses, Auditors & Teachers to Desktop Gemma:**
-   * Frontier models design and stress-test Desktop Gemma's tool contracts, evaluation harnesses, and schema invariants.
-   * During periodic consolidation reviews, frontier teachers audit high-salience episodic traces, resolve subtle ML/architectural blind spots, and distill verified trajectories into clean SFT/LoRA training sets—steadily raising Desktop Gemma's local comprehension without bloating runtime compute.
+Desktop Gemma flips that hierarchy right-side up:
+* **Center of Gravity = Local, Stateful, Embodied Pair (`E4B` Steward + `26B-A4B` Executive):** Lives 24/7 with the operator, owning rules, open loops, causal failure history, and live machine/repo proprioception.
+* **Frontier Cloud Models = Stateless Muscle Outbound & Mentors Inbound:**
+  1. **Outbound (Subagents to Gemma):** Desktop Gemma acts as the **Persistent Engineering Director**—compiling a bounded work order + rule harness, hiring stateless frontier coding subagents (Gemini, Claude, Codex) for heavy multi-file implementation, and gating their returned diffs/test outputs against the local graph before acceptance.
+  2. **Inbound (Design Harnesses & Teachers to Gemma):** Frontier models build and stress-test Desktop Gemma's evaluation harnesses/schemas, audit the causal graph during consolidation for ML/architectural blind spots, and distill verified trajectories into SFT/LoRA training sets.
 
-See [MEMORY_GRAPH_SPEC.md](MEMORY_GRAPH_SPEC.md) for the exact salience equations, decay dynamics, `AttentionFrame` wire schema, and SQLite graph DDL.
+---
+
+## 6. Hard Anti-Drift Invariants (Context-Proofing Gates)
+
+To prevent any future session, contributor, or subagent from eroding this architecture back into noisy RAG or uncontrolled agent sprawl, two invariants are enforced in code at the runtime gate:
+
+### Invariant I — Anti-Salience-Inflation Gate
+* **Failure Mode:** Left to unconstrained LLM scoring ("vibes"), small models grade nearly every turn `~0.85` important. Within weeks, the graph bloats back into flat-RAG hoarding.
+* **Deterministic Enforcement:**
+  1. **Subjective Ceiling (`SALIENCE_LLM_SUBJECTIVE_CAP`):** Unanchored LLM importance estimates are hard-capped (default `0.45`). Crossing into high-salience/lock territory requires **deterministic anchors**: explicit operator correction, non-zero exit code / hardware-state fault, active rule touch, or an explicit open-loop commitment.
+  2. **Strict `AttentionFrame` Slot & Token Budget:** Each pre-turn frame enforces hard ceilings (`ATTENTION_FRAME_MAX_RECALL_SLOTS`, `ATTENTION_FRAME_MAX_RULES`, `ATTENTION_FRAME_MAX_TOKENS`), forcing competitive eviction of lower-ranked memories rather than unbounded context growth.
+
+### Invariant II — Gated Subagent Work-Order Contract
+* **Failure Mode:** Passing loose chat prose to a frontier coding subagent invites scope creep—"helpful" unrequested refactors, touched unrelated files, and violated local storage/branch rules.
+* **Deterministic Enforcement (`SUBAGENT_REQUIRE_WORK_ORDER_CONTRACT=true`):**
+  1. Desktop Gemma **never** forwards raw chat transcripts or open-ended write access to a subagent. It emits a typed `SubagentWorkOrder` specifying `allowed_paths`, `forbidden_paths`, `enforced_rules`, `write_lease`, and `acceptance_checks`.
+  2. **Return Gate (`SUBAGENT_VERIFY_DIFF_AT_GATE=true`):** Every diff or artifact returned by a subagent is validated deterministically against `allowed_paths`, storage boundaries, branch rules, and acceptance checks *before* landing; out-of-scope edits are rejected automatically at the gate.
+
+See [MEMORY_GRAPH_SPEC.md](MEMORY_GRAPH_SPEC.md) for the exact salience calibration formula, `AttentionFrame` & `SubagentWorkOrder` wire schemas, and SQLite graph DDL.
