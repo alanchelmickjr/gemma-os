@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "desktop-gemma"
+version = "0.1.0"
+description = "Cooperative dual-Gemma-4 ML & code architecture assistant with proprioceptive salience-weighted temporal graph memory."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.8"
+authors = [
+  { name = "Alan Chelmick Jr." }
+]
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]

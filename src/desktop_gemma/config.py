@@ -1,0 +1,212 @@
+"""Typed environment configuration for Desktop Gemma.
+
+Rule: ZERO magic numbers or hardcoded timeouts in engine logic; every threshold,
+weight, window, and boundary flag resolves through DesktopGemmaConfig.
+"""
+
+import os
+from dataclasses import dataclass
+from typing import Dict, Optional
+
+
+def _parse_bool(val: str) -> bool:
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _load_dotenv_dict(dotenv_path: Optional[str]) -> Dict[str, str]:
+    values: Dict[str, str] = {}
+    if not dotenv_path or not os.path.isfile(dotenv_path):
+        return values
+    with open(dotenv_path, "r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            # Expand ${VAR} references against already-parsed values + os.environ
+            for prev_k, prev_v in list(values.items()):
+                val = val.replace("${" + prev_k + "}", prev_v)
+            val = os.path.expandvars(val)
+            values[key] = val
+    return values
+
+
+@dataclass(frozen=True)
+class DesktopGemmaConfig:
+    # Storage & workspace paths
+    storage_root: str
+    data_dir: str
+    log_dir: str
+    tmp_dir: str
+    memory_graph_db_path: str
+    lora_dataset_export_dir: str
+
+    # Runtime binaries & dual-model endpoints
+    llama_server_bin: str
+    llama_cli_bin: str
+    executive_model_gguf: str
+    executive_mmproj_gguf: str
+    executive_host: str
+    executive_port: int
+    executive_ctx_tokens: int
+    executive_gpu_layers: int
+    executive_kv_cache_type: str
+
+    steward_model_gguf: str
+    steward_mmproj_gguf: str
+    steward_host: str
+    steward_port: int
+    steward_ctx_tokens: int
+    steward_gpu_layers: int
+    steward_kv_cache_type: str
+
+    # GPU heartbeat & network timeouts
+    gpu_arbitration_enabled: bool
+    steward_preturn_budget_ms: int
+    idle_consolidation_quiet_seconds: float
+    http_request_timeout_seconds: float
+    healthcheck_interval_seconds: float
+
+    # Salience weights
+    salience_weight_prediction_error: float
+    salience_weight_consequence: float
+    salience_weight_user_correction: float
+    salience_weight_commitment_loop: float
+    salience_weight_rule_touch: float
+
+    # Temporal decay & recall dynamics
+    working_window_seconds: float
+    episodic_window_seconds: float
+    base_decay_half_life_hours: float
+    low_salience_prune_threshold: float
+    high_salience_lock_threshold: float
+    recall_reinforcement_alpha: float
+    proprioceptive_match_beta: float
+
+    # Anti-salience-inflation & frame capacity budgets
+    salience_llm_subjective_cap: float
+    attention_frame_max_recall_slots: int
+    attention_frame_max_rules: int
+    attention_frame_max_tokens: int
+
+    # Deterministic boundary gates
+    architect_read_only_default: bool
+    block_main_branch_push: bool
+    enforce_storage_boundary: bool
+    subagent_require_work_order_contract: bool
+    subagent_verify_diff_at_gate: bool
+
+    def validate(self) -> None:
+        weight_sum = (
+            self.salience_weight_prediction_error
+            + self.salience_weight_consequence
+            + self.salience_weight_user_correction
+            + self.salience_weight_commitment_loop
+            + self.salience_weight_rule_touch
+        )
+        if abs(weight_sum - 1.0) > 1e-5:
+            raise ValueError(
+                f"Salience weights must sum to 1.0; got {weight_sum:.6f}"
+            )
+        if not (0.0 < self.salience_llm_subjective_cap < self.high_salience_lock_threshold <= 1.0):
+            raise ValueError(
+                "Expected 0 < SALIENCE_LLM_SUBJECTIVE_CAP < HIGH_SALIENCE_LOCK_THRESHOLD <= 1.0"
+            )
+        if self.base_decay_half_life_hours <= 0.0:
+            raise ValueError("BASE_DECAY_HALF_LIFE_HOURS must be positive")
+        if self.attention_frame_max_recall_slots < 1 or self.attention_frame_max_rules < 1:
+            raise ValueError("AttentionFrame slot limits must be >= 1")
+
+    @classmethod
+    def from_env(cls, dotenv_path: Optional[str] = None) -> "DesktopGemmaConfig":
+        file_vars = _load_dotenv_dict(dotenv_path)
+
+        def get_str(key: str, default: str) -> str:
+            if key in os.environ:
+                return os.environ[key]
+            return file_vars.get(key, default)
+
+        storage_root = get_str(
+            "DESKTOP_GEMMA_STORAGE_ROOT",
+            "/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f",
+        )
+        data_dir = get_str("DESKTOP_GEMMA_DATA_DIR", os.path.join(storage_root, "desktop-gemma", "data"))
+        log_dir = get_str("DESKTOP_GEMMA_LOG_DIR", os.path.join(storage_root, "desktop-gemma", "logs"))
+        tmp_dir = get_str("DESKTOP_GEMMA_TMP_DIR", os.path.join(storage_root, "dexter-work-20260912", "tmp"))
+
+        cfg = cls(
+            storage_root=storage_root,
+            data_dir=data_dir,
+            log_dir=log_dir,
+            tmp_dir=tmp_dir,
+            memory_graph_db_path=get_str(
+                "MEMORY_GRAPH_DB_PATH", os.path.join(data_dir, "memorable_graph.sqlite3")
+            ),
+            lora_dataset_export_dir=get_str(
+                "LORA_DATASET_EXPORT_DIR", os.path.join(data_dir, "consolidation_jsonl")
+            ),
+            llama_server_bin=get_str(
+                "LLAMA_SERVER_BIN", os.path.join(storage_root, "runtime", "llama-sm72", "bin", "llama-server")
+            ),
+            llama_cli_bin=get_str(
+                "LLAMA_CLI_BIN", os.path.join(storage_root, "runtime", "llama-sm72", "bin", "llama-cli")
+            ),
+            executive_model_gguf=get_str(
+                "EXECUTIVE_MODEL_GGUF",
+                os.path.join(storage_root, "models", "gemma-4-26b-a4b-it", "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf"),
+            ),
+            executive_mmproj_gguf=get_str(
+                "EXECUTIVE_MMPROJ_GGUF",
+                os.path.join(storage_root, "models", "gemma-4-26b-a4b-it", "mmproj-F16.gguf"),
+            ),
+            executive_host=get_str("EXECUTIVE_HOST", "127.0.0.1"),
+            executive_port=int(get_str("EXECUTIVE_PORT", "8090")),
+            executive_ctx_tokens=int(get_str("EXECUTIVE_CTX_TOKENS", "32768")),
+            executive_gpu_layers=int(get_str("EXECUTIVE_GPU_LAYERS", "99")),
+            executive_kv_cache_type=get_str("EXECUTIVE_KV_CACHE_TYPE", "q8_0"),
+            steward_model_gguf=get_str(
+                "STEWARD_MODEL_GGUF",
+                os.path.join(storage_root, "models", "gemma-4-e4b-it", "gemma-4-E4B-it-Q4_K_M.gguf"),
+            ),
+            steward_mmproj_gguf=get_str(
+                "STEWARD_MMPROJ_GGUF",
+                os.path.join(storage_root, "models", "gemma-4-e4b-it", "mmproj-F16.gguf"),
+            ),
+            steward_host=get_str("STEWARD_HOST", "127.0.0.1"),
+            steward_port=int(get_str("STEWARD_PORT", "8091")),
+            steward_ctx_tokens=int(get_str("STEWARD_CTX_TOKENS", "16384")),
+            steward_gpu_layers=int(get_str("STEWARD_GPU_LAYERS", "99")),
+            steward_kv_cache_type=get_str("STEWARD_KV_CACHE_TYPE", "q8_0"),
+            gpu_arbitration_enabled=_parse_bool(get_str("GPU_ARBITRATION_ENABLED", "true")),
+            steward_preturn_budget_ms=int(get_str("STEWARD_PRETURN_BUDGET_MS", "350")),
+            idle_consolidation_quiet_seconds=float(get_str("IDLE_CONSOLIDATION_QUIET_SECONDS", "45")),
+            http_request_timeout_seconds=float(get_str("HTTP_REQUEST_TIMEOUT_SECONDS", "120")),
+            healthcheck_interval_seconds=float(get_str("HEALTHCHECK_INTERVAL_SECONDS", "15")),
+            salience_weight_prediction_error=float(get_str("SALIENCE_WEIGHT_PREDICTION_ERROR", "0.25")),
+            salience_weight_consequence=float(get_str("SALIENCE_WEIGHT_CONSEQUENCE", "0.25")),
+            salience_weight_user_correction=float(get_str("SALIENCE_WEIGHT_USER_CORRECTION", "0.25")),
+            salience_weight_commitment_loop=float(get_str("SALIENCE_WEIGHT_COMMITMENT_LOOP", "0.15")),
+            salience_weight_rule_touch=float(get_str("SALIENCE_WEIGHT_RULE_TOUCH", "0.10")),
+            working_window_seconds=float(get_str("WORKING_WINDOW_SECONDS", "1200")),
+            episodic_window_seconds=float(get_str("EPISODIC_WINDOW_SECONDS", "86400")),
+            base_decay_half_life_hours=float(get_str("BASE_DECAY_HALF_LIFE_HOURS", "72.0")),
+            low_salience_prune_threshold=float(get_str("LOW_SALIENCE_PRUNE_THRESHOLD", "0.18")),
+            high_salience_lock_threshold=float(get_str("HIGH_SALIENCE_LOCK_THRESHOLD", "0.82")),
+            recall_reinforcement_alpha=float(get_str("RECALL_REINFORCEMENT_ALPHA", "0.20")),
+            proprioceptive_match_beta=float(get_str("PROPRIOCEPTIVE_MATCH_BETA", "0.35")),
+            salience_llm_subjective_cap=float(get_str("SALIENCE_LLM_SUBJECTIVE_CAP", "0.45")),
+            attention_frame_max_recall_slots=int(get_str("ATTENTION_FRAME_MAX_RECALL_SLOTS", "6")),
+            attention_frame_max_rules=int(get_str("ATTENTION_FRAME_MAX_RULES", "5")),
+            attention_frame_max_tokens=int(get_str("ATTENTION_FRAME_MAX_TOKENS", "1536")),
+            architect_read_only_default=_parse_bool(get_str("ARCHITECT_READ_ONLY_DEFAULT", "true")),
+            block_main_branch_push=_parse_bool(get_str("BLOCK_MAIN_BRANCH_PUSH", "true")),
+            enforce_storage_boundary=_parse_bool(get_str("ENFORCE_STORAGE_BOUNDARY", "true")),
+            subagent_require_work_order_contract=_parse_bool(
+                get_str("SUBAGENT_REQUIRE_WORK_ORDER_CONTRACT", "true")
+            ),
+            subagent_verify_diff_at_gate=_parse_bool(get_str("SUBAGENT_VERIFY_DIFF_AT_GATE", "true")),
+        )
+        cfg.validate()
+        return cfg

@@ -1,0 +1,727 @@
+"""Embedded SQLite WAL Salience-Weighted Temporal & Proprioceptive Memory Graph.
+
+Implements docs/MEMORY_GRAPH_SPEC.md:
+- Proprioceptive episodic snapshots
+- Salience-coupled decay & Invariant I anti-salience-inflation clamping
+- Cooperative belief revision via SUPERSEDES edges ('changing its mind' cleanly)
+- Open-loop lifecycle (decay locked at 0 until explicitly closed/superseded)
+- 1-hop causal spreading recall
+- Slot- and token-budgeted AttentionFrame assembly (<2 ms read path)
+- Idle 'sleep' consolidation: low-salience pruning + LoRA SFT JSONL export
+"""
+
+import json
+import os
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from .config import DesktopGemmaConfig
+from .gates import StorageBoundaryGate
+from .proprioception import (
+    ProprioceptiveSensor,
+    ProprioceptiveSnapshot,
+    proprioceptive_similarity,
+)
+from .salience import (
+    SalienceSignals,
+    compute_decay_lambda,
+    compute_initial_salience,
+    compute_recall_score,
+    cosine_similarity,
+    deterministic_text_embedding,
+    pack_f32,
+    retained_salience,
+    unpack_f32,
+)
+
+EmbedFn = Callable[[str], List[float]]
+
+_SCHEMA_DDL = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS proprioceptive_snapshots (
+    snapshot_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at_epoch REAL    NOT NULL,
+    repo_root        TEXT,
+    git_branch       TEXT,
+    head_sha         TEXT,
+    ram_avail_mib    INTEGER,
+    ssd_avail_mib    INTEGER,
+    last_exit_code   INTEGER,
+    payload_json     TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_nodes (
+    node_id           TEXT    PRIMARY KEY,
+    created_at_epoch  REAL    NOT NULL,
+    updated_at_epoch  REAL    NOT NULL,
+    kind              TEXT    NOT NULL CHECK (kind IN ('EPISODE','DECISION','CORRECTION','RULE','OPEN_LOOP','CONCEPT','PROCEDURAL')),
+    status            TEXT    NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','OPEN_LOOP','CLOSED_LOOP','SUPERSEDED','PRUNED')),
+    summary           TEXT    NOT NULL,
+    detail_json       TEXT,
+    salience_init     REAL    NOT NULL CHECK (salience_init >= 0.0 AND salience_init <= 1.0),
+    decay_lambda      REAL    NOT NULL CHECK (decay_lambda >= 0.0),
+    recall_count      INTEGER NOT NULL DEFAULT 0,
+    last_recall_epoch REAL,
+    snapshot_id       INTEGER REFERENCES proprioceptive_snapshots(snapshot_id),
+    embedding_f32     BLOB
+);
+
+CREATE INDEX IF NOT EXISTS idx_nodes_status_salience
+    ON memory_nodes(status, salience_init DESC, created_at_epoch DESC);
+
+CREATE TABLE IF NOT EXISTS causal_edges (
+    edge_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    src_node_id      TEXT    NOT NULL REFERENCES memory_nodes(node_id) ON DELETE CASCADE,
+    dst_node_id      TEXT    NOT NULL REFERENCES memory_nodes(node_id) ON DELETE CASCADE,
+    relation         TEXT    NOT NULL CHECK (relation IN ('CAUSED','CORRECTED','SUPERSEDES','BLOCKS','VERIFIED_BY','CO_OCCURRED_IN_STATE','DERIVED_FROM')),
+    weight           REAL    NOT NULL DEFAULT 1.0,
+    created_at_epoch REAL    NOT NULL,
+    rationale        TEXT,
+    UNIQUE(src_node_id, dst_node_id, relation)
+);
+
+CREATE INDEX IF NOT EXISTS idx_edges_src ON causal_edges(src_node_id);
+CREATE INDEX IF NOT EXISTS idx_edges_dst ON causal_edges(dst_node_id);
+
+CREATE TABLE IF NOT EXISTS attention_frames (
+    frame_id         TEXT    PRIMARY KEY,
+    created_at_epoch REAL    NOT NULL,
+    frame_json       TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS consolidation_candidates (
+    candidate_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at_epoch REAL    NOT NULL,
+    source_node_ids  TEXT    NOT NULL,
+    sft_pair_json    TEXT    NOT NULL,
+    exported_to_lora INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+def _approx_token_count(text: str) -> int:
+    # Conservative ~3.8 chars/token estimate for JSON/code token budgeting
+    return max(1, (len(text) + 3) // 4)
+
+
+@dataclass
+class RecalledMemory:
+    node_id: str
+    kind: str
+    status: str
+    summary: str
+    score: float
+    salience_init: float
+    retained_salience: float
+    linked_edges: List[str] = field(default_factory=list)
+
+
+class SalienceMemoryGraph:
+    """Embedded SQLite WAL temporal-salience causal memory graph and frame store."""
+
+    def __init__(
+        self,
+        cfg: DesktopGemmaConfig,
+        db_path: Optional[str] = None,
+        sensor: Optional[ProprioceptiveSensor] = None,
+        embed_fn: Optional[EmbedFn] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.storage_gate = StorageBoundaryGate(cfg)
+        target_db = db_path or cfg.memory_graph_db_path
+        self.storage_gate.assert_allowed_storage_path(target_db, purpose="open SQLite memory graph")
+        os.makedirs(os.path.dirname(os.path.abspath(target_db)), exist_ok=True)
+
+        self.db_path = os.path.abspath(target_db)
+        self.sensor = sensor or ProprioceptiveSensor(storage_root=cfg.storage_root)
+        self.embed_fn: EmbedFn = embed_fn or deterministic_text_embedding
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(_SCHEMA_DDL)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def _record_snapshot(self, cur: sqlite3.Cursor, snap: ProprioceptiveSnapshot) -> int:
+        cur.execute(
+            """
+            INSERT INTO proprioceptive_snapshots (
+                created_at_epoch, repo_root, git_branch, head_sha,
+                ram_avail_mib, ssd_avail_mib, last_exit_code, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                snap.created_at_epoch,
+                snap.repo_root,
+                snap.git_branch,
+                snap.head_sha,
+                snap.ram_avail_mib,
+                snap.ssd_avail_mib,
+                snap.last_exit_code,
+                snap.to_json(),
+            ),
+        )
+        return int(cur.lastrowid)
+
+    def ingest_node(
+        self,
+        *,
+        kind: str,
+        summary: str,
+        signals: SalienceSignals,
+        detail: Optional[Dict[str, Any]] = None,
+        snapshot: Optional[ProprioceptiveSnapshot] = None,
+        edges: Optional[Sequence[Tuple[str, str, float, Optional[str]]]] = None,
+        node_id: Optional[str] = None,
+        now_epoch: Optional[float] = None,
+    ) -> str:
+        """Ingests a memory node, computes clamped salience & coupled decay, and links edges.
+
+        `edges` items: (relation, target_node_id, weight, rationale) from new_node -> target_node_id.
+        """
+        ts = now_epoch if now_epoch is not None else time.time()
+        nid = node_id or f"mem_{uuid.uuid4().hex[:12]}"
+        status = "OPEN_LOOP" if kind == "OPEN_LOOP" else "ACTIVE"
+
+        salience_init = compute_initial_salience(signals, self.cfg)
+        decay_lambda = compute_decay_lambda(salience_init, kind, status, self.cfg)
+        snap = snapshot or self.sensor.capture(now_epoch=ts)
+        emb_blob = pack_f32(self.embed_fn(summary))
+        detail_json = json.dumps(detail, sort_keys=True) if detail is not None else None
+
+        with self._conn:
+            cur = self._conn.cursor()
+            snap_id = self._record_snapshot(cur, snap)
+            cur.execute(
+                """
+                INSERT INTO memory_nodes (
+                    node_id, created_at_epoch, updated_at_epoch, kind, status,
+                    summary, detail_json, salience_init, decay_lambda,
+                    recall_count, last_recall_epoch, snapshot_id, embedding_f32
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+                """,
+                (
+                    nid,
+                    ts,
+                    ts,
+                    kind,
+                    status,
+                    summary.strip(),
+                    detail_json,
+                    salience_init,
+                    decay_lambda,
+                    snap_id,
+                    emb_blob,
+                ),
+            )
+            for rel, dst_id, weight, rationale in edges or ():
+                cur.execute(
+                    """
+                    INSERT OR REPLACE INTO causal_edges (
+                        src_node_id, dst_node_id, relation, weight, created_at_epoch, rationale
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (nid, dst_id, rel, float(weight), ts, rationale),
+                )
+        return nid
+
+    def add_rule(
+        self,
+        rule_id: str,
+        rule_summary: str,
+        now_epoch: Optional[float] = None,
+    ) -> str:
+        """Registers or updates a hard standing rule (lambda = 0, never decays)."""
+        signals = SalienceSignals(
+            prediction_error=1.0,
+            consequence=1.0,
+            user_correction=1.0,
+            commitment_loop=1.0,
+            rule_touch=1.0,
+        )
+        return self.ingest_node(
+            kind="RULE",
+            summary=rule_summary,
+            signals=signals,
+            node_id=rule_id,
+            now_epoch=now_epoch,
+        )
+
+    def supersede_node(
+        self,
+        *,
+        old_node_id: str,
+        new_summary: str,
+        rationale: str,
+        signals: Optional[SalienceSignals] = None,
+        kind: Optional[str] = None,
+        snapshot: Optional[ProprioceptiveSnapshot] = None,
+        new_node_id: Optional[str] = None,
+        now_epoch: Optional[float] = None,
+    ) -> str:
+        """Cooperatively 'changes its mind': retires old_node_id and links SUPERSEDES."""
+        ts = now_epoch if now_epoch is not None else time.time()
+        row = self._conn.execute(
+            "SELECT kind, status FROM memory_nodes WHERE node_id = ?",
+            (old_node_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Cannot supersede unknown node '{old_node_id}'")
+
+        target_kind = kind or str(row["kind"])
+        eff_signals = signals or SalienceSignals(
+            prediction_error=0.8,
+            consequence=0.8,
+            user_correction=1.0,
+            rule_touch=0.5,
+        )
+        nid = new_node_id or f"mem_{uuid.uuid4().hex[:12]}"
+        status = "OPEN_LOOP" if target_kind == "OPEN_LOOP" else "ACTIVE"
+        salience_init = compute_initial_salience(eff_signals, self.cfg)
+        decay_lambda = compute_decay_lambda(salience_init, target_kind, status, self.cfg)
+        snap = snapshot or self.sensor.capture(now_epoch=ts)
+        emb_blob = pack_f32(self.embed_fn(new_summary))
+
+        with self._conn:
+            cur = self._conn.cursor()
+            snap_id = self._record_snapshot(cur, snap)
+            cur.execute(
+                """
+                INSERT INTO memory_nodes (
+                    node_id, created_at_epoch, updated_at_epoch, kind, status,
+                    summary, detail_json, salience_init, decay_lambda,
+                    recall_count, last_recall_epoch, snapshot_id, embedding_f32
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+                """,
+                (
+                    nid,
+                    ts,
+                    ts,
+                    target_kind,
+                    status,
+                    new_summary.strip(),
+                    json.dumps({"supersedes": old_node_id, "rationale": rationale}),
+                    salience_init,
+                    decay_lambda,
+                    snap_id,
+                    emb_blob,
+                ),
+            )
+            cur.execute(
+                "UPDATE memory_nodes SET status = 'SUPERSEDED', updated_at_epoch = ? WHERE node_id = ?",
+                (ts, old_node_id),
+            )
+            cur.execute(
+                """
+                INSERT OR REPLACE INTO causal_edges (
+                    src_node_id, dst_node_id, relation, weight, created_at_epoch, rationale
+                ) VALUES (?, ?, 'SUPERSEDES', 1.0, ?, ?)
+                """,
+                (nid, old_node_id, ts, rationale),
+            )
+        return nid
+
+    def close_open_loop(
+        self,
+        loop_node_id: str,
+        resolution_summary: Optional[str] = None,
+        now_epoch: Optional[float] = None,
+    ) -> None:
+        ts = now_epoch if now_epoch is not None else time.time()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE memory_nodes SET status = 'CLOSED_LOOP', updated_at_epoch = ? WHERE node_id = ?",
+                (ts, loop_node_id),
+            )
+        if resolution_summary:
+            self.ingest_node(
+                kind="DECISION",
+                summary=resolution_summary,
+                signals=SalienceSignals(consequence=0.8, commitment_loop=0.9),
+                edges=[("VERIFIED_BY", loop_node_id, 1.0, "Closed open loop")],
+                now_epoch=ts,
+            )
+
+    def explain_belief_lineage(self, node_id: str) -> List[Dict[str, Any]]:
+        """Traces backward along SUPERSEDES edges to explain what changed and why."""
+        lineage: List[Dict[str, Any]] = []
+        current_id: Optional[str] = node_id
+        visited = set()
+        while current_id and current_id not in visited:
+            visited.add(current_id)
+            node_row = self._conn.execute(
+                "SELECT node_id, kind, status, summary, created_at_epoch FROM memory_nodes WHERE node_id = ?",
+                (current_id,),
+            ).fetchone()
+            if node_row is None:
+                break
+            edge_row = self._conn.execute(
+                """
+                SELECT dst_node_id, rationale FROM causal_edges
+                WHERE src_node_id = ? AND relation = 'SUPERSEDES'
+                LIMIT 1
+                """,
+                (current_id,),
+            ).fetchone()
+            lineage.append(
+                {
+                    "node_id": node_row["node_id"],
+                    "kind": node_row["kind"],
+                    "status": node_row["status"],
+                    "summary": node_row["summary"],
+                    "created_at_epoch": node_row["created_at_epoch"],
+                    "superseded_node_id": edge_row["dst_node_id"] if edge_row else None,
+                    "rationale": edge_row["rationale"] if edge_row else None,
+                }
+            )
+            current_id = str(edge_row["dst_node_id"]) if edge_row else None
+        return lineage
+
+    def _linked_edge_descriptions(self, node_id: str) -> Tuple[List[str], List[Tuple[str, float]]]:
+        """Returns human-readable 1-hop edge summaries + active neighbor IDs for spreading."""
+        descriptions: List[str] = []
+        active_neighbors: List[Tuple[str, float]] = []
+
+        out_rows = self._conn.execute(
+            """
+            SELECT e.relation, e.dst_node_id, e.weight, e.rationale,
+                   n.summary AS dst_summary, n.status AS dst_status
+            FROM causal_edges e
+            JOIN memory_nodes n ON n.node_id = e.dst_node_id
+            WHERE e.src_node_id = ?
+            """,
+            (node_id,),
+        ).fetchall()
+        for r in out_rows:
+            why = f" ({r['rationale']})" if r["rationale"] else ""
+            descriptions.append(f"{r['relation']} -> {r['dst_node_id']}: {r['dst_summary'][:80]}{why}")
+            if r["dst_status"] in ("ACTIVE", "OPEN_LOOP") and r["relation"] != "SUPERSEDES":
+                active_neighbors.append((str(r["dst_node_id"]), float(r["weight"])))
+
+        in_rows = self._conn.execute(
+            """
+            SELECT e.relation, e.src_node_id, e.weight, e.rationale,
+                   n.summary AS src_summary, n.status AS src_status
+            FROM causal_edges e
+            JOIN memory_nodes n ON n.node_id = e.src_node_id
+            WHERE e.dst_node_id = ?
+            """,
+            (node_id,),
+        ).fetchall()
+        for r in in_rows:
+            if r["src_status"] in ("ACTIVE", "OPEN_LOOP"):
+                descriptions.append(f"<- {r['relation']} {r['src_node_id']}: {r['src_summary'][:80]}")
+                active_neighbors.append((str(r["src_node_id"]), float(r["weight"])))
+
+        return descriptions, active_neighbors
+
+    def recall(
+        self,
+        query: str,
+        *,
+        current_snapshot: Optional[ProprioceptiveSnapshot] = None,
+        max_slots: Optional[int] = None,
+        now_epoch: Optional[float] = None,
+        record_reinforcement: bool = True,
+    ) -> List[RecalledMemory]:
+        """Ranks active non-rule memories by decayed salience, query match, proprioception, and 1-hop graph links."""
+        ts = now_epoch if now_epoch is not None else time.time()
+        limit = max_slots if max_slots is not None else self.cfg.attention_frame_max_recall_slots
+        snap_now = current_snapshot or self.sensor.capture(now_epoch=ts)
+        q_vec = self.embed_fn(query)
+
+        rows = self._conn.execute(
+            """
+            SELECT n.*, s.payload_json AS snap_json
+            FROM memory_nodes n
+            LEFT JOIN proprioceptive_snapshots s ON s.snapshot_id = n.snapshot_id
+            WHERE n.status IN ('ACTIVE', 'OPEN_LOOP') AND n.kind != 'RULE'
+            """
+        ).fetchall()
+
+        base_scores: Dict[str, float] = {}
+        node_rows: Dict[str, sqlite3.Row] = {}
+        retained_map: Dict[str, float] = {}
+
+        for row in rows:
+            nid = str(row["node_id"])
+            node_rows[nid] = row
+            elapsed = max(0.0, ts - float(row["created_at_epoch"]))
+            past_snap = (
+                ProprioceptiveSnapshot.from_json(row["snap_json"])
+                if row["snap_json"]
+                else None
+            )
+            p_sim = proprioceptive_similarity(past_snap, snap_now)
+            n_vec = unpack_f32(row["embedding_f32"])
+            sem_cos = cosine_similarity(q_vec, n_vec)
+            ret_sal = retained_salience(
+                float(row["salience_init"]), float(row["decay_lambda"]), elapsed
+            )
+            retained_map[nid] = ret_sal
+            base_scores[nid] = compute_recall_score(
+                is_active=True,
+                salience_init=float(row["salience_init"]),
+                decay_lambda_per_hour=float(row["decay_lambda"]),
+                elapsed_seconds=elapsed,
+                recall_count=int(row["recall_count"]),
+                semantic_cosine=sem_cos,
+                proprio_match=p_sim,
+                cfg=self.cfg,
+            )
+
+        # 1-hop causal spreading boost from top seed candidates
+        final_scores = dict(base_scores)
+        edge_desc_cache: Dict[str, List[str]] = {}
+        top_seeds = sorted(base_scores.items(), key=lambda kv: kv[1], reverse=True)[: limit * 2]
+        for seed_id, seed_score in top_seeds:
+            descs, neighbors = self._linked_edge_descriptions(seed_id)
+            edge_desc_cache[seed_id] = descs
+            for nbr_id, edge_w in neighbors:
+                if nbr_id in final_scores:
+                    final_scores[nbr_id] += 0.20 * seed_score * min(1.0, max(0.0, edge_w))
+
+        ranked_ids = [
+            nid
+            for nid, sc in sorted(final_scores.items(), key=lambda kv: kv[1], reverse=True)
+            if sc > 0.0
+        ][:limit]
+
+        results: List[RecalledMemory] = []
+        for nid in ranked_ids:
+            r = node_rows[nid]
+            descs = edge_desc_cache.get(nid)
+            if descs is None:
+                descs, _ = self._linked_edge_descriptions(nid)
+            results.append(
+                RecalledMemory(
+                    node_id=nid,
+                    kind=str(r["kind"]),
+                    status=str(r["status"]),
+                    summary=str(r["summary"]),
+                    score=round(final_scores[nid], 5),
+                    salience_init=round(float(r["salience_init"]), 4),
+                    retained_salience=round(retained_map[nid], 4),
+                    linked_edges=descs,
+                )
+            )
+
+        if record_reinforcement and ranked_ids:
+            with self._conn:
+                for nid in ranked_ids:
+                    self._conn.execute(
+                        """
+                        UPDATE memory_nodes
+                        SET recall_count = recall_count + 1,
+                            last_recall_epoch = ?,
+                            updated_at_epoch = ?
+                        WHERE node_id = ?
+                        """,
+                        (ts, ts, nid),
+                    )
+        return results
+
+    def list_active_rules(self, max_rules: Optional[int] = None) -> List[Dict[str, Any]]:
+        limit = max_rules if max_rules is not None else self.cfg.attention_frame_max_rules
+        rows = self._conn.execute(
+            """
+            SELECT node_id, summary, salience_init
+            FROM memory_nodes
+            WHERE status = 'ACTIVE' AND kind = 'RULE'
+            ORDER BY salience_init DESC, created_at_epoch ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [{"rule_id": r["node_id"], "summary": r["summary"]} for r in rows]
+
+    def list_open_loops(self) -> List[Dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT node_id, summary, created_at_epoch
+            FROM memory_nodes
+            WHERE status = 'OPEN_LOOP'
+            ORDER BY salience_init DESC, created_at_epoch ASC
+            """
+        ).fetchall()
+        return [{"loop_id": r["node_id"], "summary": r["summary"]} for r in rows]
+
+    def build_attention_frame(
+        self,
+        *,
+        query: str,
+        scene_summary: str,
+        snapshot: Optional[ProprioceptiveSnapshot] = None,
+        write_lease_active: bool = False,
+        now_epoch: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Constructs, token-budgets, and persists the pre-turn AttentionFrame."""
+        ts = now_epoch if now_epoch is not None else time.time()
+        snap = snapshot or self.sensor.capture(now_epoch=ts)
+        frame_id = f"af_{int(ts)}_{uuid.uuid4().hex[:8]}"
+
+        rules = self.list_active_rules(max_rules=self.cfg.attention_frame_max_rules)
+        open_loops = self.list_open_loops()
+        recalls = self.recall(
+            query,
+            current_snapshot=snap,
+            max_slots=self.cfg.attention_frame_max_recall_slots,
+            now_epoch=ts,
+        )
+
+        mode = (
+            "WRITE_LEASE_GRANTED"
+            if write_lease_active
+            else ("ARCHITECT_READ_ONLY" if self.cfg.architect_read_only_default else "STANDARD")
+        )
+
+        recall_dicts = [
+            {
+                "node_id": rc.node_id,
+                "kind": rc.kind,
+                "score": rc.score,
+                "salience": rc.retained_salience,
+                "summary": rc.summary,
+                "linked_edges": rc.linked_edges,
+            }
+            for rc in recalls
+        ]
+
+        frame: Dict[str, Any] = {
+            "frame_id": frame_id,
+            "created_at_epoch": ts,
+            "mode": mode,
+            "scene_summary": scene_summary.strip(),
+            "proprioception": {
+                "repo_root": snap.repo_root,
+                "git_branch": snap.git_branch,
+                "head_sha": snap.head_sha,
+                "dirty_file_count": snap.dirty_file_count,
+                "ram_avail_mib": snap.ram_avail_mib,
+                "ssd_avail_mib": snap.ssd_avail_mib,
+                "emmc_avail_mib": snap.emmc_avail_mib,
+                "max_thermal_c": snap.max_thermal_c,
+                "last_exit_code": snap.last_exit_code,
+                "write_lease_active": write_lease_active,
+            },
+            "enforced_rules": [f"{r['rule_id']}: {r['summary']}" for r in rules],
+            "open_loops": open_loops,
+            "causal_recalls": recall_dicts,
+        }
+
+        # Enforce hard ATTENTION_FRAME_MAX_TOKENS ceiling by evicting lowest-ranked recalls first
+        while (
+            frame["causal_recalls"]
+            and _approx_token_count(json.dumps(frame)) > self.cfg.attention_frame_max_tokens
+        ):
+            frame["causal_recalls"].pop()
+
+        serialized = json.dumps(frame, sort_keys=True)
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO attention_frames (frame_id, created_at_epoch, frame_json) VALUES (?, ?, ?)",
+                (frame_id, ts, serialized),
+            )
+        return frame
+
+    def get_latest_attention_frame(self) -> Optional[Dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT frame_json FROM attention_frames ORDER BY created_at_epoch DESC LIMIT 1"
+        ).fetchone()
+        return json.loads(row["frame_json"]) if row else None
+
+    def run_consolidation_cycle(
+        self,
+        *,
+        now_epoch: Optional[float] = None,
+        export_jsonl: bool = True,
+    ) -> Dict[str, int]:
+        """Idle 'sleep' cycle: prunes decayed noise and exports verified correction traces for LoRA."""
+        ts = now_epoch if now_epoch is not None else time.time()
+        rows = self._conn.execute(
+            """
+            SELECT node_id, kind, status, summary, detail_json, salience_init, decay_lambda, created_at_epoch
+            FROM memory_nodes
+            WHERE status = 'ACTIVE' AND kind NOT IN ('RULE', 'OPEN_LOOP')
+            """
+        ).fetchall()
+
+        to_prune: List[str] = []
+        new_candidates = 0
+
+        for r in rows:
+            elapsed = max(0.0, ts - float(r["created_at_epoch"]))
+            ret = retained_salience(
+                float(r["salience_init"]), float(r["decay_lambda"]), elapsed
+            )
+            if ret < self.cfg.low_salience_prune_threshold:
+                to_prune.append(str(r["node_id"]))
+            elif r["kind"] in ("CORRECTION", "PROCEDURAL") and float(r["salience_init"]) >= self.cfg.high_salience_lock_threshold:
+                nid = str(r["node_id"])
+                exists = self._conn.execute(
+                    "SELECT 1 FROM consolidation_candidates WHERE source_node_ids = ? LIMIT 1",
+                    (nid,),
+                ).fetchone()
+                if not exists:
+                    pair_payload = json.dumps(
+                        {
+                            "node_id": nid,
+                            "kind": r["kind"],
+                            "instruction": "Apply operator behavioral/architectural correction consistently.",
+                            "lesson": r["summary"],
+                            "detail": json.loads(r["detail_json"]) if r["detail_json"] else None,
+                        },
+                        sort_keys=True,
+                    )
+                    with self._conn:
+                        self._conn.execute(
+                            """
+                            INSERT INTO consolidation_candidates (
+                                created_at_epoch, source_node_ids, sft_pair_json, exported_to_lora
+                            ) VALUES (?, ?, ?, 0)
+                            """,
+                            (ts, nid, pair_payload),
+                        )
+                    new_candidates += 1
+
+        if to_prune:
+            with self._conn:
+                for nid in to_prune:
+                    self._conn.execute(
+                        "UPDATE memory_nodes SET status = 'PRUNED', updated_at_epoch = ? WHERE node_id = ?",
+                        (ts, nid),
+                    )
+
+        exported_count = 0
+        if export_jsonl:
+            unexported = self._conn.execute(
+                "SELECT candidate_id, sft_pair_json FROM consolidation_candidates WHERE exported_to_lora = 0"
+            ).fetchall()
+            if unexported:
+                self.storage_gate.assert_allowed_storage_path(
+                    self.cfg.lora_dataset_export_dir, purpose="export LoRA consolidation JSONL"
+                )
+                os.makedirs(self.cfg.lora_dataset_export_dir, exist_ok=True)
+                out_file = os.path.join(self.cfg.lora_dataset_export_dir, "consolidated_lessons.jsonl")
+                with open(out_file, "a", encoding="utf-8") as fh:
+                    for row in unexported:
+                        fh.write(str(row["sft_pair_json"]) + "\n")
+                        exported_count += 1
+                with self._conn:
+                    for row in unexported:
+                        self._conn.execute(
+                            "UPDATE consolidation_candidates SET exported_to_lora = 1 WHERE candidate_id = ?",
+                            (int(row["candidate_id"]),),
+                        )
+
+        return {
+            "pruned_nodes": len(to_prune),
+            "queued_lora_candidates": new_candidates,
+            "exported_lora_records": exported_count,
+        }
