@@ -68,4 +68,17 @@ On unified-memory edge workstations (e.g., AGX Xavier's single `136.5 GB/s` LPDD
 | **Tier 2** | Hippocampal Episodic & Causal Graph | SQLite WAL + Vector Index + Typed Edges | Hours – Months | Time-series episodes, causal graph (`CAUSED`, `CORRECTED`, `SUPERSEDES`), salience-coupled decay |
 | **Tier 3** | Neocortical Procedural Instinct | Hot-Loaded `--lora` Adapters (50–150 MB) | Permanent | Repeated high-salience corrections & coding/ML instincts baked into weights (zero context-token cost) |
 
+---
+
+## 5. Bidirectional Frontier Symbiosis (Subagents Out, Design Harness In)
+
+Desktop Gemma does **not** try to out-type frontier cloud models at raw boilerplate generation, nor do stateless frontier models replace 24/7 local memory. Instead, the relationship runs in **both directions**:
+
+1. **Outbound — Frontier Models as Stateless Subagents to Desktop Gemma:**
+   * Desktop Gemma (`26B-A4B` + `E4B`) holds continuous 24/7 state: operator rules, architectural intent, open loops, causal failure history, and live hardware/repo proprioception.
+   * When implementation or deep multi-file code surgery is needed, Desktop Gemma acts as the **Persistent Engineering Director**—compiling a tight, memory-grounded task brief + rule harness, dispatching stateless frontier coding subagents (Gemini, Claude, Codex) to write the code, and auditing their diffs/test results against the local salience graph before acceptance.
+2. **Inbound — Frontier Models as Design Harnesses, Auditors & Teachers to Desktop Gemma:**
+   * Frontier models design and stress-test Desktop Gemma's tool contracts, evaluation harnesses, and schema invariants.
+   * During periodic consolidation reviews, frontier teachers audit high-salience episodic traces, resolve subtle ML/architectural blind spots, and distill verified trajectories into clean SFT/LoRA training sets—steadily raising Desktop Gemma's local comprehension without bloating runtime compute.
+
 See [MEMORY_GRAPH_SPEC.md](MEMORY_GRAPH_SPEC.md) for the exact salience equations, decay dynamics, `AttentionFrame` wire schema, and SQLite graph DDL.
