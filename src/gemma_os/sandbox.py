@@ -222,7 +222,12 @@ class GemmaBubblewrapSandbox:
                 argv.extend(["--ro-bind", storage_real, os.path.abspath(self.cfg.storage_root)])
 
         # Read-only non-dot entries of /home/robot (repos & docs ONLY — zero ~/.ssh, ~/.gnupg, ~/.config, etc.)
+        # Start with --tmpfs over host_home_dir so dotfiles remain hidden even if host_home_dir is under storage_root.
         if os.path.isdir(self.host_home_dir):
+            home_real = os.path.realpath(self.host_home_dir)
+            argv.extend(["--tmpfs", home_real])
+            if self.host_home_dir != home_real:
+                argv.extend(["--tmpfs", self.host_home_dir])
             for entry in sorted(os.listdir(self.host_home_dir)):
                 if entry.startswith("."):
                     continue
