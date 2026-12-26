@@ -320,8 +320,18 @@ class SteampunkDashboardAndTelemetryTest(unittest.TestCase):
 
             self.assertIn("VOICE: OFF", html)
             self.assertIn("VOICE: ON", html)
+            self.assertIn("WAKE: ON", html)
+            self.assertIn("WAKE: OFF", html)
+            self.assertIn("WAKE: GEMMA-PRIME", html)
             self.assertIn("MUTE: OFF", html)
             self.assertIn("MUTE: ON", html)
+
+            w_off = _http_post_json(f"{srv.url}/api/voice", {"action": "toggle_wake"})
+            self.assertTrue(w_off["ok"])
+            self.assertFalse(w_off["result"]["wakeword_enabled"])
+            self.assertEqual(w_off["result"]["wakeword_phrase"], "Hello Gemma-Prime")
+            w_on = _http_post_json(f"{srv.url}/api/voice", {"action": "toggle_wake"})
+            self.assertTrue(w_on["result"]["wakeword_enabled"])
 
             # Verify a dead/zombie child PID in pid_file is reaped immediately and NEVER reported as LISTENING
             import subprocess

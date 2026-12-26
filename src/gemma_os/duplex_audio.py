@@ -612,7 +612,7 @@ class InterruptibleKokoroMouth:
                     lexicon=",".join(lexicons),
                 ),
                 provider="cpu",
-                num_threads=4,
+                num_threads=6,
             ),
             max_num_sentences=1,
         )
@@ -623,11 +623,13 @@ class InterruptibleKokoroMouth:
         self.tts = sherpa_onnx.OfflineTts(tts_cfg)
         self.voice_sid = _KOKORO_VOICES.get(cfg.tts_voice_name, _KOKORO_VOICES["bf_emma"])
 
+        self._synth_lock = threading.Lock()
         self._lock = threading.Lock()
         self._barge_in = threading.Event()
         self._speaking = threading.Event()
         self._active_paplay: Optional[subprocess.Popen] = None
         self._worker: Optional[threading.Thread] = None
+        self._pcm_cache: Dict[str, bytes] = {}
 
     def is_speaking(self) -> bool:
         return self._speaking.is_set()
@@ -649,14 +651,42 @@ class InterruptibleKokoroMouth:
     def synthesize_sentence(self, sentence: str):
         import numpy as np
 
-        gen_cfg = self._sherpa.GenerationConfig()
-        gen_cfg.sid = self.voice_sid
-        gen_cfg.speed = self.cfg.tts_speed
-        codepoints = espeak_to_kokoro_codepoints(sentence, self.cfg.tts_voice_name)
-        if codepoints is not None:
-            gen_cfg.phoneme_codepoints = codepoints
-        audio = self.tts.generate(sentence, gen_cfg)
+        with self._synth_lock:
+            gen_cfg = self._sherpa.GenerationConfig()
+            gen_cfg.sid = self.voice_sid
+            gen_cfg.speed = self.cfg.tts_speed
+            codepoints = espeak_to_kokoro_codepoints(sentence, self.cfg.tts_voice_name)
+            if codepoints is not None:
+                gen_cfg.phoneme_codepoints = codepoints
+            audio = self.tts.generate(sentence, gen_cfg)
         return np.array(audio.samples, dtype=np.float32), int(audio.sample_rate)
+
+    def _synthesize_48k_pcm(self, sentence: str) -> bytes:
+        cached = self._pcm_cache.get(sentence)
+        if cached is not None:
+            return cached
+        import numpy as np
+        from scipy.signal import resample_poly
+
+        up_factor = self.cfg.audio_sample_rate_hz // self.cfg.kokoro_sample_rate_hz
+        samples, _ = self.synthesize_sentence(sentence)
+        if samples.size == 0:
+            return b""
+        samples_48k = (
+            resample_poly(samples, up_factor, 1).astype(np.float32)
+            if up_factor > 1
+            else samples
+        )
+        return (np.clip(samples_48k, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+
+    def warm_phrase_cache(self, phrases: List[str]) -> None:
+        """Pre-synthesizes short wake/standby phrases in RAM for <15 ms instant response."""
+        for phr in phrases:
+            for sent in split_sentences_for_streaming(phr):
+                if sent not in self._pcm_cache:
+                    pcm = self._synthesize_48k_pcm(sent)
+                    if pcm:
+                        self._pcm_cache[sent] = pcm
 
     def speak_async(
         self,
@@ -687,54 +717,50 @@ class InterruptibleKokoroMouth:
         sentences: List[str],
         on_complete: Optional[Callable[[bool], None]] = None,
     ) -> None:
-        import numpy as np
-        from scipy.signal import resample_poly
-
-        up_factor = self.cfg.audio_sample_rate_hz // self.cfg.kokoro_sample_rate_hz
+        from concurrent.futures import Future, ThreadPoolExecutor
 
         try:
-            for sentence in sentences:
-                if self._barge_in.is_set():
-                    break
-                samples, _ = self.synthesize_sentence(sentence)
-                if self._barge_in.is_set():
-                    break
-                if samples.size == 0:
-                    continue
-                samples_48k = (
-                    resample_poly(samples, up_factor, 1).astype(np.float32)
-                    if up_factor > 1
-                    else samples
-                )
-                pcm_s16 = (np.clip(samples_48k, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
-
-                with self._lock:
-                    if self._barge_in.is_set():
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                next_future: Optional[Future] = pool.submit(self._synthesize_48k_pcm, sentences[0])
+                for idx in range(len(sentences)):
+                    if self._barge_in.is_set() or next_future is None:
                         break
-                    proc = subprocess.Popen(
-                        [
-                            "paplay",
-                            "--raw",
-                            f"--device={self.pa_sink}",
-                            f"--rate={self.cfg.audio_sample_rate_hz}",
-                            "--channels=1",
-                            "--format=s16le",
-                        ],
-                        stdin=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
+                    pcm_s16 = next_future.result()
+                    next_future = (
+                        pool.submit(self._synthesize_48k_pcm, sentences[idx + 1])
+                        if (idx + 1 < len(sentences) and not self._barge_in.is_set())
+                        else None
                     )
-                    self._active_paplay = proc
+                    if self._barge_in.is_set() or not pcm_s16:
+                        continue
 
-                try:
-                    if proc.stdin is not None:
-                        proc.stdin.write(pcm_s16)
-                        proc.stdin.close()
-                    proc.wait()
-                except BrokenPipeError:
-                    pass
-                finally:
                     with self._lock:
-                        self._active_paplay = None
+                        if self._barge_in.is_set():
+                            break
+                        proc = subprocess.Popen(
+                            [
+                                "paplay",
+                                "--raw",
+                                f"--device={self.pa_sink}",
+                                f"--rate={self.cfg.audio_sample_rate_hz}",
+                                "--channels=1",
+                                "--format=s16le",
+                            ],
+                            stdin=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        self._active_paplay = proc
+
+                    try:
+                        if proc.stdin is not None:
+                            proc.stdin.write(pcm_s16)
+                            proc.stdin.close()
+                        proc.wait()
+                    except BrokenPipeError:
+                        pass
+                    finally:
+                        with self._lock:
+                            self._active_paplay = None
         finally:
             was_interrupted = self._barge_in.is_set()
             self._speaking.clear()
@@ -1017,6 +1043,7 @@ class VoiceDaemonManager:
         pid = self._read_live_pid()
         ctrl = _read_json_if_exists(self.control_file)
         muted = bool(ctrl.get("muted", False))
+        wake_on = bool(ctrl.get("wakeword_enabled", self.cfg.voice_wakeword_enabled))
         if pid is None:
             # While voice daemon is OFF, poll physical PowerConf Mute button here so hardware & UI never drift
             leds = self._leds
@@ -1034,19 +1061,26 @@ class VoiceDaemonManager:
                 "pid": None,
                 "phase": "MUTED" if muted else "OFF",
                 "muted": muted,
+                "wakeword_enabled": wake_on,
+                "wakeword_phrase": self.cfg.voice_wakeword_phrase,
                 "turn_seq": 0,
                 "recent_turns": [],
             }
         st = _read_json_if_exists(self.state_file)
         raw_phase = str(st.get("phase") or "STARTING").upper()
+        default_ready = "WAKE_STANDBY" if wake_on else "LISTENING"
         if raw_phase == "OFF":
+            raw_phase = default_ready
+        if not wake_on and raw_phase == "WAKE_STANDBY":
             raw_phase = "LISTENING"
-        eff_phase = "MUTED" if muted else ("LISTENING" if raw_phase == "MUTED" else raw_phase)
+        eff_phase = "MUTED" if muted else (default_ready if raw_phase == "MUTED" else raw_phase)
         return {
             "running": True,
             "pid": pid,
             "phase": eff_phase,
             "muted": muted,
+            "wakeword_enabled": wake_on,
+            "wakeword_phrase": self.cfg.voice_wakeword_phrase,
             "turn_seq": int(st.get("turn_seq", 0)),
             "recent_turns": list(st.get("recent_turns") or []),
             "updated_at_epoch": float(st.get("updated_at_epoch", 0.0)),
@@ -1063,13 +1097,21 @@ class VoiceDaemonManager:
             except Exception:
                 pass
 
-        ctrl = {"muted": False, "shush_seq": 0, "updated_at_epoch": time.time()}
+        prev_ctrl = _read_json_if_exists(self.control_file)
+        wake_on = bool(prev_ctrl.get("wakeword_enabled", self.cfg.voice_wakeword_enabled))
+        ctrl = {
+            "muted": False,
+            "shush_seq": 0,
+            "wakeword_enabled": wake_on,
+            "updated_at_epoch": time.time(),
+        }
         _atomic_write_json(self.control_file, ctrl)
         _atomic_write_json(
             self.state_file,
             {
                 "phase": "STARTING",
                 "muted": False,
+                "wakeword_enabled": wake_on,
                 "turn_seq": 0,
                 "recent_turns": [],
                 "updated_at_epoch": time.time(),
@@ -1101,7 +1143,9 @@ class VoiceDaemonManager:
         return self.get_status()
 
     def stop(self) -> Dict[str, Any]:
-        was_muted = bool(_read_json_if_exists(self.control_file).get("muted", False))
+        prev_ctrl = _read_json_if_exists(self.control_file)
+        was_muted = bool(prev_ctrl.get("muted", False))
+        wake_on = bool(prev_ctrl.get("wakeword_enabled", self.cfg.voice_wakeword_enabled))
         pid = self._read_live_pid()
         if pid is not None:
             try:
@@ -1134,7 +1178,15 @@ class VoiceDaemonManager:
                 pass
         self._proc = None
         self._cleanup_stale_pid_files()
-        _atomic_write_json(self.control_file, {"muted": False, "shush_seq": 0, "updated_at_epoch": time.time()})
+        _atomic_write_json(
+            self.control_file,
+            {
+                "muted": False,
+                "shush_seq": 0,
+                "wakeword_enabled": wake_on,
+                "updated_at_epoch": time.time(),
+            },
+        )
         leds = self._get_leds()
         if was_muted:
             # Clear firmware PhoneMute while still Off-Hook before hanging up to OFF (0x00)
@@ -1147,6 +1199,8 @@ class VoiceDaemonManager:
 
     def set_mute(self, muted: bool) -> Dict[str, Any]:
         ctrl = _read_json_if_exists(self.control_file)
+        if "wakeword_enabled" not in ctrl:
+            ctrl["wakeword_enabled"] = self.cfg.voice_wakeword_enabled
         ctrl["muted"] = bool(muted)
         ctrl["updated_at_epoch"] = time.time()
         if muted:
@@ -1168,12 +1222,114 @@ class VoiceDaemonManager:
             self._apply_capture_mute(False)
         return self.get_status()
 
+    def set_wakeword(self, enabled: bool) -> Dict[str, Any]:
+        ctrl = _read_json_if_exists(self.control_file)
+        ctrl["wakeword_enabled"] = bool(enabled)
+        ctrl["updated_at_epoch"] = time.time()
+        _atomic_write_json(self.control_file, ctrl)
+        return self.get_status()
+
     def shush(self) -> Dict[str, Any]:
         ctrl = _read_json_if_exists(self.control_file)
         ctrl["shush_seq"] = int(ctrl.get("shush_seq", 0)) + 1
         ctrl["updated_at_epoch"] = time.time()
         _atomic_write_json(self.control_file, ctrl)
         return self.get_status()
+
+
+_WAKE_GREETINGS = {"hello", "helo", "halo", "hulloa", "allo"}
+_GEMMA_PRIME_PHONETIC_STEMS = {
+    "gemmaprime",
+    "jemmaprime",
+    "jemaprime",
+    "jimmaprime",
+    "jimaprime",
+    "gemaprime",
+    "jennaprime",
+    "jenaprime",
+    "gammaprime",
+    "gimmiprime",
+    "jemmyprime",
+    "jimmyprime",
+}
+_WAKE_WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9']+")
+_SLEEP_PATTERNS = (
+    "stand by",
+    "standby",
+    "go to sleep",
+    "sleep mode",
+)
+
+
+def match_wakeword_utterance(
+    utterance: str,
+    wake_phrase: str = "Hello Gemma-Prime",
+) -> Tuple[bool, str]:
+    """Detects 'Hello Gemma-Prime' (including SenseVoice English homophones like 'Hello, Jim a prime').
+
+    Returns (matched, stripped_trailing_command).
+    """
+    import difflib
+
+    if not utterance or not utterance.strip():
+        return False, ""
+    matches = list(_WAKE_WORD_TOKEN_RE.finditer(utterance))
+    if not matches:
+        return False, ""
+
+    phrase_tokens = [m.group(0).lower() for m in _WAKE_WORD_TOKEN_RE.finditer(wake_phrase)]
+    if not phrase_tokens:
+        return True, utterance.strip()
+    target_collapsed = "".join(phrase_tokens)
+
+    # Specialized phonetic matcher for "Hello Gemma-Prime"
+    if target_collapsed == "hellogemmaprime":
+        max_start = min(len(matches), 6)
+        for i in range(max_start):
+            w0 = matches[i].group(0).lower()
+            if w0 not in _WAKE_GREETINGS:
+                continue
+            for k in (4, 3, 2, 1):
+                if i + 1 + k > len(matches):
+                    continue
+                tail_words = [matches[j].group(0).lower() for j in range(i + 1, i + 1 + k)]
+                tail_collapsed = "".join(tail_words)
+                is_stem = tail_collapsed in _GEMMA_PRIME_PHONETIC_STEMS
+                is_fuzzy = (
+                    len(tail_collapsed) >= 7
+                    and tail_collapsed[0] in ("g", "j")
+                    and tail_collapsed.endswith(("prime", "prim", "pryme", "pime", "time"))
+                    and difflib.SequenceMatcher(None, tail_collapsed, "gemmaprime").ratio() >= 0.76
+                )
+                if is_stem or is_fuzzy:
+                    end_pos = matches[i + k].end()
+                    remainder = utterance[end_pos:].lstrip(" \t,.;:!?-\u2014\u2013")
+                    return True, remainder
+        return False, ""
+
+    # Generic configurable wake-phrase matcher
+    n_toks = len(phrase_tokens)
+    max_start = min(len(matches), 5)
+    for i in range(max_start):
+        for k in range(min(len(matches) - i, n_toks + 2), max(0, n_toks - 2), -1):
+            win_collapsed = "".join(matches[j].group(0).lower() for j in range(i, i + k))
+            if (
+                win_collapsed == target_collapsed
+                or difflib.SequenceMatcher(None, win_collapsed, target_collapsed).ratio() >= 0.84
+            ):
+                end_pos = matches[i + k - 1].end()
+                remainder = utterance[end_pos:].lstrip(" \t,.;:!?-\u2014\u2013")
+                return True, remainder
+    return False, ""
+
+
+def is_sleep_standby_command(utterance: str) -> bool:
+    """Returns True on brief commands returning Gemma-Prime to wakeword standby (e.g. 'stand by', 'go to sleep')."""
+    tokens = [m.group(0).lower() for m in _WAKE_WORD_TOKEN_RE.finditer(utterance or "")]
+    if not tokens or len(tokens) > 7:
+        return False
+    joined = " ".join(tokens)
+    return any(pat in joined for pat in _SLEEP_PATTERNS)
 
 
 def _voice_log(msg: str) -> None:
@@ -1224,6 +1380,7 @@ def run_full_duplex_voice_loop(
             f"hidraw={leds.hidraw_path or 'none'} | mute_sysfs={leds.mute_brightness_path or 'none'} | "
             f"led_write={led_ok} | pcm_nonzero={stats['nonzero']}/{stats['samples']} | "
             f"pcm_peak={stats['peak']} | pcm_rms={stats['rms']} | "
+            f"wakeword='{cfg.voice_wakeword_phrase}' ({cfg.voice_wakeword_enabled}) | "
             f"rate={cfg.audio_sample_rate_hz}Hz | voice={cfg.tts_voice_name}\n"
         )
         ears.close()
@@ -1243,8 +1400,18 @@ def run_full_duplex_voice_loop(
     turn_seq = 0
     init_ctrl = _read_json_if_exists(control_path) if managed else {}
     is_muted = bool(init_ctrl.get("muted", False))
+    wakeword_enabled = bool(init_ctrl.get("wakeword_enabled", cfg.voice_wakeword_enabled))
+    engaged_until_mono = 0.0
+    closing_to_standby = False
     seen_shush_seq = int(init_ctrl.get("shush_seq", 0))
     last_ctrl_mtime = os.stat(control_path).st_mtime_ns if (managed and os.path.isfile(control_path)) else -1
+
+    def _ready_phase() -> str:
+        if is_muted:
+            return "MUTED"
+        if not wakeword_enabled or time.monotonic() < engaged_until_mono:
+            return "LISTENING"
+        return "WAKE_STANDBY"
 
     def _publish_state(phase: str) -> None:
         if not managed:
@@ -1255,6 +1422,8 @@ def run_full_duplex_voice_loop(
                 "pid": os.getpid(),
                 "phase": phase,
                 "muted": is_muted,
+                "wakeword_enabled": wakeword_enabled,
+                "wakeword_phrase": cfg.voice_wakeword_phrase,
                 "turn_seq": turn_seq,
                 "recent_turns": recent_turns[-20:],
                 "updated_at_epoch": time.time(),
@@ -1262,7 +1431,7 @@ def run_full_duplex_voice_loop(
         )
 
     def _sync_control() -> None:
-        nonlocal is_muted, seen_shush_seq, last_ctrl_mtime
+        nonlocal is_muted, wakeword_enabled, engaged_until_mono, seen_shush_seq, last_ctrl_mtime
         if not managed or not os.path.isfile(control_path):
             return
         try:
@@ -1274,14 +1443,25 @@ def run_full_duplex_voice_loop(
         last_ctrl_mtime = mtime
         ctrl = _read_json_if_exists(control_path)
         want_mute = bool(ctrl.get("muted", False))
+        want_wake = bool(ctrl.get("wakeword_enabled", cfg.voice_wakeword_enabled))
         want_shush = int(ctrl.get("shush_seq", 0))
+
+        if want_wake != wakeword_enabled:
+            wakeword_enabled = want_wake
+            if not wakeword_enabled:
+                _voice_log("Wakeword gate DISABLED -> open-mic continuous listening active")
+            else:
+                engaged_until_mono = 0.0
+                _voice_log(f"Wakeword gate ENABLED -> waiting for '{cfg.voice_wakeword_phrase}'")
+            if not mouth.is_speaking():
+                _publish_state(_ready_phase())
 
         if want_shush > seen_shush_seq:
             seen_shush_seq = want_shush
             if mouth.barge_in():
                 _voice_log("Playback interrupted by operator SHUSH/MUTE control")
             leds.set_state("MUTED" if want_mute else "LISTENING")
-            _publish_state("MUTED" if want_mute else "LISTENING")
+            _publish_state("MUTED" if want_mute else _ready_phase())
 
         if want_mute != is_muted:
             is_muted = want_mute
@@ -1296,9 +1476,10 @@ def run_full_duplex_voice_loop(
                 leds.force_unmute_and_listen()
                 sync_powerconf_capture_hardware_mute(cfg, pa_source, muted=False, sink_name=pa_sink)
                 _voice_log("Microphone UNMUTED (Listening LED & 6-mic hardware AEC active)")
-                _publish_state("LISTENING")
+                _publish_state(_ready_phase())
 
     session = ConversationalSession(cfg, enable_thinking=False)
+    mouth.warm_phrase_cache(["Yes, Alan? I'm listening.", "Standing by."])
     if is_muted:
         leds.set_state("MUTED")
         leds.drain_input_reports()
@@ -1307,25 +1488,34 @@ def run_full_duplex_voice_loop(
     else:
         leds.force_unmute_and_listen()
         sync_powerconf_capture_hardware_mute(cfg, pa_source, muted=False, sink_name=pa_sink)
-        _publish_state("LISTENING")
+        _publish_state(_ready_phase())
 
     _voice_log(
         f"Full-Duplex Voice Active on Anker PowerConf ({pa_source} / {pa_sink} | "
-        f"hidraw={leds.hidraw_path or 'auto'} | mute_led={leds.mute_brightness_path or 'none'})"
+        f"hidraw={leds.hidraw_path or 'auto'} | wakeword='{cfg.voice_wakeword_phrase}' [{wakeword_enabled}])"
     )
 
     def _on_barge_in() -> None:
+        nonlocal engaged_until_mono
         if not is_muted and mouth.barge_in():
+            if not closing_to_standby:
+                engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds
             leds.transition_if("SPEAKING", "LISTENING")
-            _publish_state("LISTENING")
+            _publish_state(_ready_phase())
             _voice_log("Barge-in: interrupted active Kokoro TTS playback (<50ms)")
 
     def _on_speech_complete(_interrupted: bool) -> None:
+        nonlocal engaged_until_mono, closing_to_standby
+        if closing_to_standby:
+            closing_to_standby = False
+            engaged_until_mono = 0.0
+        elif wakeword_enabled:
+            engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds
         if is_muted:
             leds.set_state("MUTED")
             _publish_state("MUTED")
         elif leds.transition_if("SPEAKING", "LISTENING"):
-            _publish_state("LISTENING")
+            _publish_state(_ready_phase())
 
     def _poll_hardware_mute() -> None:
         nonlocal is_muted, last_ctrl_mtime
@@ -1352,15 +1542,64 @@ def run_full_duplex_voice_loop(
             sync_powerconf_capture_hardware_mute(cfg, pa_source, muted=False, sink_name=pa_sink)
             leds.set_state("LISTENING")
             _voice_log("Physical PowerConf button -> Microphone UNMUTED (Listening LED active)")
-            _publish_state("LISTENING")
+            _publish_state(_ready_phase())
 
     try:
         while not stop_flag.is_set():
             _sync_control()
             _poll_hardware_mute()
+            if (
+                wakeword_enabled
+                and not is_muted
+                and not mouth.is_speaking()
+                and engaged_until_mono > 0.0
+                and time.monotonic() >= engaged_until_mono
+            ):
+                engaged_until_mono = 0.0
+                _publish_state("WAKE_STANDBY")
+                _voice_log(
+                    f"Conversation window idle ({int(cfg.voice_conversation_window_seconds)}s) -> "
+                    f"standing by for '{cfg.voice_wakeword_phrase}'"
+                )
+
             utterance = ears.poll_next_utterance(muted=is_muted, on_speech_onset=_on_barge_in)
             if not utterance or is_muted:
                 continue
+
+            wake_matched, wake_remainder = match_wakeword_utterance(utterance, cfg.voice_wakeword_phrase)
+            currently_engaged = (not wakeword_enabled) or (time.monotonic() < engaged_until_mono)
+
+            if wakeword_enabled and not currently_engaged and not wake_matched:
+                _voice_log(f"(wake-standby ignored): {scrub_potential_secrets(utterance)[:110]}")
+                continue
+
+            if wake_matched:
+                engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds
+                _publish_state("LISTENING")
+                if len(re.findall(r"[A-Za-z0-9]", wake_remainder)) < 2:
+                    ack = "Yes, Alan? I'm listening."
+                    _voice_log(f"Wakeword '{cfg.voice_wakeword_phrase}' matched -> engaged")
+                    leds.set_state("SPEAKING")
+                    _publish_state("SPEAKING")
+                    if not mouth.speak_async(ack, on_complete=_on_speech_complete):
+                        leds.set_state("LISTENING")
+                        _publish_state("LISTENING")
+                    continue
+                _voice_log(f"Wakeword '{cfg.voice_wakeword_phrase}' + command -> {scrub_potential_secrets(wake_remainder)[:110]}")
+                utterance = wake_remainder
+
+            if wakeword_enabled and is_sleep_standby_command(utterance):
+                closing_to_standby = True
+                engaged_until_mono = 0.0
+                _voice_log(f"Operator requested wakeword standby ('{scrub_potential_secrets(utterance)}')")
+                leds.set_state("SPEAKING")
+                _publish_state("SPEAKING")
+                if not mouth.speak_async("Standing by.", on_complete=_on_speech_complete):
+                    closing_to_standby = False
+                    leds.set_state("LISTENING")
+                    _publish_state("WAKE_STANDBY")
+                continue
+
             safe_utt = scrub_potential_secrets(utterance)
             _voice_log(f"Operator (voice): {safe_utt}")
             leds.set_state("THINKING")
@@ -1399,15 +1638,17 @@ def run_full_duplex_voice_loop(
                 continue
 
             if reply:
-                _voice_log(f"GemmaOS (voice): {reply[:160]}")
+                if wakeword_enabled:
+                    engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds
+                _voice_log(f"Gemma-Prime (voice): {reply[:160]}")
                 leds.set_state("SPEAKING")
                 _publish_state("SPEAKING")
                 if not mouth.speak_async(reply, on_complete=_on_speech_complete):
                     leds.set_state("LISTENING")
-                    _publish_state("LISTENING")
+                    _publish_state(_ready_phase())
             else:
                 leds.set_state("LISTENING")
-                _publish_state("LISTENING")
+                _publish_state(_ready_phase())
     except KeyboardInterrupt:
         _voice_log("Stopping PowerConf full-duplex voice.")
     finally:

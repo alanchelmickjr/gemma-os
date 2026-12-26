@@ -432,6 +432,13 @@ class DashboardStateController:
         if act == "toggle_mute":
             cur = self.voice_mgr.get_status()["muted"]
             return self.voice_mgr.set_mute(not cur)
+        if act == "wake_on":
+            return self.voice_mgr.set_wakeword(True)
+        if act == "wake_off":
+            return self.voice_mgr.set_wakeword(False)
+        if act == "toggle_wake":
+            cur_w = bool(self.voice_mgr.get_status().get("wakeword_enabled", self.cfg.voice_wakeword_enabled))
+            return self.voice_mgr.set_wakeword(not cur_w)
         if act == "shush":
             return self.voice_mgr.shush()
         raise ValueError(f"Unknown voice action '{action}'")

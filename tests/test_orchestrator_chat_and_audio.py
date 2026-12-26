@@ -179,6 +179,26 @@ class OrchestratorChatAndDuplexAudioTest(unittest.TestCase):
         self.assertNotIn("*", chunks[0])
         self.assertNotIn("`", chunks[0])
 
+        from gemma_os.duplex_audio import is_sleep_standby_command, match_wakeword_utterance
+
+        self.assertEqual(match_wakeword_utterance("Hello Gemma-Prime"), (True, ""))
+        self.assertEqual(
+            match_wakeword_utterance("Hello, Jim a prime! Search robotics news today."),
+            (True, "Search robotics news today."),
+        )
+        self.assertEqual(match_wakeword_utterance("Hello, Jema Prime."), (True, ""))
+        self.assertEqual(
+            match_wakeword_utterance("Oh hello Jemma-Prime, check git status."),
+            (True, "check git status."),
+        )
+        self.assertEqual(match_wakeword_utterance("Hello everyone in the lab"), (False, ""))
+        self.assertEqual(match_wakeword_utterance("Gemma is running fast on Volta"), (False, ""))
+        self.assertEqual(match_wakeword_utterance("Check the prime numbers"), (False, ""))
+
+        self.assertTrue(is_sleep_standby_command("Stand by, Gemma-Prime."))
+        self.assertTrue(is_sleep_standby_command("Go to sleep"))
+        self.assertFalse(is_sleep_standby_command("Do not stand by while running tests across all local repos"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -133,6 +133,9 @@ class GemmaOSConfig:
     vad_max_speech_seconds: float
     tts_voice_name: str
     tts_speed: float
+    voice_wakeword_enabled: bool
+    voice_wakeword_phrase: str
+    voice_conversation_window_seconds: float
     sensevoice_model_dir: str
     kokoro_model_dir: str
     silero_vad_model_path: str
@@ -327,6 +330,9 @@ class GemmaOSConfig:
             vad_max_speech_seconds=float(get_str("VAD_MAX_SPEECH_SECONDS", "20.0")),
             tts_voice_name=get_str("TTS_VOICE_NAME", "bf_emma"),
             tts_speed=float(get_str("TTS_SPEED", "1.05")),
+            voice_wakeword_enabled=_parse_bool(get_str("VOICE_WAKEWORD_ENABLED", "true")),
+            voice_wakeword_phrase=get_str("VOICE_WAKEWORD_PHRASE", "Hello Gemma-Prime").strip(),
+            voice_conversation_window_seconds=float(get_str("VOICE_CONVERSATION_WINDOW_SECONDS", "45.0")),
             sensevoice_model_dir=get_str(
                 "SENSEVOICE_MODEL_DIR",
                 os.path.join(storage_root, "models", "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"),
