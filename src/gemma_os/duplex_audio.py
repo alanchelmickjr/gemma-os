@@ -11,6 +11,7 @@ Implements Section 4 of docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md:
   sentence playback in <50 ms the moment the operator speaks.
 """
 
+import fcntl
 import json
 import os
 import re
@@ -36,6 +37,8 @@ from .wakeword import (
     HybridAcousticWakeWordEngine,
     WakeDetectionEvent,
     apply_thread_or_process_affinity,
+    compute_non_safety_stt_cores,
+    parse_cpu_core_set,
 )
 
 _KOKORO_VOICES: Dict[str, int] = {
@@ -630,6 +633,9 @@ class InterruptibleKokoroMouth:
         if not tts_cfg.validate():
             raise ValueError("Invalid Kokoro TTS configuration")
 
+        if cfg.cpu_pinning_enabled:
+            apply_thread_or_process_affinity(cfg.voice_tts_cpu_cores, pid_or_tid=0)
+
         self._sherpa = sherpa_onnx
         self.tts = sherpa_onnx.OfflineTts(tts_cfg)
         self.voice_sid = _KOKORO_VOICES.get(cfg.tts_voice_name, _KOKORO_VOICES["bf_emma"])
@@ -831,12 +837,14 @@ def _build_offline_recognizer(cfg: GemmaOSConfig) -> Tuple[Any, str]:
             joi = os.path.join(pdir, "joiner.int8.onnx")
             tok = os.path.join(pdir, "tokens.txt")
             if all(os.path.isfile(p) for p in (enc, dec, joi, tok)):
+                stt_cores = compute_non_safety_stt_cores(cfg)
+                eff_threads = max(1, min(cfg.voice_stt_precedence_threads, len(stt_cores)))
                 rec = sherpa_onnx.OfflineRecognizer.from_transducer(
                     encoder=enc,
                     decoder=dec,
                     joiner=joi,
                     tokens=tok,
-                    num_threads=cfg.asr_num_threads,
+                    num_threads=eff_threads,
                     sample_rate=cfg.asr_sample_rate_hz,
                     model_type="nemo_transducer",
                     provider="cpu",
@@ -876,16 +884,33 @@ class AlwaysOpenPowerConfEars:
         if not os.path.isfile(cfg.silero_vad_model_path):
             raise FileNotFoundError(f"Silero VAD ONNX not found at {cfg.silero_vad_model_path}")
 
-        if cfg.cpu_pinning_enabled:
-            apply_thread_or_process_affinity(cfg.voice_asr_cpu_cores, pid_or_tid=0)
         try:
             cur_nice = os.nice(0)
-            if cur_nice > -12:
-                os.nice(-12 - cur_nice)
+            target_nice = int(cfg.voice_realtime_nice)
+            if cur_nice > target_nice:
+                os.nice(target_nice - cur_nice)
         except OSError:
             pass
 
+        # 1. Bind STT C++ threadpool across all non-safety cores (strictly excluding safety cores 0,1)
+        self.stt_precedence_cores = compute_non_safety_stt_cores(cfg)
+        if cfg.cpu_pinning_enabled and self.stt_precedence_cores:
+            apply_thread_or_process_affinity(
+                ",".join(str(c) for c in self.stt_precedence_cores),
+                pid_or_tid=0,
+            )
+
         self.recognizer, self.active_asr_backend = _build_offline_recognizer(cfg)
+
+        # 2. Pin streaming 16kHz wakeword/VAD polling thread strictly to dedicated L2 wakeword cores (4,5)
+        safety_set = set(parse_cpu_core_set(cfg.safety_reserved_cpu_cores))
+        wake_cores = [c for c in parse_cpu_core_set(cfg.voice_asr_cpu_cores) if c not in safety_set]
+        self.wakeword_cores_spec = ",".join(str(c) for c in wake_cores) or cfg.voice_asr_cpu_cores
+        if cfg.cpu_pinning_enabled:
+            apply_thread_or_process_affinity(
+                self.wakeword_cores_spec,
+                pid_or_tid=threading.get_native_id(),
+            )
         self.wakeword_engine = HybridAcousticWakeWordEngine(cfg)
         vad_cfg = sherpa_onnx.VadModelConfig(
             silero_vad=sherpa_onnx.SileroVadModelConfig(
@@ -914,6 +939,17 @@ class AlwaysOpenPowerConfEars:
     def _ensure_stream(self) -> None:
         if self._stream_proc is not None and self._stream_proc.poll() is None:
             return
+
+        target_nice = int(self.cfg.voice_realtime_nice)
+
+        def _parec_preexec() -> None:
+            try:
+                cur = os.nice(0)
+                if cur > target_nice:
+                    os.nice(target_nice - cur)
+            except OSError:
+                pass
+
         # Direct 16 kHz capture from PulseAudio eliminates stateless 32 ms Python FIR block clicks & 36% idle CPU
         self._stream_proc = subprocess.Popen(
             [
@@ -927,9 +963,10 @@ class AlwaysOpenPowerConfEars:
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            preexec_fn=_parec_preexec if os.name == "posix" else None,
         )
         if self.cfg.cpu_pinning_enabled and self._stream_proc.pid:
-            apply_thread_or_process_affinity(self.cfg.voice_asr_cpu_cores, pid_or_tid=self._stream_proc.pid)
+            apply_thread_or_process_affinity(self.wakeword_cores_spec, pid_or_tid=self._stream_proc.pid)
 
     def read_probe_stats(self, duration_sec: float = 0.4) -> Dict[str, Any]:
         """Captures a brief window of 16 kHz samples and returns peak & RMS liveness stats."""
@@ -1100,10 +1137,44 @@ class AlwaysOpenPowerConfEars:
 
 
 def _atomic_write_json(target_path: str, payload: Dict[str, Any]) -> None:
-    tmp_path = f"{target_path}.{os.getpid()}.tmp"
+    tmp_path = f"{target_path}.{os.getpid()}.{threading.get_ident()}.tmp"
     with open(tmp_path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, sort_keys=True)
     os.replace(tmp_path, target_path)
+
+
+def _update_control_json_locked(
+    control_path: str,
+    mutator_fn: Callable[[Dict[str, Any]], None],
+) -> Dict[str, Any]:
+    """Cross-process flock-serialized read-modify-write for voice_control.json."""
+    os.makedirs(os.path.dirname(os.path.abspath(control_path)), exist_ok=True)
+    lock_path = f"{control_path}.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        ctrl = _read_json_if_exists(control_path)
+        mutator_fn(ctrl)
+        _atomic_write_json(control_path, ctrl)
+        return ctrl
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def should_extend_wake_window_after_tts(
+    *,
+    interrupted: bool,
+    closing_to_standby: bool,
+    wakeword_enabled: bool,
+    reengage_after_tts: bool,
+) -> bool:
+    """Pure decision helper: prevents STOP/SLEEP interruptions or standby text readouts from opening mic."""
+    if closing_to_standby or interrupted:
+        return False
+    return bool(wakeword_enabled and reengage_after_tts)
 
 
 def _read_json_if_exists(target_path: str) -> Dict[str, Any]:
@@ -1227,9 +1298,12 @@ class VoiceDaemonManager:
                 hw_mute = leds.poll_hardware_mute_state(muted)
                 if hw_mute is not None:
                     muted = hw_mute
-                    ctrl["muted"] = muted
-                    ctrl["updated_at_epoch"] = time.time()
-                    _atomic_write_json(self.control_file, ctrl)
+
+                    def _set_hw(c: Dict[str, Any]) -> None:
+                        c["muted"] = muted
+                        c["updated_at_epoch"] = time.time()
+
+                    ctrl = _update_control_json_locked(self.control_file, _set_hw)
                     leds.set_state("MUTED" if muted else "OFF")
                     self._apply_capture_mute(muted)
             return {
@@ -1314,7 +1388,7 @@ class VoiceDaemonManager:
         env["OPENBLAS_NUM_THREADS"] = "1"
         env["MKL_NUM_THREADS"] = "1"
         env["NUMEXPR_NUM_THREADS"] = "1"
-        env["OMP_NUM_THREADS"] = str(self.cfg.asr_num_threads)
+        env["OMP_NUM_THREADS"] = str(max(self.cfg.asr_num_threads, self.cfg.voice_stt_precedence_threads))
 
         with open(self.log_file, "a", encoding="utf-8") as lf:
             proc = subprocess.Popen(
@@ -1388,14 +1462,15 @@ class VoiceDaemonManager:
         return self.get_status()
 
     def set_mute(self, muted: bool) -> Dict[str, Any]:
-        ctrl = _read_json_if_exists(self.control_file)
-        if "wakeword_enabled" not in ctrl:
-            ctrl["wakeword_enabled"] = self.cfg.voice_wakeword_enabled
-        ctrl["muted"] = bool(muted)
-        ctrl["updated_at_epoch"] = time.time()
-        if muted:
-            ctrl["shush_seq"] = int(ctrl.get("shush_seq", 0)) + 1
-        _atomic_write_json(self.control_file, ctrl)
+        def _mut(ctrl: Dict[str, Any]) -> None:
+            if "wakeword_enabled" not in ctrl:
+                ctrl["wakeword_enabled"] = self.cfg.voice_wakeword_enabled
+            ctrl["muted"] = bool(muted)
+            ctrl["updated_at_epoch"] = time.time()
+            if muted:
+                ctrl["shush_seq"] = int(ctrl.get("shush_seq", 0)) + 1
+
+        _update_control_json_locked(self.control_file, _mut)
 
         running = self._read_live_pid() is not None
         leds = self._get_leds()
@@ -1413,27 +1488,30 @@ class VoiceDaemonManager:
         return self.get_status()
 
     def set_wakeword(self, enabled: bool) -> Dict[str, Any]:
-        ctrl = _read_json_if_exists(self.control_file)
-        ctrl["wakeword_enabled"] = bool(enabled)
-        ctrl["updated_at_epoch"] = time.time()
-        _atomic_write_json(self.control_file, ctrl)
+        def _mut(ctrl: Dict[str, Any]) -> None:
+            ctrl["wakeword_enabled"] = bool(enabled)
+            ctrl["updated_at_epoch"] = time.time()
+
+        _update_control_json_locked(self.control_file, _mut)
         return self.get_status()
 
     def shush(self) -> Dict[str, Any]:
-        ctrl = _read_json_if_exists(self.control_file)
-        ctrl["shush_seq"] = int(ctrl.get("shush_seq", 0)) + 1
-        ctrl["updated_at_epoch"] = time.time()
-        _atomic_write_json(self.control_file, ctrl)
+        def _mut(ctrl: Dict[str, Any]) -> None:
+            ctrl["shush_seq"] = int(ctrl.get("shush_seq", 0)) + 1
+            ctrl["updated_at_epoch"] = time.time()
+
+        _update_control_json_locked(self.control_file, _mut)
         return self.get_status()
 
     def sleep(self) -> Dict[str, Any]:
         """Immediately stops active TTS playback and returns voice daemon to WAKE_STANDBY sleep."""
-        ctrl = _read_json_if_exists(self.control_file)
-        ctrl["wakeword_enabled"] = True
-        ctrl["shush_seq"] = int(ctrl.get("shush_seq", 0)) + 1
-        ctrl["sleep_seq"] = int(ctrl.get("sleep_seq", 0)) + 1
-        ctrl["updated_at_epoch"] = time.time()
-        _atomic_write_json(self.control_file, ctrl)
+        def _mut(ctrl: Dict[str, Any]) -> None:
+            ctrl["wakeword_enabled"] = True
+            ctrl["shush_seq"] = int(ctrl.get("shush_seq", 0)) + 1
+            ctrl["sleep_seq"] = int(ctrl.get("sleep_seq", 0)) + 1
+            ctrl["updated_at_epoch"] = time.time()
+
+        ctrl = _update_control_json_locked(self.control_file, _mut)
         if self._read_live_pid() is not None and not bool(ctrl.get("muted", False)):
             st = _read_json_if_exists(self.state_file)
             st["phase"] = "WAKE_STANDBY"
@@ -1447,14 +1525,19 @@ class VoiceDaemonManager:
         cleaned = (text or "").strip()
         if not cleaned or self._read_live_pid() is None:
             return False
-        ctrl = _read_json_if_exists(self.control_file)
-        if bool(ctrl.get("muted", False)):
-            return False
-        ctrl["speak_seq"] = int(ctrl.get("speak_seq", 0)) + 1
-        ctrl["speak_text"] = scrub_potential_secrets(cleaned)[:1400]
-        ctrl["updated_at_epoch"] = time.time()
-        _atomic_write_json(self.control_file, ctrl)
-        return True
+        queued = True
+
+        def _mut(ctrl: Dict[str, Any]) -> None:
+            nonlocal queued
+            if bool(ctrl.get("muted", False)):
+                queued = False
+                return
+            ctrl["speak_seq"] = int(ctrl.get("speak_seq", 0)) + 1
+            ctrl["speak_text"] = scrub_potential_secrets(cleaned)[:1400]
+            ctrl["updated_at_epoch"] = time.time()
+
+        _update_control_json_locked(self.control_file, _mut)
+        return queued
 
 
 _WAKE_GREETINGS = {"hello", "helo", "halo", "hulloa", "allo", "hey"}
@@ -1627,7 +1710,7 @@ def run_full_duplex_voice_loop(
             env["OPENBLAS_NUM_THREADS"] = "1"
             env["MKL_NUM_THREADS"] = "1"
             env["NUMEXPR_NUM_THREADS"] = "1"
-            env["OMP_NUM_THREADS"] = str(cfg.asr_num_threads)
+            env["OMP_NUM_THREADS"] = str(max(cfg.asr_num_threads, cfg.voice_stt_precedence_threads))
             args = [cfg.trainer_python_bin, "-B", "-m", "gemma_os.cli", "voice"]
             if probe_only:
                 args.append("--probe")
@@ -1637,8 +1720,10 @@ def run_full_duplex_voice_loop(
         raise
 
     pa_source, pa_sink = ensure_powerconf_pulseaudio_endpoints(cfg)
-    ears = AlwaysOpenPowerConfEars(cfg, pa_source=pa_source)
+    # Initialize Kokoro TTS first on VOICE_TTS_CPU_CORES (6,7), then Ears with STT precedence on non-safety cores (2..7)
+    # and streaming wakeword pinned to VOICE_ASR_CPU_CORES (4,5) at NI=-14!
     mouth = InterruptibleKokoroMouth(cfg, pa_sink=pa_sink)
+    ears = AlwaysOpenPowerConfEars(cfg, pa_source=pa_source)
     leds = PowerConfLedController(cfg)
 
     if probe_only:
@@ -1675,6 +1760,7 @@ def run_full_duplex_voice_loop(
     engaged_until_mono = 0.0
     last_wake_engage_mono = 0.0
     closing_to_standby = False
+    reengage_after_tts = True
     seen_shush_seq = int(init_ctrl.get("shush_seq", 0))
     seen_sleep_seq = int(init_ctrl.get("sleep_seq", 0))
     seen_speak_seq = int(init_ctrl.get("speak_seq", 0))
@@ -1705,7 +1791,7 @@ def run_full_duplex_voice_loop(
         )
 
     def _sync_control() -> None:
-        nonlocal is_muted, wakeword_enabled, engaged_until_mono, closing_to_standby
+        nonlocal is_muted, wakeword_enabled, engaged_until_mono, closing_to_standby, reengage_after_tts
         nonlocal seen_shush_seq, seen_sleep_seq, seen_speak_seq, last_ctrl_mtime
         if not managed or not os.path.isfile(control_path):
             return
@@ -1729,6 +1815,7 @@ def run_full_duplex_voice_loop(
             wakeword_enabled = True
             engaged_until_mono = 0.0
             closing_to_standby = False
+            reengage_after_tts = False
             stopped_tts = mouth.barge_in()
             leds.set_state("MUTED" if want_mute else "LISTENING")
             _publish_state("MUTED" if want_mute else "WAKE_STANDBY")
@@ -1774,6 +1861,8 @@ def run_full_duplex_voice_loop(
             seen_speak_seq = want_speak_seq
             spoken_payload = str(ctrl.get("speak_text") or "").strip()
             if spoken_payload and not is_muted:
+                # Preserve WAKE_STANDBY after verbalizing a text-chat reply so room mics stay asleep
+                reengage_after_tts = (not wakeword_enabled) or (time.monotonic() < engaged_until_mono)
                 _voice_log(f"Gemma-Prime (verbalized from text): {spoken_payload[:140]}")
                 leds.set_state("SPEAKING")
                 _publish_state("SPEAKING")
@@ -1795,9 +1884,10 @@ def run_full_duplex_voice_loop(
 
     _voice_log(
         f"Full-Duplex Voice Active on Anker PowerConf ({pa_source} / {pa_sink} | "
-        f"hidraw={leds.hidraw_path or 'auto'} | asr={ears.active_asr_backend} [cores {cfg.voice_asr_cpu_cores}] | "
-        f"tts=kokoro [cores {cfg.voice_tts_cpu_cores}] | "
-        f"wake='{cfg.voice_wakeword_phrase}' [{','.join(ears.wakeword_engine.active_backends())}])"
+        f"hidraw={leds.hidraw_path or 'auto'} | asr={ears.active_asr_backend} "
+        f"[stt_cores={','.join(str(c) for c in ears.stt_precedence_cores)} safety_reserved={cfg.safety_reserved_cpu_cores} ni={cfg.voice_realtime_nice}] | "
+        f"wake='{cfg.voice_wakeword_phrase}' [{','.join(ears.wakeword_engine.active_backends())} cores={ears.wakeword_cores_spec}] | "
+        f"tts=kokoro [cores={cfg.voice_tts_cpu_cores}])"
     )
 
     def _on_barge_in() -> None:
@@ -1809,12 +1899,17 @@ def run_full_duplex_voice_loop(
             _publish_state(_ready_phase())
             _voice_log("Barge-in: interrupted active Kokoro TTS playback (<50ms)")
 
-    def _on_speech_complete(_interrupted: bool) -> None:
+    def _on_speech_complete(interrupted: bool) -> None:
         nonlocal engaged_until_mono, closing_to_standby
         if closing_to_standby:
             closing_to_standby = False
             engaged_until_mono = 0.0
-        elif wakeword_enabled:
+        elif should_extend_wake_window_after_tts(
+            interrupted=interrupted,
+            closing_to_standby=False,
+            wakeword_enabled=wakeword_enabled,
+            reengage_after_tts=reengage_after_tts,
+        ):
             engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds
         if is_muted:
             leds.set_state("MUTED")
@@ -1829,10 +1924,11 @@ def run_full_duplex_voice_loop(
             return
         is_muted = hw_muted
         if managed:
-            ctrl = _read_json_if_exists(control_path)
-            ctrl["muted"] = is_muted
-            ctrl["updated_at_epoch"] = time.time()
-            _atomic_write_json(control_path, ctrl)
+            def _mut_hw(c: Dict[str, Any]) -> None:
+                c["muted"] = is_muted
+                c["updated_at_epoch"] = time.time()
+
+            _update_control_json_locked(control_path, _mut_hw)
             try:
                 last_ctrl_mtime = os.stat(control_path).st_mtime_ns
             except OSError:
@@ -1910,6 +2006,7 @@ def run_full_duplex_voice_loop(
                     continue
                 if toggle_act == "TOGGLE_SLEEP":
                     closing_to_standby = True
+                    reengage_after_tts = False
                     engaged_until_mono = 0.0
                     _voice_log(
                         f"Wakeword '{cfg.voice_wakeword_phrase}' [{src_tag}] spoken while awake -> toggling to SLEEP standby"
@@ -1923,6 +2020,7 @@ def run_full_duplex_voice_loop(
                     continue
                 if toggle_act == "WAKE_ACK":
                     last_wake_engage_mono = now_mono
+                    reengage_after_tts = True
                     engaged_until_mono = now_mono + cfg.voice_conversation_window_seconds
                     _publish_state("LISTENING")
                     ack = "Yes, Alan? I'm listening."
@@ -1946,6 +2044,7 @@ def run_full_duplex_voice_loop(
 
             if wakeword_enabled and is_sleep_standby_command(utterance):
                 closing_to_standby = True
+                reengage_after_tts = False
                 engaged_until_mono = 0.0
                 _voice_log(f"Operator requested wakeword standby ('{scrub_potential_secrets(utterance)}')")
                 leds.set_state("SPEAKING")
@@ -1994,6 +2093,7 @@ def run_full_duplex_voice_loop(
                 continue
 
             if reply:
+                reengage_after_tts = True
                 if wakeword_enabled:
                     engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds
                 _voice_log(f"Gemma-Prime (voice): {reply[:160]}")

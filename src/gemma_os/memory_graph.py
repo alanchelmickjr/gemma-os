@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .config import GemmaOSConfig
-from .gates import StorageBoundaryGate
+from .gates import GateViolationError, StorageBoundaryGate
 from .proprioception import (
     ProprioceptiveSensor,
     ProprioceptiveSnapshot,
@@ -151,7 +151,21 @@ class RecalledMemory:
     score: float
     salience_init: float
     retained_salience: float
+    priority: str = "EPISODIC_STANDARD"
     linked_edges: List[str] = field(default_factory=list)
+
+
+def _extract_node_priority(kind: str, node_id: str, detail_json: Optional[str]) -> str:
+    if kind == "RULE" or node_id.startswith("VAULT_REF:"):
+        return "CRITICAL_LOCKED"
+    if detail_json:
+        try:
+            obj = json.loads(str(detail_json))
+            if isinstance(obj, dict) and obj.get("priority") in PRIORITY_TIERS:
+                return str(obj["priority"])
+        except (ValueError, TypeError):
+            pass
+    return "EPISODIC_STANDARD"
 
 
 def _locked(fn):
@@ -399,19 +413,32 @@ class SalienceMemoryGraph:
         snapshot: Optional[ProprioceptiveSnapshot] = None,
         new_node_id: Optional[str] = None,
         now_epoch: Optional[float] = None,
+        allow_critical: bool = False,
     ) -> str:
         """Cooperatively 'changes its mind': retires old_node_id and links SUPERSEDES."""
         ts = now_epoch if now_epoch is not None else time.time()
         row = self._conn.execute(
-            "SELECT kind, status, embedding_f32 FROM memory_nodes WHERE node_id = ?",
+            "SELECT kind, status, detail_json, embedding_f32 FROM memory_nodes WHERE node_id = ?",
             (old_node_id,),
         ).fetchone()
         if row is None:
             raise KeyError(f"Cannot supersede unknown node '{old_node_id}'")
 
+        old_kind = str(row["kind"])
+        old_prio = _extract_node_priority(old_kind, old_node_id, row["detail_json"])
+        if old_node_id.startswith("VAULT_REF:") or old_kind == "RULE":
+            raise GateViolationError(
+                f"Protected node '{old_node_id}' ({old_kind}) cannot be retired via supersede_node; "
+                "update rules via add_rule and vault pointers via register_vault_pointer."
+            )
+        if old_prio == "CRITICAL_LOCKED" and not allow_critical:
+            raise GateViolationError(
+                f"CRITICAL_LOCKED memory '{old_node_id}' is protected against automatic superseding."
+            )
+
         safe_new = scrub_potential_secrets(new_summary.strip())
         safe_why = scrub_potential_secrets(rationale.strip())
-        target_kind = kind or str(row["kind"])
+        target_kind = kind or old_kind
         eff_signals = signals or SalienceSignals(
             prediction_error=0.8,
             consequence=0.8,
@@ -422,6 +449,12 @@ class SalienceMemoryGraph:
         status = "OPEN_LOOP" if target_kind == "OPEN_LOOP" else "ACTIVE"
         salience_init = compute_initial_salience(eff_signals, self.cfg)
         decay_lambda = compute_decay_lambda(salience_init, target_kind, status, self.cfg)
+        new_prio = "CRITICAL_LOCKED" if old_prio == "CRITICAL_LOCKED" else (
+            "OPERATIONAL_HIGH" if salience_init >= self.cfg.high_salience_lock_threshold else "EPISODIC_STANDARD"
+        )
+        if new_prio == "CRITICAL_LOCKED":
+            salience_init = 1.0
+            decay_lambda = 0.0
         snap = snapshot or self.sensor.capture(now_epoch=ts)
         new_vec = self.embed_fn(safe_new)
         emb_blob = pack_f32(new_vec)
@@ -444,7 +477,10 @@ class SalienceMemoryGraph:
                     target_kind,
                     status,
                     safe_new,
-                    json.dumps({"supersedes": old_node_id, "rationale": safe_why}),
+                    json.dumps(
+                        {"priority": new_prio, "supersedes": old_node_id, "rationale": safe_why},
+                        sort_keys=True,
+                    ),
                     salience_init,
                     decay_lambda,
                     snap_id,
@@ -680,6 +716,7 @@ class SalienceMemoryGraph:
                     score=round(final_scores[nid], 5),
                     salience_init=round(float(r["salience_init"]), 4),
                     retained_salience=round(retained_map[nid], 4),
+                    priority=_extract_node_priority(str(r["kind"]), nid, r["detail_json"]),
                     linked_edges=descs,
                 )
             )
@@ -701,17 +738,26 @@ class SalienceMemoryGraph:
 
     @_locked
     def list_active_rules(self, max_rules: Optional[int] = None) -> List[Dict[str, Any]]:
-        limit = max_rules if max_rules is not None else self.cfg.attention_frame_max_rules
-        rows = self._conn.execute(
-            """
-            SELECT node_id, summary, salience_init
-            FROM memory_nodes
-            WHERE status = 'ACTIVE' AND kind = 'RULE'
-            ORDER BY salience_init DESC, created_at_epoch ASC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+        if max_rules is None:
+            rows = self._conn.execute(
+                """
+                SELECT node_id, summary, salience_init
+                FROM memory_nodes
+                WHERE status = 'ACTIVE' AND kind = 'RULE'
+                ORDER BY salience_init DESC, created_at_epoch ASC
+                """
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT node_id, summary, salience_init
+                FROM memory_nodes
+                WHERE status = 'ACTIVE' AND kind = 'RULE'
+                ORDER BY salience_init DESC, created_at_epoch ASC
+                LIMIT ?
+                """,
+                (max(1, int(max_rules)),),
+            ).fetchall()
         return [{"rule_id": r["node_id"], "summary": r["summary"]} for r in rows]
 
     @_locked
@@ -760,6 +806,7 @@ class SalienceMemoryGraph:
             {
                 "node_id": rc.node_id,
                 "kind": rc.kind,
+                "priority": rc.priority,
                 "score": rc.score,
                 "salience": rc.retained_salience,
                 "summary": rc.summary,
@@ -833,12 +880,17 @@ class SalienceMemoryGraph:
         new_candidates = 0
 
         for r in rows:
+            nid = str(r["node_id"])
+            prio = _extract_node_priority(str(r["kind"]), nid, r["detail_json"])
+            lam = float(r["decay_lambda"])
             elapsed = max(0.0, ts - float(r["created_at_epoch"]))
-            ret = retained_salience(
-                float(r["salience_init"]), float(r["decay_lambda"]), elapsed
-            )
-            if ret < self.cfg.low_salience_prune_threshold:
-                to_prune.append(str(r["node_id"]))
+            ret = retained_salience(float(r["salience_init"]), lam, elapsed)
+            if (
+                lam > 0.0
+                and prio not in ("CRITICAL_LOCKED", "OPERATIONAL_HIGH")
+                and ret < self.cfg.low_salience_prune_threshold
+            ):
+                to_prune.append(nid)
             elif r["kind"] in ("CORRECTION", "PROCEDURAL") and float(r["salience_init"]) >= self.cfg.high_salience_lock_threshold:
                 nid = str(r["node_id"])
                 exists = self._conn.execute(

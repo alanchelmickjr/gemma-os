@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from .config import GemmaOSConfig
 from .gates import ArchitectReadOnlyGate, GateViolationError, StorageBoundaryGate, WriteLease
 from .vault import scrub_potential_secrets
+from .wakeword import make_background_yield_preexec
 
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL | re.IGNORECASE)
 _FENCED_TOOL_RE = re.compile(r"```(?:tool_call|json)?\s*(\{\s*\"tool\"\s*:.*?\})\s*```", re.DOTALL)
@@ -361,6 +362,7 @@ class GemmaBubblewrapSandbox:
         }
         t0 = time.monotonic()
         timed_out = False
+        bg_preexec = make_background_yield_preexec(self.cfg)
         try:
             proc = subprocess.run(
                 argv,
@@ -369,6 +371,7 @@ class GemmaBubblewrapSandbox:
                 stdin=subprocess.DEVNULL,
                 env=clean_env,
                 timeout=eff_timeout,
+                preexec_fn=bg_preexec,
                 check=False,
             )
             rc = int(proc.returncode)
@@ -731,6 +734,7 @@ class GemmaToolHarness:
         "rule_add",
         "loop_close",
         "memory_store",
+        "lora_status",
         "speak_aloud",
         "mcp_list",
         "mcp_call",
@@ -976,6 +980,10 @@ class GemmaToolHarness:
                 queued = VoiceDaemonManager(self.cfg).speak_text(spoken_txt)
                 append_sandbox_audit_log(self.cfg, f"speak_aloud queued={queued}: {spoken_txt[:80]}")
                 return {"ok": queued, "queued": queued, "characters": len(spoken_txt)}
+            if name == "lora_status":
+                from .lora_hotswap import T3LoraHotSwapManager
+
+                return T3LoraHotSwapManager(self.cfg).get_status()
             if name == "mcp_list":
                 if self.mcp_client is None:
                     return {"ok": False, "error": "OutboundMcpClientHub not attached"}

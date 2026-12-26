@@ -609,12 +609,15 @@ class GemmaOSDashboardServer:
 
             def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
                 body = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
             def _read_json_body(self) -> Dict[str, Any]:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -632,19 +635,22 @@ class GemmaOSDashboardServer:
                     except OSError as exc:
                         self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
                         return
-                    self.send_response(HTTPStatus.OK)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(html_bytes)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    self.wfile.write(html_bytes)
+                    try:
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Content-Length", str(len(html_bytes)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(html_bytes)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
                     return
 
                 if path == "/api/telemetry":
                     try:
                         self._send_json(HTTPStatus.OK, {"ok": True, "telemetry": outer.controller.collect_telemetry()})
                     except Exception as exc:
-                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": scrub_potential_secrets(str(exc))})
                     return
 
                 if path == "/api/chat/history":
@@ -656,7 +662,7 @@ class GemmaOSDashboardServer:
                             {"ok": True, "history": outer.controller.collect_chat_history(limit=limit)},
                         )
                     except Exception as exc:
-                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": scrub_potential_secrets(str(exc))})
                     return
 
                 if path == "/api/spine":
@@ -669,7 +675,7 @@ class GemmaOSDashboardServer:
                             {"ok": True, "spine": outer.controller.collect_spine_board(project_id=proj_id, rescan=rescan)},
                         )
                     except Exception as exc:
-                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": scrub_potential_secrets(str(exc))})
                     return
 
                 if path == "/api/logs":
@@ -682,7 +688,7 @@ class GemmaOSDashboardServer:
                             {"ok": True, "logs": outer.controller.collect_logs(source=source, max_lines=lines)},
                         )
                     except Exception as exc:
-                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": scrub_potential_secrets(str(exc))})
                     return
 
                 if path == "/health":
@@ -743,9 +749,9 @@ class GemmaOSDashboardServer:
 
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint {path}"})
                 except ValueError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": scrub_potential_secrets(str(exc))})
                 except Exception as exc:
-                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": scrub_potential_secrets(str(exc))})
 
         return _DashboardHandler
 

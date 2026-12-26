@@ -22,6 +22,7 @@ from .config import GemmaOSConfig
 from .gates import StorageBoundaryGate
 from .lora_hotswap import T3LoraHotSwapManager
 from .socket_bridge import GemmaOSService, UnixSocketDaemon
+from .wakeword import is_voice_precedence_active
 
 
 def _http_healthy(host: str, port: int, timeout_sec: float = 1.0) -> bool:
@@ -59,6 +60,12 @@ class LongTermConsolidationWorker:
         idle_sec = time.monotonic() - self.service.last_activity_monotonic
         if not force and idle_sec < self.cfg.idle_consolidation_quiet_seconds:
             return None
+
+        if not force:
+            voice_on, voice_phase = is_voice_precedence_active(self.cfg)
+            if voice_on and voice_phase in ("STARTING", "LISTENING", "THINKING", "SPEAKING"):
+                # Defer non-safety background consolidation while operator is in an active voice window
+                return None
 
         with self.service.arbiter.acquire_gpu_phase("PHASE_IDLE_CONSOLIDATION"):
             consol = self.service.graph.run_consolidation_cycle(export_jsonl=True)

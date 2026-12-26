@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .config import GemmaOSConfig
 from .salience import pack_f32, unpack_f32
+from .wakeword import make_background_yield_preexec
 
 _TRAINER_DDL = """
 CREATE TABLE IF NOT EXISTS learned_parameters (
@@ -425,6 +426,7 @@ class OnlinePlasticityEngine:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     timeout=self.cfg.http_request_timeout_seconds,
+                    preexec_fn=make_background_yield_preexec(self.cfg),
                     check=True,
                 )
                 res = json.loads(proc.stdout.decode("utf-8").strip().splitlines()[-1])

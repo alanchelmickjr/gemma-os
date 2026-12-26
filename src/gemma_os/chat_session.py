@@ -60,6 +60,7 @@ class ConversationalSession:
         )
         self.history: List[Tuple[str, str]] = []
         self.last_recalled_node_ids: List[str] = []
+        self.last_recalled_nodes: List[Dict[str, Any]] = []
         self.last_frame: Optional[Dict[str, Any]] = None
 
     def handle_slash_command(self, raw_cmd: str) -> Tuple[bool, str]:
@@ -217,21 +218,43 @@ class ConversationalSession:
         turn_id = 0
 
         # Zero-flag real-time learning when operator corrects prior turn!
+        # Never auto-retire CRITICAL_LOCKED memories, VAULT_REF pointers, RULES, or OPEN_LOOPS.
         if is_conversational_correction(cleaned):
-            if self.last_recalled_node_ids:
-                target_old = self.last_recalled_node_ids[0]
-                sup_res = self.client.call(
-                    "supersede_belief",
-                    {
-                        "old_node_id": target_old,
-                        "new_summary": cleaned,
-                        "rationale": "Operator conversational correction superseding prior recalled belief.",
-                    },
-                )
-                superseded_id = target_old
-                new_correction_id = sup_res["new_node_id"]
-                trained_realtime = True
-            else:
+            mutable_old: Optional[str] = None
+            for item in self.last_recalled_nodes:
+                cand_id = str(item.get("node_id") or "")
+                cand_kind = str(item.get("kind") or "").upper()
+                cand_prio = str(item.get("priority") or "").upper()
+                if (
+                    cand_id
+                    and not cand_id.startswith("VAULT_REF:")
+                    and cand_kind not in ("RULE", "PROCEDURAL", "OPEN_LOOP")
+                    and cand_prio != "CRITICAL_LOCKED"
+                ):
+                    mutable_old = cand_id
+                    break
+            if mutable_old is None and self.last_recalled_node_ids and not self.last_recalled_nodes:
+                first_id = self.last_recalled_node_ids[0]
+                if not first_id.startswith("VAULT_REF:") and not first_id.startswith("R-"):
+                    mutable_old = first_id
+
+            if mutable_old is not None:
+                try:
+                    sup_res = self.client.call(
+                        "supersede_belief",
+                        {
+                            "old_node_id": mutable_old,
+                            "new_summary": cleaned,
+                            "rationale": "Operator conversational correction superseding prior recalled belief.",
+                        },
+                    )
+                    superseded_id = mutable_old
+                    new_correction_id = sup_res["new_node_id"]
+                    trained_realtime = True
+                except Exception:
+                    mutable_old = None
+
+            if mutable_old is None:
                 st_res = self.client.call(
                     "store_memory",
                     {
@@ -249,8 +272,11 @@ class ConversationalSession:
         # Build fresh pre-turn AttentionFrame (<3ms) reflecting any brand-new belief revision
         frame = self.client.call("attention_frame", {"query": cleaned})
         self.last_frame = frame
+        self.last_recalled_nodes = [
+            dict(item) for item in frame.get("causal_recalls", []) if isinstance(item, dict)
+        ]
         self.last_recalled_node_ids = [
-            str(item["node_id"]) for item in frame.get("causal_recalls", [])
+            str(item["node_id"]) for item in self.last_recalled_nodes if "node_id" in item
         ]
 
         if self.reply_fn is not None:

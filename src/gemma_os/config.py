@@ -155,11 +155,16 @@ class GemmaOSConfig:
     kokoro_model_dir: str
     silero_vad_model_path: str
 
-    # Volta GPU & 8-core Carmel CPU affinity balancing
+    # Volta GPU & 8-core Carmel CPU affinity balancing + Voice/STT non-safety precedence
     cpu_pinning_enabled: bool
+    safety_reserved_cpu_cores: str
     llm_cpu_range: str
     llm_num_threads: int
     voice_asr_cpu_cores: str
+    voice_stt_precedence_cores: str
+    voice_stt_precedence_threads: int
+    voice_realtime_nice: int
+    voice_background_nice: int
     voice_tts_cpu_cores: str
 
     # Space-Edge Steampunk Command Deck & Telemetry Dashboard
@@ -224,7 +229,7 @@ class GemmaOSConfig:
             raise ValueError("WAKEWORD_BACKEND must be auto, microwakeword, kws, or asr")
         if self.audio_preroll_ms < 0 or self.audio_digital_pregain <= 0.0:
             raise ValueError("AUDIO_PREROLL_MS >= 0 and AUDIO_DIGITAL_PREGAIN > 0 required")
-        if self.asr_num_threads < 1 or self.tts_num_threads < 1 or self.llm_num_threads < 1:
+        if self.asr_num_threads < 1 or self.tts_num_threads < 1 or self.llm_num_threads < 1 or self.voice_stt_precedence_threads < 1:
             raise ValueError("Thread counts must be >= 1")
         if self.sandbox_cmd_timeout_seconds <= 0.0 or self.sandbox_net_timeout_seconds <= 0.0:
             raise ValueError("Sandbox command/network timeouts must be positive")
@@ -316,7 +321,7 @@ class GemmaOSConfig:
             proprioceptive_match_beta=float(get_str("PROPRIOCEPTIVE_MATCH_BETA", "0.35")),
             salience_llm_subjective_cap=float(get_str("SALIENCE_LLM_SUBJECTIVE_CAP", "0.45")),
             attention_frame_max_recall_slots=int(get_str("ATTENTION_FRAME_MAX_RECALL_SLOTS", "6")),
-            attention_frame_max_rules=int(get_str("ATTENTION_FRAME_MAX_RULES", "5")),
+            attention_frame_max_rules=int(get_str("ATTENTION_FRAME_MAX_RULES", "12")),
             attention_frame_max_tokens=int(get_str("ATTENTION_FRAME_MAX_TOKENS", "1536")),
             architect_read_only_default=_parse_bool(get_str("ARCHITECT_READ_ONLY_DEFAULT", "true")),
             block_main_branch_push=_parse_bool(get_str("BLOCK_MAIN_BRANCH_PUSH", "true")),
@@ -354,7 +359,7 @@ class GemmaOSConfig:
             audio_sample_rate_hz=int(get_str("AUDIO_SAMPLE_RATE_HZ", "48000")),
             asr_sample_rate_hz=int(get_str("ASR_SAMPLE_RATE_HZ", "16000")),
             asr_language=get_str("ASR_LANGUAGE", "en"),
-            asr_backend=get_str("ASR_BACKEND", "moonshine").strip().lower(),
+            asr_backend=get_str("ASR_BACKEND", "parakeet").strip().lower(),
             asr_num_threads=int(get_str("ASR_NUM_THREADS", "2")),
             audio_preroll_ms=int(get_str("AUDIO_PREROLL_MS", "450")),
             audio_digital_pregain=float(get_str("AUDIO_DIGITAL_PREGAIN", "1.75")),
@@ -405,9 +410,14 @@ class GemmaOSConfig:
                 os.path.join(storage_root, "models", "silero_vad.onnx"),
             ),
             cpu_pinning_enabled=_parse_bool(get_str("CPU_PINNING_ENABLED", "true")),
+            safety_reserved_cpu_cores=get_str("SAFETY_RESERVED_CPU_CORES", "0,1").strip(),
             llm_cpu_range=get_str("LLM_CPU_RANGE", "0-3").strip(),
             llm_num_threads=int(get_str("LLM_NUM_THREADS", "4")),
             voice_asr_cpu_cores=get_str("VOICE_ASR_CPU_CORES", "4,5").strip(),
+            voice_stt_precedence_cores=get_str("VOICE_STT_PRECEDENCE_CORES", "2,3,4,5,6,7").strip(),
+            voice_stt_precedence_threads=int(get_str("VOICE_STT_PRECEDENCE_THREADS", "6")),
+            voice_realtime_nice=int(get_str("VOICE_REALTIME_NICE", "-14")),
+            voice_background_nice=int(get_str("VOICE_BACKGROUND_NICE", "10")),
             voice_tts_cpu_cores=get_str("VOICE_TTS_CPU_CORES", "6,7").strip(),
             dashboard_enabled=_parse_bool(get_str("DASHBOARD_ENABLED", "true")),
             dashboard_host=get_str("DASHBOARD_HOST", "127.0.0.1"),

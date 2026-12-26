@@ -56,6 +56,20 @@ def parse_cpu_core_set(spec: str) -> List[int]:
     return sorted(cores)
 
 
+def list_online_host_cpus() -> List[int]:
+    """Returns all online host CPU IDs (unaffected by narrowed current thread affinity)."""
+    sysfs_online = "/sys/devices/system/cpu/online"
+    if os.path.isfile(sysfs_online):
+        try:
+            with open(sysfs_online, "r", encoding="utf-8") as fh:
+                parsed = parse_cpu_core_set(fh.read().strip())
+            if parsed:
+                return parsed
+        except (OSError, ValueError):
+            pass
+    return list(range(max(1, os.cpu_count() or 8)))
+
+
 def apply_thread_or_process_affinity(core_spec: str, *, pid_or_tid: int = 0) -> List[int]:
     """Pins a Linux PID or native thread TID (`threading.get_native_id()`) to `core_spec` best-effort."""
     if not hasattr(os, "sched_setaffinity"):
@@ -64,12 +78,100 @@ def apply_thread_or_process_affinity(core_spec: str, *, pid_or_tid: int = 0) -> 
     if not cores:
         return []
     try:
-        avail = set(os.sched_getaffinity(0))
-        valid = [c for c in cores if c in avail] or cores
+        online = set(list_online_host_cpus())
+        valid = [c for c in cores if c in online] or cores
         os.sched_setaffinity(pid_or_tid, set(valid))
         return sorted(os.sched_getaffinity(pid_or_tid))
     except (OSError, ValueError):
         return []
+
+
+def compute_non_safety_stt_cores(cfg: GemmaOSConfig) -> List[int]:
+    """Returns non-safety cores eligible for high-priority STT precedence (never touching safety cores)."""
+    safety = set(parse_cpu_core_set(cfg.safety_reserved_cpu_cores))
+    online = set(list_online_host_cpus())
+    wanted = [c for c in parse_cpu_core_set(cfg.voice_stt_precedence_cores) if c in online and c not in safety]
+    if wanted:
+        return wanted
+    fallback = [c for c in parse_cpu_core_set(cfg.voice_asr_cpu_cores) if c in online and c not in safety]
+    return fallback or sorted(online - safety) or sorted(online)
+
+
+def compute_background_yield_cores(cfg: GemmaOSConfig) -> List[int]:
+    """Returns background non-safety cores strictly excluding safety cores (0,1) AND wakeword L2 cores (4,5)."""
+    safety = set(parse_cpu_core_set(cfg.safety_reserved_cpu_cores))
+    wake_l2 = set(parse_cpu_core_set(cfg.voice_asr_cpu_cores))
+    online = set(list_online_host_cpus())
+    yield_cores = sorted(c for c in online if c not in safety and c not in wake_l2)
+    if yield_cores:
+        return yield_cores
+    non_safety = sorted(c for c in online if c not in safety)
+    return non_safety or sorted(online)
+
+
+def is_voice_precedence_active(cfg: GemmaOSConfig) -> Tuple[bool, str]:
+    """Fast (<0.1 ms) check returning `(voice_active_unmuted, phase)` from SSD IPC state."""
+    pid_file = os.path.join(cfg.data_dir, "voice_daemon.pid")
+    if not os.path.isfile(pid_file):
+        return False, "OFF"
+    try:
+        with open(pid_file, "r", encoding="utf-8") as fh:
+            pid = int(fh.read().strip())
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return False, "OFF"
+
+    muted = False
+    ctrl_file = os.path.join(cfg.data_dir, "voice_control.json")
+    if os.path.isfile(ctrl_file):
+        try:
+            with open(ctrl_file, "r", encoding="utf-8") as cfh:
+                muted = bool(json.load(cfh).get("muted", False))
+        except (OSError, ValueError):
+            pass
+    if muted:
+        return False, "MUTED"
+
+    phase = "WAKE_STANDBY"
+    state_file = os.path.join(cfg.data_dir, "voice_state.json")
+    if os.path.isfile(state_file):
+        try:
+            with open(state_file, "r", encoding="utf-8") as sfh:
+                st = json.load(sfh)
+            if bool(st.get("muted", False)):
+                return False, "MUTED"
+            phase = str(st.get("phase") or phase).upper()
+        except (OSError, ValueError):
+            pass
+    if phase in ("OFF", "MUTED"):
+        return False, phase
+    return True, phase
+
+
+def make_background_yield_preexec(cfg: GemmaOSConfig):
+    """Returns a subprocess preexec_fn yielding wakeword & safety cores + lowering nice when Voice is ON."""
+    if os.name != "posix":
+        return None
+    active, _ = is_voice_precedence_active(cfg)
+    if not active:
+        return None
+    bg_cores = set(compute_background_yield_cores(cfg)) if cfg.cpu_pinning_enabled else set()
+    target_nice = max(1, int(cfg.voice_background_nice))
+
+    def _preexec() -> None:
+        try:
+            cur = os.nice(0)
+            if cur < target_nice:
+                os.nice(target_nice - cur)
+        except OSError:
+            pass
+        if bg_cores and hasattr(os, "sched_setaffinity"):
+            try:
+                os.sched_setaffinity(0, bg_cores)
+            except OSError:
+                pass
+
+    return _preexec
 
 
 def build_wake_bpe_phrases(wake_phrase: str) -> List[str]:
@@ -360,12 +462,13 @@ class SherpaZipformerKwsDetector:
 
         gate = StorageBoundaryGate(cfg)
         os.makedirs(cfg.tmp_dir, exist_ok=True)
-        kw_path = os.path.join(cfg.tmp_dir, f"gemma_kws_keywords_{os.getpid()}.txt")
+        label = re.sub(r"[^A-Za-z0-9_]+", "_", cfg.voice_wakeword_phrase.strip().upper()).strip("_") or "WAKEWORD"
+        kw_path = os.path.join(cfg.tmp_dir, f"gemma_kws_keywords_{label.lower()}.txt")
+        tmp_kw_path = f"{kw_path}.{os.getpid()}.tmp"
         gate.assert_allowed_storage_path(kw_path, purpose="write KWS BPE keywords file")
 
         lines_written = 0
-        label = re.sub(r"[^A-Za-z0-9_]+", "_", cfg.voice_wakeword_phrase.strip().upper()).strip("_") or "WAKEWORD"
-        with open(kw_path, "w", encoding="utf-8") as kfh:
+        with open(tmp_kw_path, "w", encoding="utf-8") as kfh:
             for variant in build_wake_bpe_phrases(cfg.voice_wakeword_phrase):
                 pieces = sp.encode(variant, out_type=str)
                 if pieces and all(p in valid_tokens for p in pieces):
@@ -377,7 +480,10 @@ class SherpaZipformerKwsDetector:
                     lines_written += 1
 
         if lines_written == 0:
+            if os.path.exists(tmp_kw_path):
+                os.remove(tmp_kw_path)
             raise ValueError(f"Could not encode wake phrase '{cfg.voice_wakeword_phrase}' into KWS BPE tokens")
+        os.replace(tmp_kw_path, kw_path)
 
         self.keywords_file = kw_path
         self._kws = sherpa_onnx.KeywordSpotter(

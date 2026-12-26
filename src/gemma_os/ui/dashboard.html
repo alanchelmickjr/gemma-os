@@ -1013,6 +1013,8 @@
 
       <div class="quick-telegraph-bar">
         <button class="chip-btn" onclick="sendQuickCommand('/status')">/status</button>
+        <button class="chip-btn" onclick="sendQuickCommand('/spine')">/spine</button>
+        <button class="chip-btn" onclick="sendQuickCommand('/inbox')">/inbox</button>
         <button class="chip-btn" onclick="sendQuickCommand('/vault list')">/vault</button>
         <button class="chip-btn" onclick="sendQuickCommand('/rules')">/rules</button>
         <button class="chip-btn" onclick="sendQuickCommand('/loops')">/loops</button>
@@ -1063,7 +1065,7 @@
               <option value="P2_NORMAL">P2</option>
             </select>
             <button class="brass-btn" onclick="createSpineTask()" title="Add task to Job Spine">+ TASK</button>
-            <button class="brass-btn ghost" onclick="rescanWorkspaceRepos()" title="Auto-discover git repos across /home/robot &amp; SSD">&#8635;</button>
+            <button class="brass-btn ghost" onclick="rescanWorkspaceRepos()" title="Refresh gemma-os git branch &amp; HEAD SHA">&#8635;</button>
           </div>
           <div class="scroll-pane" id="spineBoardList"></div>
         </div>

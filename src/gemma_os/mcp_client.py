@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 from .config import GemmaOSConfig
 from .gates import StorageBoundaryGate
 from .vault import EncryptedVault, scrub_potential_secrets
+from .wakeword import make_background_yield_preexec
 
 
 def build_builtin_gemma_diag_spec(cfg: GemmaOSConfig) -> Dict[str, Any]:
@@ -170,6 +171,7 @@ class OutboundMcpClientHub:
             stderr=subprocess.PIPE,
             env=child_env,
             timeout=eff_timeout,
+            preexec_fn=make_background_yield_preexec(self.cfg),
             check=False,
         )
         out_text = proc.stdout.decode("utf-8", errors="replace")

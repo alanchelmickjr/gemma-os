@@ -86,10 +86,16 @@ class ArchitectReadOnlyGate:
             )
 
         repo_real = _normalize_real(lease.repo_root)
+        repo_abs = os.path.abspath(lease.repo_root)
         target_real = (
             _normalize_real(target_path)
             if os.path.isabs(target_path)
             else _normalize_real(os.path.join(repo_real, target_path))
+        )
+        target_abs = (
+            os.path.abspath(target_path)
+            if os.path.isabs(target_path)
+            else os.path.abspath(os.path.join(repo_abs, target_path))
         )
 
         for forbidden in lease.forbidden_paths:
@@ -98,9 +104,12 @@ class ArchitectReadOnlyGate:
                 if os.path.isabs(forbidden)
                 else _normalize_real(os.path.join(repo_real, forbidden))
             )
-            if _is_within(target_real, forb_real) or os.path.abspath(target_path).startswith(
-                forbidden.rstrip("/")
-            ):
+            forb_abs = (
+                os.path.abspath(forbidden)
+                if os.path.isabs(forbidden)
+                else os.path.abspath(os.path.join(repo_abs, forbidden))
+            )
+            if _is_within(target_real, forb_real) or _is_within(target_abs, forb_abs):
                 raise GateViolationError(
                     f"WriteLease '{lease.lease_id}' explicitly forbids mutating '{target_path}'"
                 )

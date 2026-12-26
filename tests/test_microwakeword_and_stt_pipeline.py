@@ -269,7 +269,9 @@ class MicroWakeWordAndSttPipelineTest(unittest.TestCase):
         from gemma_os.duplex_audio import _build_offline_recognizer
 
         rec, backend_name = _build_offline_recognizer(self.cfg)
-        self.assertEqual(backend_name, "moonshine-base-en-int8")
+        self.assertIn(backend_name, ("parakeet-tdt-0.6b-v2-int8", "moonshine-base-en-int8"))
+        if os.path.isfile(os.path.join(self.cfg.parakeet_model_dir, "encoder.int8.onnx")):
+            self.assertEqual(backend_name, "parakeet-tdt-0.6b-v2-int8")
 
         kdir = self.cfg.kokoro_model_dir
         lexicons = [

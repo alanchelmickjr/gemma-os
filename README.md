@@ -26,9 +26,10 @@ Licensed under **Apache 2.0**. Built and verified on a **64 GB NVIDIA Jetson AGX
 
 | Resource / Cluster | Assigned Engine / Workload | Disk | Unified RAM | Priority & Pinning |
 | :--- | :--- | ---: | ---: | :--- |
-| **Volta `CUDA0` (`sm_72` FP16) + Carmel Clusters 0–1 (`Cores 0–3`)** | **Executive (`Gemma-4-26B-A4B-it` Q4_K_M)** + **Steward (`Gemma-4-E4B-it` Q4_K_M)** | `22.5 GiB` | `~24–26 GiB` | `SingleBusGpuArbiter`, `-np 1`, `--threads 4 --cpu-range 0-3`, `NI +4` |
-| **Carmel L2 Cluster 2 (`Cores 4,5` shared 2 MB L2)** | **16 kHz Capture + `microWakeWord` MixConv (`104 KiB`) + `Zipformer KWS` + `Moonshine-Base-EN` STT** | `~75 MiB` *(+661 MiB Parakeet opt)* | `~0.4 GiB` | `NI -12` (`CAP_SYS_NICE`), `2` threads (`~290–345 ms` STT decode, `<50 ms` barge-in) |
-| **Carmel L2 Cluster 3 (`Cores 6,7` shared 2 MB L2)** | **Kokoro-82M Pipelined TTS** + **Steampunk Command Deck (`:8095`)** | `384 MiB` | `~0.3 GiB` | Thread affinity `{6,7}`, `2` synthesis threads + pre-warmed wake cache |
+| **Carmel Cluster 0 (`Cores 0,1` — Safety Reserved)** | **Kernel Host1x/NVGPU Syncpoints, USB XHCI/UAS & Host UI** | — | — | `SAFETY_RESERVED_CPU_CORES=0,1` (never preempted by `NI < 0` STT/voice) |
+| **Volta `CUDA0` (`sm_72` FP16) + Carmel `Cores 0–3`** | **Executive (`Gemma-4-26B-A4B-it` Q4_K_M)** + **Steward (`Gemma-4-E4B-it` Q4_K_M)** | `22.5 GiB` | `~24–26 GiB` | `SingleBusGpuArbiter`, `-np 1`, `--threads 4 --cpu-range 0-3`, `NI +4` |
+| **Carmel Cluster 2 (`Cores 4,5` 2 MB L2) + Non-Safety `Cores 2–7` Burst** | **16 kHz `parec` + `microWakeWord` MixConv (`104 KiB`) + `Zipformer KWS` (`Cores 4,5`) + `Parakeet-TDT-0.6B-v2` Quality STT (`Cores 2–7`)** | `~736 MiB` *(+60 MiB Moonshine)* | `~0.9 GiB` | **`NI -14`** (`CAP_SYS_NICE`), 6 non-safety STT threads (`~460–815 ms` exact decode); background tasks yield to `Cores 2,3,6,7` at `NI +10` |
+| **Carmel L2 Cluster 3 (`Cores 6,7` shared 2 MB L2)** | **Kokoro-82M Pipelined TTS** + **Steampunk Command Deck (`:8095`)** | `384 MiB` | `~0.3 GiB` | Threadpool affinity `{6,7}`, `2` synthesis threads + pre-warmed wake cache |
 | **Salience Graph, Hot RAM Bank & AES-256-GCM Vault** | Embedded SQLite WAL + `gos.sock` (`0600`) + `AGY_INBOX.md` | `<0.1 GiB` | `Dynamic` (`>30 GiB` free) | `<2 ms` frame read, `<5 ms` T1 online contrastive plasticity |
 
 ---
@@ -59,7 +60,7 @@ python3 -B -m gemma_os.cli symbol-outline src/gemma_os
 # Train/re-train custom "Hello Gemma-Prime" microWakeWord MixConv model (--preset xavier-bootstrap or --preset rtx5080)
 /media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/miniforge3/envs/mother/bin/python3 -B scripts/train_microwakeword_5080.py --preset rtx5080
 
-# Run the full 46-test verification suite (strictly on SSD TMPDIR)
+# Run the full 50-test verification suite (strictly on SSD TMPDIR)
 /media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/miniforge3/envs/mother/bin/python3 -B -m unittest discover -s tests -p "test_*.py"
 ```
 
