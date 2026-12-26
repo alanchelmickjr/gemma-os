@@ -4,7 +4,8 @@
       "command": "gemma-os",
       "args": ["mcp"],
       "env": {
-        "PYTHONDONTWRITEBYTECODE": "1"
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "TMPDIR": "/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/dexter-work-20260912/tmp"
       }
     }
   }

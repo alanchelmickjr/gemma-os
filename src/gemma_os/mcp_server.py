@@ -79,6 +79,11 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "enum": ["EPISODE", "DECISION", "CORRECTION", "OPEN_LOOP", "CONCEPT"],
                 },
+                "priority": {
+                    "type": "string",
+                    "enum": ["CRITICAL_LOCKED", "OPERATIONAL_HIGH", "EPISODIC_STANDARD", "EPHEMERAL_NOISE"],
+                    "description": "Retention priority tier (default: EPISODIC_STANDARD).",
+                },
                 "summary": {"type": "string", "description": "Concise factual/causal summary."},
                 "prediction_error": {"type": "number", "description": "Novelty/surprise in [0, 1]."},
                 "consequence": {"type": "number", "description": "Fault/outcome severity in [0, 1]."},
