@@ -10,9 +10,11 @@ Implements docs/MEMORY_GRAPH_SPEC.md:
 - Idle 'sleep' consolidation: low-salience pruning + LoRA SFT JSONL export
 """
 
+import functools
 import json
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -129,6 +131,15 @@ class RecalledMemory:
     linked_edges: List[str] = field(default_factory=list)
 
 
+def _locked(fn):
+    @functools.wraps(fn)
+    def _wrapped(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+
+    return _wrapped
+
+
 class SalienceMemoryGraph:
     """Embedded SQLite WAL temporal-salience causal memory graph and frame store."""
 
@@ -148,12 +159,14 @@ class SalienceMemoryGraph:
         self.db_path = os.path.abspath(target_db)
         self.sensor = sensor or ProprioceptiveSensor(storage_root=cfg.storage_root)
         self.embed_fn: EmbedFn = embed_fn or deterministic_text_embedding
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA_DDL)
         probe_dim = max(1, len(self.embed_fn("dimension_probe")))
-        self.plasticity = OnlinePlasticityEngine(cfg, self._conn, dim=probe_dim)
+        self.plasticity = OnlinePlasticityEngine(cfg, self._conn, dim=probe_dim, lock=self._lock)
 
+    @_locked
     def close(self) -> None:
         self._conn.close()
 
@@ -178,6 +191,7 @@ class SalienceMemoryGraph:
         )
         return int(cur.lastrowid)
 
+    @_locked
     def ingest_node(
         self,
         *,
@@ -256,6 +270,7 @@ class SalienceMemoryGraph:
                 )
         return nid
 
+    @_locked
     def register_vault_pointer(
         self,
         key_name: str,
@@ -304,6 +319,7 @@ class SalienceMemoryGraph:
             now_epoch=ts,
         )
 
+    @_locked
     def add_rule(
         self,
         rule_id: str,
@@ -348,6 +364,7 @@ class SalienceMemoryGraph:
             now_epoch=ts,
         )
 
+    @_locked
     def supersede_node(
         self,
         *,
@@ -430,6 +447,7 @@ class SalienceMemoryGraph:
             self.plasticity.train_online_step(q_vec, new_vec, old_vec, now_epoch=ts)
         return nid
 
+    @_locked
     def record_recall_feedback(
         self,
         *,
@@ -454,6 +472,7 @@ class SalienceMemoryGraph:
             q_vec, pos_vec, neg_vec, now_epoch=now_epoch
         )
 
+    @_locked
     def close_open_loop(
         self,
         loop_node_id: str,
@@ -475,6 +494,7 @@ class SalienceMemoryGraph:
                 now_epoch=ts,
             )
 
+    @_locked
     def explain_belief_lineage(self, node_id: str) -> List[Dict[str, Any]]:
         """Traces backward along SUPERSEDES edges to explain what changed and why."""
         lineage: List[Dict[str, Any]] = []
@@ -548,6 +568,7 @@ class SalienceMemoryGraph:
 
         return descriptions, active_neighbors
 
+    @_locked
     def recall(
         self,
         query: str,
@@ -655,6 +676,7 @@ class SalienceMemoryGraph:
                     )
         return results
 
+    @_locked
     def list_active_rules(self, max_rules: Optional[int] = None) -> List[Dict[str, Any]]:
         limit = max_rules if max_rules is not None else self.cfg.attention_frame_max_rules
         rows = self._conn.execute(
@@ -669,6 +691,7 @@ class SalienceMemoryGraph:
         ).fetchall()
         return [{"rule_id": r["node_id"], "summary": r["summary"]} for r in rows]
 
+    @_locked
     def list_open_loops(self) -> List[Dict[str, Any]]:
         rows = self._conn.execute(
             """
@@ -680,6 +703,7 @@ class SalienceMemoryGraph:
         ).fetchall()
         return [{"loop_id": r["node_id"], "summary": r["summary"]} for r in rows]
 
+    @_locked
     def build_attention_frame(
         self,
         *,
@@ -758,12 +782,14 @@ class SalienceMemoryGraph:
             )
         return frame
 
+    @_locked
     def get_latest_attention_frame(self) -> Optional[Dict[str, Any]]:
         row = self._conn.execute(
             "SELECT frame_json FROM attention_frames ORDER BY created_at_epoch DESC LIMIT 1"
         ).fetchone()
         return json.loads(row["frame_json"]) if row else None
 
+    @_locked
     def run_consolidation_cycle(
         self,
         *,
@@ -854,6 +880,7 @@ class SalienceMemoryGraph:
             "exported_lora_records": exported_count,
         }
 
+    @_locked
     def get_telemetry_summary(self, now_epoch: Optional[float] = None) -> Dict[str, Any]:
         """Aggregates live memory, salience, priority-tier, causal-edge, and retrieval metrics."""
         ts = now_epoch if now_epoch is not None else time.time()

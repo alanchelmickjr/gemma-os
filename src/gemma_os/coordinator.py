@@ -20,6 +20,7 @@ from .gates import StorageBoundaryGate
 from .memory_graph import SalienceMemoryGraph
 from .proprioception import ProprioceptiveSnapshot
 from .salience import SalienceSignals
+from .vault import scrub_potential_secrets
 
 _STEWARD_SYSTEM_PROMPT = (
     "You are the Cooperative Memory Steward & Rule Navigator for GemmaOS. "
@@ -153,6 +154,7 @@ class CooperativeCoordinator:
         use_live_steward_if_up: bool = True,
     ) -> Dict[str, Any]:
         """PHASE_PRE_FRAME: Steward + deterministic anchors update graph and publish AttentionFrame."""
+        safe_message = scrub_potential_secrets(user_message)
         now_ts = time.time()
         snap: ProprioceptiveSnapshot = self.graph.sensor.capture(
             repo_root=repo_root,
@@ -160,7 +162,7 @@ class CooperativeCoordinator:
             active_symbols=active_symbols,
             now_epoch=now_ts,
         )
-        heur = deterministic_signal_heuristics(user_message, last_exit_code=last_exit_code)
+        heur = deterministic_signal_heuristics(safe_message, last_exit_code=last_exit_code)
         steward_parsed: Optional[Dict[str, Any]] = None
 
         if use_live_steward_if_up:
@@ -175,7 +177,7 @@ class CooperativeCoordinator:
                             {
                                 "role": "user",
                                 "content": (
-                                    f"Operator: {user_message}\n"
+                                    f"Operator: {safe_message}\n"
                                     f"State: branch={snap.git_branch}, exit_code={snap.last_exit_code}, "
                                     f"ssd_free_mib={snap.ssd_avail_mib}"
                                 ),
@@ -224,7 +226,7 @@ class CooperativeCoordinator:
             )
 
         return self.graph.build_attention_frame(
-            query=user_message,
+            query=safe_message,
             scene_summary=merged["scene_summary"],
             snapshot=snap,
             write_lease_active=write_lease_active,
@@ -241,7 +243,8 @@ class CooperativeCoordinator:
         temperature: float = 0.2,
     ) -> Dict[str, Any]:
         """PHASE_EXECUTIVE: Executive 26B-A4B consumes pinned AttentionFrame with 100% of GPU bus."""
-        frame = attention_frame or self.curate_pre_turn_frame(user_message)
+        safe_message = scrub_potential_secrets(user_message)
+        frame = attention_frame or self.curate_pre_turn_frame(safe_message)
         system_context = (
             "You are GemmaOS (26B-A4B Executive ML & Code Architect). "
             "Operate strictly within the cooperative AttentionFrame below. "
@@ -254,7 +257,7 @@ class CooperativeCoordinator:
                 port=self.cfg.executive_port,
                 messages=[
                     {"role": "system", "content": system_context},
-                    {"role": "user", "content": user_message},
+                    {"role": "user", "content": safe_message},
                 ],
                 enable_thinking=enable_thinking,
                 max_tokens=max_tokens,
@@ -262,9 +265,13 @@ class CooperativeCoordinator:
                 timeout_sec=self.cfg.http_request_timeout_seconds,
             )
         choice_msg = resp["choices"][0]["message"]
+        content_str = str(choice_msg.get("content") or "").strip()
+        reasoning_str = str(choice_msg.get("reasoning_content") or "").strip()
+        if not content_str and reasoning_str:
+            content_str = f"[Thinking trace reached token budget before final answer]\n{reasoning_str[-800:]}"
         return {
             "frame_id": frame["frame_id"],
-            "content": choice_msg.get("content", "").strip(),
-            "reasoning_content": choice_msg.get("reasoning_content", ""),
+            "content": content_str,
+            "reasoning_content": reasoning_str,
             "timings": resp.get("timings", {}),
         }

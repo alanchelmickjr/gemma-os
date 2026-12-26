@@ -14,6 +14,7 @@ import math
 import os
 import sqlite3
 import subprocess
+import threading
 import time
 import urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -134,12 +135,15 @@ class OnlinePlasticityEngine:
         cfg: GemmaOSConfig,
         conn: sqlite3.Connection,
         dim: int = 256,
+        lock: Optional[threading.RLock] = None,
     ) -> None:
         self.cfg = cfg
         self._conn = conn
         self.dim = dim
-        self._conn.executescript(_TRAINER_DDL)
-        self._weights: List[float] = self._load_or_init_weights()
+        self._lock = lock or threading.RLock()
+        with self._lock:
+            self._conn.executescript(_TRAINER_DDL)
+            self._weights: List[float] = self._load_or_init_weights()
 
     def _load_or_init_weights(self) -> List[float]:
         row = self._conn.execute(
@@ -164,22 +168,26 @@ class OnlinePlasticityEngine:
         return init_w
 
     def get_weights(self) -> List[float]:
-        return list(self._weights)
+        with self._lock:
+            return list(self._weights)
 
     def get_status(self) -> Dict[str, Any]:
-        row = self._conn.execute(
-            """
-            SELECT version, step_count, ema_loss, prev_weights_f32 IS NOT NULL AS can_rollback, updated_at_epoch
-            FROM learned_parameters WHERE param_key = ?
-            """,
-            (_METRIC_PARAM_KEY,),
-        ).fetchone()
-        pending = self._conn.execute(
-            "SELECT COUNT(*) AS cnt FROM contrastive_triplets WHERE replayed_cuda = 0"
-        ).fetchone()
-        total_triplets = self._conn.execute(
-            "SELECT COUNT(*) AS cnt FROM contrastive_triplets"
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT version, step_count, ema_loss, prev_weights_f32 IS NOT NULL AS can_rollback, updated_at_epoch
+                FROM learned_parameters WHERE param_key = ?
+                """,
+                (_METRIC_PARAM_KEY,),
+            ).fetchone()
+            pending = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM contrastive_triplets WHERE replayed_cuda = 0"
+            ).fetchone()
+            total_triplets = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM contrastive_triplets"
+            ).fetchone()
+            min_w = round(min(self._weights), 4)
+            max_w = round(max(self._weights), 4)
         return {
             "param_key": _METRIC_PARAM_KEY,
             "dim": self.dim,
@@ -189,8 +197,8 @@ class OnlinePlasticityEngine:
             "can_rollback": bool(row["can_rollback"]) if row else False,
             "pending_cuda_triplets": int(pending["cnt"]) if pending else 0,
             "total_triplets": int(total_triplets["cnt"]) if total_triplets else 0,
-            "min_weight": round(min(self._weights), 4),
-            "max_weight": round(max(self._weights), 4),
+            "min_weight": min_w,
+            "max_weight": max_w,
             "trainer_python_exists": os.path.isfile(self.cfg.trainer_python_bin),
         }
 
@@ -247,47 +255,48 @@ class OnlinePlasticityEngine:
             self.cfg.online_weight_decay,
         )
 
-        self._weights = w_after
-        row = self._conn.execute(
-            "SELECT version, step_count, ema_loss FROM learned_parameters WHERE param_key = ?",
-            (_METRIC_PARAM_KEY,),
-        ).fetchone()
-        prev_steps = int(row["step_count"]) if row else 0
-        prev_ver = int(row["version"]) if row else 1
-        prev_ema = float(row["ema_loss"]) if row else loss_before
-        new_ema = loss_after if prev_steps == 0 else (0.85 * prev_ema + 0.15 * loss_after)
+        with self._lock:
+            self._weights = w_after
+            row = self._conn.execute(
+                "SELECT version, step_count, ema_loss FROM learned_parameters WHERE param_key = ?",
+                (_METRIC_PARAM_KEY,),
+            ).fetchone()
+            prev_steps = int(row["step_count"]) if row else 0
+            prev_ver = int(row["version"]) if row else 1
+            prev_ema = float(row["ema_loss"]) if row else loss_before
+            new_ema = loss_after if prev_steps == 0 else (0.85 * prev_ema + 0.15 * loss_after)
 
-        with self._conn:
-            if record_triplet:
+            with self._conn:
+                if record_triplet:
+                    self._conn.execute(
+                        """
+                        INSERT INTO contrastive_triplets (
+                            created_at_epoch, query_f32, pos_f32, neg_f32, replayed_cuda
+                        ) VALUES (?, ?, ?, ?, 0)
+                        """,
+                        (ts, pack_f32(query_vec), pack_f32(pos_vec), pack_f32(neg_vec)),
+                    )
                 self._conn.execute(
                     """
-                    INSERT INTO contrastive_triplets (
-                        created_at_epoch, query_f32, pos_f32, neg_f32, replayed_cuda
-                    ) VALUES (?, ?, ?, ?, 0)
+                    UPDATE learned_parameters
+                    SET version = ?,
+                        step_count = ?,
+                        ema_loss = ?,
+                        prev_weights_f32 = ?,
+                        weights_f32 = ?,
+                        updated_at_epoch = ?
+                    WHERE param_key = ?
                     """,
-                    (ts, pack_f32(query_vec), pack_f32(pos_vec), pack_f32(neg_vec)),
+                    (
+                        prev_ver + 1,
+                        prev_steps + 1,
+                        new_ema,
+                        pack_f32(w_before),
+                        pack_f32(w_after),
+                        ts,
+                        _METRIC_PARAM_KEY,
+                    ),
                 )
-            self._conn.execute(
-                """
-                UPDATE learned_parameters
-                SET version = ?,
-                    step_count = ?,
-                    ema_loss = ?,
-                    prev_weights_f32 = ?,
-                    weights_f32 = ?,
-                    updated_at_epoch = ?
-                WHERE param_key = ?
-                """,
-                (
-                    prev_ver + 1,
-                    prev_steps + 1,
-                    new_ema,
-                    pack_f32(w_before),
-                    pack_f32(w_after),
-                    ts,
-                    _METRIC_PARAM_KEY,
-                ),
-            )
 
         return {
             "loss_before": round(loss_before, 6),
@@ -302,26 +311,27 @@ class OnlinePlasticityEngine:
 
     def rollback_parameters(self) -> bool:
         """Atomically restores prev_weights_f32 in one SQLite transaction."""
-        row = self._conn.execute(
-            "SELECT version, prev_weights_f32 FROM learned_parameters WHERE param_key = ?",
-            (_METRIC_PARAM_KEY,),
-        ).fetchone()
-        if row is None or not row["prev_weights_f32"]:
-            return False
-        restored = unpack_f32(row["prev_weights_f32"])
-        if len(restored) != self.dim:
-            return False
-        self._weights = restored
-        with self._conn:
-            self._conn.execute(
-                """
-                UPDATE learned_parameters
-                SET version = ?, weights_f32 = ?, prev_weights_f32 = NULL, updated_at_epoch = ?
-                WHERE param_key = ?
-                """,
-                (int(row["version"]) + 1, pack_f32(restored), time.time(), _METRIC_PARAM_KEY),
-            )
-        return True
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT version, prev_weights_f32 FROM learned_parameters WHERE param_key = ?",
+                (_METRIC_PARAM_KEY,),
+            ).fetchone()
+            if row is None or not row["prev_weights_f32"]:
+                return False
+            restored = unpack_f32(row["prev_weights_f32"])
+            if len(restored) != self.dim:
+                return False
+            self._weights = restored
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE learned_parameters
+                    SET version = ?, weights_f32 = ?, prev_weights_f32 = NULL, updated_at_epoch = ?
+                    WHERE param_key = ?
+                    """,
+                    (int(row["version"]) + 1, pack_f32(restored), time.time(), _METRIC_PARAM_KEY),
+                )
+            return True
 
     def run_cuda_replay_batch(
         self,
@@ -331,15 +341,17 @@ class OnlinePlasticityEngine:
         force_cpu_fallback: bool = False,
     ) -> Dict[str, Any]:
         """T2: Runs multi-epoch batch contrastive optimization on Volta CUDA0 PyTorch."""
-        rows = self._conn.execute(
-            """
-            SELECT triplet_id, query_f32, pos_f32, neg_f32
-            FROM contrastive_triplets
-            ORDER BY triplet_id DESC
-            LIMIT ?
-            """,
-            (max_triplets,),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT triplet_id, query_f32, pos_f32, neg_f32
+                FROM contrastive_triplets
+                ORDER BY triplet_id DESC
+                LIMIT ?
+                """,
+                (max_triplets,),
+            ).fetchall()
+            w_before = list(self._weights)
         if not rows:
             return {"replayed_triplets": 0, "backend": "none", "loss_before": 0.0, "loss_after": 0.0}
 
@@ -352,11 +364,10 @@ class OnlinePlasticityEngine:
             )
             for r in rows
         ]
-        w_before = list(self._weights)
 
         if not force_cpu_fallback and os.path.isfile(self.cfg.trainer_python_bin):
             os.makedirs(self.cfg.tmp_dir, exist_ok=True)
-            payload_file = os.path.join(self.cfg.tmp_dir, f"cuda_replay_{os.getpid()}.json")
+            payload_file = os.path.join(self.cfg.tmp_dir, f"cuda_replay_{os.getpid()}_{threading.get_ident()}.json")
             try:
                 with open(payload_file, "w", encoding="utf-8") as fh:
                     json.dump(
@@ -456,12 +467,13 @@ class OnlinePlasticityEngine:
             )
             for t in triplets
         ) / float(len(triplets))
-        with self._conn:
-            for tid, _, _, _ in triplets:
-                self._conn.execute(
-                    "UPDATE contrastive_triplets SET replayed_cuda = 1 WHERE triplet_id = ?",
-                    (tid,),
-                )
+        with self._lock:
+            with self._conn:
+                for tid, _, _, _ in triplets:
+                    self._conn.execute(
+                        "UPDATE contrastive_triplets SET replayed_cuda = 1 WHERE triplet_id = ?",
+                        (tid,),
+                    )
         return {
             "replayed_triplets": len(triplets),
             "backend": "analytic_cpu_fallback",
@@ -477,36 +489,37 @@ class OnlinePlasticityEngine:
         loss_after: float,
         triplet_ids: Sequence[int],
     ) -> None:
-        self._weights = list(w_after)
-        row = self._conn.execute(
-            "SELECT version, step_count FROM learned_parameters WHERE param_key = ?",
-            (_METRIC_PARAM_KEY,),
-        ).fetchone()
-        ver = (int(row["version"]) if row else 1) + 1
-        steps = (int(row["step_count"]) if row else 0) + 1
-        with self._conn:
-            self._conn.execute(
-                """
-                UPDATE learned_parameters
-                SET version = ?, step_count = ?, ema_loss = ?,
-                    prev_weights_f32 = ?, weights_f32 = ?, updated_at_epoch = ?
-                WHERE param_key = ?
-                """,
-                (
-                    ver,
-                    steps,
-                    loss_after,
-                    pack_f32(w_before),
-                    pack_f32(w_after),
-                    time.time(),
-                    _METRIC_PARAM_KEY,
-                ),
-            )
-            for tid in triplet_ids:
+        with self._lock:
+            self._weights = list(w_after)
+            row = self._conn.execute(
+                "SELECT version, step_count FROM learned_parameters WHERE param_key = ?",
+                (_METRIC_PARAM_KEY,),
+            ).fetchone()
+            ver = (int(row["version"]) if row else 1) + 1
+            steps = (int(row["step_count"]) if row else 0) + 1
+            with self._conn:
                 self._conn.execute(
-                    "UPDATE contrastive_triplets SET replayed_cuda = 1 WHERE triplet_id = ?",
-                    (tid,),
+                    """
+                    UPDATE learned_parameters
+                    SET version = ?, step_count = ?, ema_loss = ?,
+                        prev_weights_f32 = ?, weights_f32 = ?, updated_at_epoch = ?
+                    WHERE param_key = ?
+                    """,
+                    (
+                        ver,
+                        steps,
+                        loss_after,
+                        pack_f32(w_before),
+                        pack_f32(w_after),
+                        time.time(),
+                        _METRIC_PARAM_KEY,
+                    ),
                 )
+                for tid in triplet_ids:
+                    self._conn.execute(
+                        "UPDATE contrastive_triplets SET replayed_cuda = 1 WHERE triplet_id = ?",
+                        (tid,),
+                    )
 
 
 def hot_swap_llama_server_lora(

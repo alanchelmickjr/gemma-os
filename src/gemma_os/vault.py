@@ -16,6 +16,7 @@ import os
 import re
 import stat
 import subprocess
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -234,6 +235,7 @@ class EncryptedVault:
         self.key_path = os.path.abspath(key_path or os.path.join(cfg.data_dir, ".vault.key"))
         self.storage_gate.assert_allowed_storage_path(self.vault_path, purpose="open encrypted vault")
         self.storage_gate.assert_allowed_storage_path(self.key_path, purpose="open vault master key")
+        self._lock = threading.RLock()
         self._master_key = self._load_or_create_master_key()
 
     def _load_or_create_master_key(self) -> bytes:
@@ -278,44 +280,50 @@ class EncryptedVault:
         clean_key = key_name.strip()
         if not clean_key:
             raise ValueError("Vault key_name cannot be empty")
-        store = self._read_store()
-        now_ts = time.time()
-        store[clean_key] = {
-            "secret": secret_value,
-            "description": description.strip(),
-            "updated_at_epoch": now_ts,
-        }
-        self._write_store(store)
+        with self._lock:
+            store = self._read_store()
+            now_ts = time.time()
+            store[clean_key] = {
+                "secret": secret_value,
+                "description": description.strip(),
+                "updated_at_epoch": now_ts,
+            }
+            self._write_store(store)
+            mode_oct = oct(stat.S_IMODE(os.stat(self.vault_path).st_mode))
         return {
             "key_name": clean_key,
             "vault_ref": f"VAULT_REF:{clean_key}",
             "description": description.strip(),
             "updated_at_epoch": now_ts,
-            "vault_mode_octal": oct(stat.S_IMODE(os.stat(self.vault_path).st_mode)),
+            "vault_mode_octal": mode_oct,
         }
 
     def get_secret(self, key_name: str) -> str:
         """Internal privileged accessor—never exposed directly over MCP stdout."""
-        store = self._read_store()
+        with self._lock:
+            store = self._read_store()
         entry = store.get(key_name.strip())
         if entry is None:
             raise KeyError(f"Secret '{key_name}' not found in EncryptedVault")
         return str(entry["secret"])
 
     def has_secret(self, key_name: str) -> bool:
-        return key_name.strip() in self._read_store()
+        with self._lock:
+            return key_name.strip() in self._read_store()
 
     def delete_secret(self, key_name: str) -> bool:
-        store = self._read_store()
-        if key_name.strip() not in store:
-            return False
-        store.pop(key_name.strip(), None)
-        self._write_store(store)
-        return True
+        with self._lock:
+            store = self._read_store()
+            if key_name.strip() not in store:
+                return False
+            store.pop(key_name.strip(), None)
+            self._write_store(store)
+            return True
 
     def list_metadata(self) -> List[Dict[str, Any]]:
         """Returns safe metadata pointers only—zero secret values."""
-        store = self._read_store()
+        with self._lock:
+            store = self._read_store()
         return [
             {
                 "key_name": k,

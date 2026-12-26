@@ -61,199 +61,200 @@ class GemmaOSService:
 
     def handle(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         p = params or {}
-        with self._lock:
-            if method == "status":
-                snap = self.graph.sensor.capture(
-                    repo_root=p.get("repo_root") or os.path.join(self.cfg.storage_root, "gemma-os")
+        if method == "status":
+            snap = self.graph.sensor.capture(
+                repo_root=p.get("repo_root") or os.path.join(self.cfg.storage_root, "gemma-os")
+            )
+            return {
+                "db_path": self.graph.db_path,
+                "socket_path": self.cfg.socket_path,
+                "mode": "ARCHITECT_READ_ONLY" if self.cfg.architect_read_only_default else "STANDARD",
+                "steward_online": _probe_http_health(self.cfg.steward_host, self.cfg.steward_port),
+                "executive_online": _probe_http_health(self.cfg.executive_host, self.cfg.executive_port),
+                "active_rules": self.graph.list_active_rules(),
+                "open_loops": self.graph.list_open_loops(),
+                "vault_keys": self.vault.list_metadata(),
+                "proprioception": dataclasses.asdict(snap),
+            }
+
+        if method == "graph_telemetry":
+            return self.graph.get_telemetry_summary()
+
+        if method == "attention_frame":
+            query = str(p.get("query") or p.get("user_message") or "")
+            if not query.strip():
+                raise ValueError("'query' is required for attention_frame")
+            return self.coordinator.curate_pre_turn_frame(
+                query,
+                repo_root=p.get("repo_root"),
+                last_exit_code=int(p.get("last_exit_code", 0)),
+                active_symbols=p.get("active_symbols"),
+                write_lease_active=bool(p.get("write_lease_active", False)),
+                use_live_steward_if_up=bool(p.get("use_live_steward_if_up", True)),
+            )
+
+        if method == "recall":
+            query = str(p.get("query") or "")
+            recalls = self.graph.recall(
+                query,
+                max_slots=int(p["max_slots"]) if "max_slots" in p else None,
+            )
+            return {"recalls": [dataclasses.asdict(r) for r in recalls]}
+
+        if method == "store_memory":
+            kind = str(p.get("kind", "EPISODE")).upper()
+            summary = str(p.get("summary") or "")
+            if not summary.strip():
+                raise ValueError("'summary' cannot be empty")
+            priority = str(p.get("priority", "EPISODIC_STANDARD")).upper()
+            signals = SalienceSignals(
+                prediction_error=float(p.get("prediction_error", 0.35)),
+                consequence=float(p.get("consequence", 0.0)),
+                user_correction=float(p.get("user_correction", 0.0)),
+                commitment_loop=float(p.get("commitment_loop", 1.0 if kind == "OPEN_LOOP" else 0.0)),
+                rule_touch=float(p.get("rule_touch", 0.0)),
+            )
+            raw_edges = p.get("edges") or []
+            edges = [
+                (str(e["relation"]), str(e["target_node_id"]), float(e.get("weight", 1.0)), e.get("rationale"))
+                for e in raw_edges
+            ]
+            nid = self.graph.ingest_node(
+                kind=kind,
+                summary=summary,
+                signals=signals,
+                priority=priority,
+                detail=p.get("detail"),
+                edges=edges,
+                node_id=p.get("node_id"),
+            )
+            return {"node_id": nid, "kind": kind, "priority": priority}
+
+        if method == "add_rule":
+            rule_id = str(p["rule_id"])
+            summary = str(p["summary"])
+            nid = self.graph.add_rule(rule_id, summary)
+            return {"rule_id": nid}
+
+        if method == "supersede_belief":
+            new_id = self.graph.supersede_node(
+                old_node_id=str(p["old_node_id"]),
+                new_summary=str(p["new_summary"]),
+                rationale=str(p["rationale"]),
+                kind=p.get("kind"),
+            )
+            return {"new_node_id": new_id, "superseded_node_id": str(p["old_node_id"])}
+
+        if method == "explain_lineage":
+            return {"lineage": self.graph.explain_belief_lineage(str(p["node_id"]))}
+
+        if method == "close_loop":
+            self.graph.close_open_loop(
+                str(p["loop_id"]),
+                resolution_summary=p.get("resolution_summary"),
+            )
+            return {"closed_loop_id": str(p["loop_id"])}
+
+        if method == "consolidate":
+            return self.graph.run_consolidation_cycle(
+                export_jsonl=bool(p.get("export_jsonl", True))
+            )
+
+        if method == "consult_architect":
+            question = str(p["question"])
+            pre_frame = p.get("attention_frame")
+            return self.coordinator.run_executive_turn(
+                question,
+                attention_frame=pre_frame if isinstance(pre_frame, dict) else None,
+                enable_thinking=bool(p.get("enable_thinking", False)),
+                max_tokens=int(p.get("max_tokens", 1024)),
+                temperature=float(p.get("temperature", 0.2)),
+            )
+
+        if method == "dispatch_frontier_subagent":
+            frame = self.graph.get_latest_attention_frame()
+            frame_id = str(p.get("issued_by_frame_id") or (frame["frame_id"] if frame else ""))
+            if not frame_id:
+                built = self.coordinator.curate_pre_turn_frame(
+                    str(p["objective"]), use_live_steward_if_up=False
                 )
-                return {
-                    "db_path": self.graph.db_path,
-                    "socket_path": self.cfg.socket_path,
-                    "mode": "ARCHITECT_READ_ONLY" if self.cfg.architect_read_only_default else "STANDARD",
-                    "steward_online": _probe_http_health(self.cfg.steward_host, self.cfg.steward_port),
-                    "executive_online": _probe_http_health(self.cfg.executive_host, self.cfg.executive_port),
-                    "active_rules": self.graph.list_active_rules(),
-                    "open_loops": self.graph.list_open_loops(),
-                    "vault_keys": self.vault.list_metadata(),
-                    "proprioception": dataclasses.asdict(snap),
-                }
+                frame_id = built["frame_id"]
 
-            if method == "graph_telemetry":
-                return self.graph.get_telemetry_summary()
+            repo_root = str(p.get("repo_root") or os.path.join(self.cfg.storage_root, "gemma-os"))
+            allowed_paths: List[str] = list(p.get("allowed_paths") or [])
+            write_granted = bool(p.get("write_granted", False))
+            lease = WriteLease(
+                lease_id=f"lease_{uuid.uuid4().hex[:8]}",
+                repo_root=repo_root,
+                allowed_paths=allowed_paths,
+                forbidden_paths=list(p.get("forbidden_paths") or ["/tmp", ".env"]),
+                granted=write_granted,
+            )
+            active_rules = [
+                f"{r['rule_id']}: {r['summary']}" for r in self.graph.list_active_rules()
+            ]
+            order = SubagentWorkOrder(
+                work_order_id=str(p.get("work_order_id") or f"wo_{uuid.uuid4().hex[:10]}"),
+                issued_by_frame_id=frame_id,
+                objective=str(p["objective"]),
+                git_branch_required=str(p.get("git_branch_required", "feat/subagent-work")),
+                repo_root=repo_root,
+                write_lease=lease,
+                enforced_rules=list(p.get("enforced_rules") or active_rules),
+                required_commands=list(p.get("required_commands") or []),
+            )
+            return self.subagent_runner.dispatch(
+                order,
+                provider=p.get("provider"),
+            )
 
-            if method == "attention_frame":
-                query = str(p.get("query") or p.get("user_message") or "")
-                if not query.strip():
-                    raise ValueError("'query' is required for attention_frame")
-                return self.coordinator.curate_pre_turn_frame(
-                    query,
-                    repo_root=p.get("repo_root"),
-                    last_exit_code=int(p.get("last_exit_code", 0)),
-                    active_symbols=p.get("active_symbols"),
-                    write_lease_active=bool(p.get("write_lease_active", False)),
-                    use_live_steward_if_up=bool(p.get("use_live_steward_if_up", True)),
+        if method == "training_status":
+            return self.graph.plasticity.get_status()
+
+        if method == "train_feedback":
+            return self.graph.record_recall_feedback(
+                query=str(p["query"]),
+                positive_node_id=str(p["positive_node_id"]),
+                negative_node_id=str(p["negative_node_id"]),
+            )
+
+        if method == "train_cuda_replay":
+            epochs = int(p.get("epochs", 12))
+            with self.arbiter.acquire_gpu_phase("PHASE_IDLE_CONSOLIDATION"):
+                return self.graph.plasticity.run_cuda_replay_batch(
+                    epochs=epochs,
+                    force_cpu_fallback=bool(p.get("force_cpu_fallback", False)),
                 )
 
-            if method == "recall":
-                query = str(p.get("query") or "")
-                recalls = self.graph.recall(
-                    query,
-                    max_slots=int(p["max_slots"]) if "max_slots" in p else None,
-                )
-                return {"recalls": [dataclasses.asdict(r) for r in recalls]}
+        if method == "rollback_training":
+            ok = self.graph.plasticity.rollback_parameters()
+            return {"rolled_back": ok, "status": self.graph.plasticity.get_status()}
 
-            if method == "store_memory":
-                kind = str(p.get("kind", "EPISODE")).upper()
-                summary = str(p.get("summary") or "")
-                if not summary.strip():
-                    raise ValueError("'summary' cannot be empty")
-                priority = str(p.get("priority", "EPISODIC_STANDARD")).upper()
-                signals = SalienceSignals(
-                    prediction_error=float(p.get("prediction_error", 0.35)),
-                    consequence=float(p.get("consequence", 0.0)),
-                    user_correction=float(p.get("user_correction", 0.0)),
-                    commitment_loop=float(p.get("commitment_loop", 1.0 if kind == "OPEN_LOOP" else 0.0)),
-                    rule_touch=float(p.get("rule_touch", 0.0)),
-                )
-                raw_edges = p.get("edges") or []
-                edges = [
-                    (str(e["relation"]), str(e["target_node_id"]), float(e.get("weight", 1.0)), e.get("rationale"))
-                    for e in raw_edges
-                ]
-                nid = self.graph.ingest_node(
-                    kind=kind,
-                    summary=summary,
-                    signals=signals,
-                    priority=priority,
-                    detail=p.get("detail"),
-                    edges=edges,
-                    node_id=p.get("node_id"),
-                )
-                return {"node_id": nid, "kind": kind, "priority": priority}
+        if method == "vault_list":
+            return {"vault_keys": self.vault.list_metadata()}
 
-            if method == "add_rule":
-                rule_id = str(p["rule_id"])
-                summary = str(p["summary"])
-                nid = self.graph.add_rule(rule_id, summary)
-                return {"rule_id": nid}
+        if method == "vault_set":
+            key_name = str(p["key_name"])
+            secret_val = str(p["secret_value"])
+            desc = str(p.get("description") or "")
+            meta = self.vault.set_secret(key_name, secret_val, description=desc)
+            ptr_id = self.graph.register_vault_pointer(key_name, desc)
+            meta["pointer_node_id"] = ptr_id
+            return meta
 
-            if method == "supersede_belief":
-                new_id = self.graph.supersede_node(
-                    old_node_id=str(p["old_node_id"]),
-                    new_summary=str(p["new_summary"]),
-                    rationale=str(p["rationale"]),
-                    kind=p.get("kind"),
-                )
-                return {"new_node_id": new_id, "superseded_node_id": str(p["old_node_id"])}
+        if method == "vault_exec_sudo":
+            argv = [str(x) for x in (p.get("argv") or [])]
+            key_name = str(p.get("key_name") or "host_sudo_password")
+            rc, out, err = self.vault.exec_sudo(argv, key_name=key_name)
+            self.graph.ingest_node(
+                kind="DECISION" if rc == 0 else "CORRECTION",
+                summary=f"Privileged vault exec_sudo ({'OK' if rc == 0 else 'FAIL'}): {' '.join(argv)[:120]}",
+                signals=SalienceSignals(consequence=0.85, rule_touch=0.6),
+                priority="OPERATIONAL_HIGH" if rc != 0 else "EPISODIC_STANDARD",
+            )
+            return {"return_code": rc, "stdout": out.strip(), "stderr": err.strip()}
 
-            if method == "explain_lineage":
-                return {"lineage": self.graph.explain_belief_lineage(str(p["node_id"]))}
-
-            if method == "close_loop":
-                self.graph.close_open_loop(
-                    str(p["loop_id"]),
-                    resolution_summary=p.get("resolution_summary"),
-                )
-                return {"closed_loop_id": str(p["loop_id"])}
-
-            if method == "consolidate":
-                return self.graph.run_consolidation_cycle(
-                    export_jsonl=bool(p.get("export_jsonl", True))
-                )
-
-            if method == "consult_architect":
-                question = str(p["question"])
-                return self.coordinator.run_executive_turn(
-                    question,
-                    enable_thinking=bool(p.get("enable_thinking", False)),
-                    max_tokens=int(p.get("max_tokens", 1024)),
-                    temperature=float(p.get("temperature", 0.2)),
-                )
-
-            if method == "dispatch_frontier_subagent":
-                frame = self.graph.get_latest_attention_frame()
-                frame_id = str(p.get("issued_by_frame_id") or (frame["frame_id"] if frame else ""))
-                if not frame_id:
-                    built = self.coordinator.curate_pre_turn_frame(
-                        str(p["objective"]), use_live_steward_if_up=False
-                    )
-                    frame_id = built["frame_id"]
-
-                repo_root = str(p.get("repo_root") or os.path.join(self.cfg.storage_root, "gemma-os"))
-                allowed_paths: List[str] = list(p.get("allowed_paths") or [])
-                write_granted = bool(p.get("write_granted", False))
-                lease = WriteLease(
-                    lease_id=f"lease_{uuid.uuid4().hex[:8]}",
-                    repo_root=repo_root,
-                    allowed_paths=allowed_paths,
-                    forbidden_paths=list(p.get("forbidden_paths") or ["/tmp", ".env"]),
-                    granted=write_granted,
-                )
-                active_rules = [
-                    f"{r['rule_id']}: {r['summary']}" for r in self.graph.list_active_rules()
-                ]
-                order = SubagentWorkOrder(
-                    work_order_id=str(p.get("work_order_id") or f"wo_{uuid.uuid4().hex[:10]}"),
-                    issued_by_frame_id=frame_id,
-                    objective=str(p["objective"]),
-                    git_branch_required=str(p.get("git_branch_required", "feat/subagent-work")),
-                    repo_root=repo_root,
-                    write_lease=lease,
-                    enforced_rules=list(p.get("enforced_rules") or active_rules),
-                    required_commands=list(p.get("required_commands") or []),
-                )
-                return self.subagent_runner.dispatch(
-                    order,
-                    provider=p.get("provider"),
-                )
-
-            if method == "training_status":
-                return self.graph.plasticity.get_status()
-
-            if method == "train_feedback":
-                return self.graph.record_recall_feedback(
-                    query=str(p["query"]),
-                    positive_node_id=str(p["positive_node_id"]),
-                    negative_node_id=str(p["negative_node_id"]),
-                )
-
-            if method == "train_cuda_replay":
-                epochs = int(p.get("epochs", 12))
-                with self.arbiter.acquire_gpu_phase("PHASE_IDLE_CONSOLIDATION"):
-                    return self.graph.plasticity.run_cuda_replay_batch(
-                        epochs=epochs,
-                        force_cpu_fallback=bool(p.get("force_cpu_fallback", False)),
-                    )
-
-            if method == "rollback_training":
-                ok = self.graph.plasticity.rollback_parameters()
-                return {"rolled_back": ok, "status": self.graph.plasticity.get_status()}
-
-            if method == "vault_list":
-                return {"vault_keys": self.vault.list_metadata()}
-
-            if method == "vault_set":
-                key_name = str(p["key_name"])
-                secret_val = str(p["secret_value"])
-                desc = str(p.get("description") or "")
-                meta = self.vault.set_secret(key_name, secret_val, description=desc)
-                ptr_id = self.graph.register_vault_pointer(key_name, desc)
-                meta["pointer_node_id"] = ptr_id
-                return meta
-
-            if method == "vault_exec_sudo":
-                argv = [str(x) for x in (p.get("argv") or [])]
-                key_name = str(p.get("key_name") or "host_sudo_password")
-                rc, out, err = self.vault.exec_sudo(argv, key_name=key_name)
-                self.graph.ingest_node(
-                    kind="DECISION" if rc == 0 else "CORRECTION",
-                    summary=f"Privileged vault exec_sudo ({'OK' if rc == 0 else 'FAIL'}): {' '.join(argv)[:120]}",
-                    signals=SalienceSignals(consequence=0.85, rule_touch=0.6),
-                    priority="OPERATIONAL_HIGH" if rc != 0 else "EPISODIC_STANDARD",
-                )
-                return {"return_code": rc, "stdout": out.strip(), "stderr": err.strip()}
-
-            raise ValueError(f"Unknown GemmaOS RPC method '{method}'")
+        raise ValueError(f"Unknown GemmaOS RPC method '{method}'")
 
 
 _UNIX_PATH_SAFE_LEN = 100

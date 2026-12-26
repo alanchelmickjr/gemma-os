@@ -210,6 +210,7 @@ class ConversationalSession:
                     "consult_architect",
                     {
                         "question": composed_prompt,
+                        "attention_frame": frame,
                         "enable_thinking": self.enable_thinking,
                         "max_tokens": 1024,
                     },
