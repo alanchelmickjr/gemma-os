@@ -185,6 +185,8 @@ class MasterOrchestrator:
             kv,
             "-c",
             str(ctx),
+            "-np",
+            "1",
         ]
         if self.cfg.cpu_pinning_enabled:
             cmd.extend(

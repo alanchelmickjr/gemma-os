@@ -14,6 +14,12 @@ Implements Section 4 of docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md:
 import json
 import os
 import re
+
+# Prevent OpenBLAS / MKL / NumExpr multi-thread spinlocks on 30ms streaming matrix ops
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "2")
 import select
 import signal
 import subprocess
@@ -320,7 +326,7 @@ class PowerConfLedController:
                 if (b1 & POWERCONF_INPUT_MUTE_BIT) != 0:
                     desired = not desired
                     changed = True
-        return desired if changed else None
+        return desired if (changed and desired != bool(current_muted)) else None
 
     def poll_mute_button_pressed(self) -> bool:
         """Backward-compatible wrapper returning True when hardware mute transitions from False -> True."""
@@ -1295,6 +1301,10 @@ class VoiceDaemonManager:
         env["PYTHONPATH"] = f"{src_dir}:{env.get('PYTHONPATH', '')}".rstrip(":")
         env["TMPDIR"] = self.cfg.tmp_dir
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["OPENBLAS_NUM_THREADS"] = "1"
+        env["MKL_NUM_THREADS"] = "1"
+        env["NUMEXPR_NUM_THREADS"] = "1"
+        env["OMP_NUM_THREADS"] = str(self.cfg.asr_num_threads)
 
         with open(self.log_file, "a", encoding="utf-8") as lf:
             proc = subprocess.Popen(
@@ -1414,6 +1424,12 @@ _GEMMA_PRIME_PHONETIC_STEMS = {
     "jemaprime",
     "jimmaprime",
     "jimaprime",
+    "jimofprime",
+    "jimupprime",
+    "jemofprime",
+    "jemupprime",
+    "gemofprime",
+    "gemupprime",
     "jimmprime",
     "jimprime",
     "jemprime",
@@ -1476,7 +1492,13 @@ def match_wakeword_utterance(
                     len(tail_collapsed) >= 6
                     and tail_collapsed[0] in ("g", "j")
                     and tail_collapsed.endswith(("prime", "prim", "pryme", "pime", "time", "primeme"))
-                    and difflib.SequenceMatcher(None, tail_collapsed, "gemmaprime").ratio() >= 0.72
+                    and (
+                        difflib.SequenceMatcher(None, tail_collapsed, "gemmaprime").ratio() >= 0.70
+                        or (
+                            len(tail_collapsed) <= 13
+                            and tail_collapsed.startswith(("gem", "jem", "jim", "gma", "jen", "gam"))
+                        )
+                    )
                 )
                 if is_stem or is_fuzzy:
                     end_pos = matches[i + k].end()
@@ -1535,6 +1557,10 @@ def run_full_duplex_voice_loop(
             env["PYTHONPATH"] = f"{src_dir}:{env.get('PYTHONPATH', '')}".rstrip(":")
             env["TMPDIR"] = cfg.tmp_dir
             env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["OPENBLAS_NUM_THREADS"] = "1"
+            env["MKL_NUM_THREADS"] = "1"
+            env["NUMEXPR_NUM_THREADS"] = "1"
+            env["OMP_NUM_THREADS"] = str(cfg.asr_num_threads)
             args = [cfg.trainer_python_bin, "-B", "-m", "gemma_os.cli", "voice"]
             if probe_only:
                 args.append("--probe")

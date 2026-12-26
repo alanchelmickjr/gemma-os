@@ -536,11 +536,11 @@ class CooperativeCoordinator:
             "Speak naturally, directly, and concisely like a sharp human engineering partner—NEVER output fake sci-fi headers like "
             "'[SYSTEM STATUS: ...]' or '[MODE: ...]'. Respect enforced_rules, track open_loops & temporal context accurately, "
             "and use your Bubblewrap tools whenever live repo, system, LAN, or web verification helps."
+            + (_EXECUTIVE_TOOLS_PROMPT if tools_active else "")
             + voice_hint
             + "\n\n"
             + temporal_ctx["context_block"]
             + f"\n\nATTENTION_FRAME_JSON:\n{json.dumps(frame, indent=2)}"
-            + (_EXECUTIVE_TOOLS_PROMPT if tools_active else "")
         )
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": system_context},

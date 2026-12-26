@@ -62,6 +62,8 @@ class MicroWakeWordAndSttPipelineTest(unittest.TestCase):
 
     def test_widened_wakeword_phonetic_matcher_catches_clipped_variants(self) -> None:
         self.assertEqual(match_wakeword_utterance("Hello, Jimm prime."), (True, ""))
+        self.assertEqual(match_wakeword_utterance("Hello, Jim of Prime."), (True, ""))
+        self.assertEqual(match_wakeword_utterance("Hello, Jim up Prime."), (True, ""))
         self.assertEqual(match_wakeword_utterance("Hello Gma prime"), (True, ""))
         self.assertEqual(match_wakeword_utterance("Hello, Gemma Primeme."), (True, ""))
         self.assertEqual(

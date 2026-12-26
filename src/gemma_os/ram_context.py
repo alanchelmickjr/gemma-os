@@ -228,10 +228,9 @@ class FreeRamContextManager:
             tail_ids: Set[int] = set()
             used_verbatim_tokens = 0
             for item in reversed(self._recent_stream):
-                stamp = time.strftime("%H:%M:%S", time.localtime(float(item["created_at_epoch"])))
-                age = format_elapsed_delta(ts - float(item["created_at_epoch"]))
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(item["created_at_epoch"])))
                 snippet = (
-                    f"[{stamp} | {age} | {item.get('channel', 'TEXT')}]\n"
+                    f"[{stamp} | {item.get('channel', 'TEXT')}]\n"
                     f"Operator: {item.get('user_text', '')}\n"
                     f"GemmaOS: {item.get('reply_text', '')}"
                 )
@@ -274,24 +273,27 @@ class FreeRamContextManager:
                 used_pinned_tokens += toks
                 pinned_selected.append(block)
 
-            sections: List[str] = [
+            # KV-Cache Prefix-Stable Ordering: immutable append-only dialogue stream FIRST,
+            # followed by pinned episodes and dynamic wall-clock/RAM telemetry at the tail!
+            sections: List[str] = []
+            if tail_selected:
+                sections.append(
+                    "CONTINUOUS_TEMPORAL_DIALOGUE_STREAM (Most recent chronological turns):\n"
+                    + "\n\n".join(t["formatted"] for t in tail_selected)
+                )
+            if pinned_selected:
+                sections.append(
+                    "HIGH_VALUE_RAM_PINNED_HISTORY (Older high-salience exchanges retained in RAM):\n"
+                    + "\n".join(pinned_selected)
+                )
+            sections.append(
                 "TEMPORAL_AWARENESS_AND_RAM_BUDGET:\n"
                 f"- Current Local Time: {now_str}\n"
                 f"- Time Since Operator's Previous Message: {idle_delta_str}\n"
                 f"- Unified RAM Free: {budgets['avail_ram_mib']} MiB "
                 f"(Dynamic Continuous Context Budget: {total_budget} tokens; "
                 f"Resident High-Value RAM Episodes: {len(self._hot_bank)})"
-            ]
-            if pinned_selected:
-                sections.append(
-                    "HIGH_VALUE_RAM_PINNED_HISTORY (Older high-salience exchanges retained in RAM):\n"
-                    + "\n".join(pinned_selected)
-                )
-            if tail_selected:
-                sections.append(
-                    "CONTINUOUS_TEMPORAL_DIALOGUE_STREAM (Most recent chronological turns):\n"
-                    + "\n\n".join(t["formatted"] for t in tail_selected)
-                )
+            )
 
             return {
                 "now_local": now_str,
