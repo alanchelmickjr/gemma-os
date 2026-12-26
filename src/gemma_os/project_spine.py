@@ -198,7 +198,7 @@ class ProjectJobSpine:
         self.auto_scan_dirs = (
             list(auto_scan_dirs)
             if auto_scan_dirs is not None
-            else [os.path.expanduser("~"), cfg.storage_root]
+            else [os.path.join(cfg.storage_root, "gemma-os")]
         )
         with self.graph._lock:
             self.graph._conn.executescript(_SPINE_DDL)
