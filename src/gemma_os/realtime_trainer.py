@@ -107,7 +107,8 @@ def _project_weights(
     if mean_val <= _EPS:
         return [1.0] * dim
     normed = [x / mean_val for x in clipped]
-    return [max(min_w, min(max_w, x)) for x in normed]
+    bounded = [max(min_w, min(max_w, x)) for x in normed]
+    return unpack_f32(pack_f32(bounded))
 
 
 def compute_margin_loss(
