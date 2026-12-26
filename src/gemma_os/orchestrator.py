@@ -186,6 +186,19 @@ class MasterOrchestrator:
             "-c",
             str(ctx),
         ]
+        if self.cfg.cpu_pinning_enabled:
+            cmd.extend(
+                [
+                    "--threads",
+                    str(self.cfg.llm_num_threads),
+                    "--threads-batch",
+                    str(self.cfg.llm_num_threads),
+                    "--cpu-range",
+                    self.cfg.llm_cpu_range,
+                    "--cpu-range-batch",
+                    self.cfg.llm_cpu_range,
+                ]
+            )
         proc = subprocess.Popen(
             cmd,
             stdout=lf,

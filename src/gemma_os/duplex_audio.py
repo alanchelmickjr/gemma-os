@@ -26,6 +26,11 @@ from .chat_session import ConversationalSession
 from .config import GemmaOSConfig
 from .gates import StorageBoundaryGate
 from .vault import scrub_potential_secrets
+from .wakeword import (
+    HybridAcousticWakeWordEngine,
+    WakeDetectionEvent,
+    apply_thread_or_process_affinity,
+)
 
 _KOKORO_VOICES: Dict[str, int] = {
     "af_heart": 3,
@@ -612,7 +617,7 @@ class InterruptibleKokoroMouth:
                     lexicon=",".join(lexicons),
                 ),
                 provider="cpu",
-                num_threads=6,
+                num_threads=cfg.tts_num_threads,
             ),
             max_num_sentences=1,
         )
@@ -662,6 +667,11 @@ class InterruptibleKokoroMouth:
         return np.array(audio.samples, dtype=np.float32), int(audio.sample_rate)
 
     def _synthesize_48k_pcm(self, sentence: str) -> bytes:
+        if self.cfg.cpu_pinning_enabled:
+            apply_thread_or_process_affinity(
+                self.cfg.voice_tts_cpu_cores,
+                pid_or_tid=threading.get_native_id(),
+            )
         cached = self._pcm_cache.get(sentence)
         if cached is not None:
             return cached
@@ -719,6 +729,12 @@ class InterruptibleKokoroMouth:
     ) -> None:
         from concurrent.futures import Future, ThreadPoolExecutor
 
+        if self.cfg.cpu_pinning_enabled:
+            apply_thread_or_process_affinity(
+                self.cfg.voice_tts_cpu_cores,
+                pid_or_tid=threading.get_native_id(),
+            )
+
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 next_future: Optional[Future] = pool.submit(self._synthesize_48k_pcm, sentences[0])
@@ -768,31 +784,97 @@ class InterruptibleKokoroMouth:
                 on_complete(was_interrupted)
 
 
+def _build_offline_recognizer(cfg: GemmaOSConfig) -> Tuple[Any, str]:
+    """Builds the configured non-LLM offline ASR recognizer (Moonshine -> Parakeet -> SenseVoice)."""
+    import sherpa_onnx
+
+    pref = cfg.asr_backend
+    order: List[str]
+    if pref == "moonshine":
+        order = ["moonshine", "parakeet", "sensevoice"]
+    elif pref == "parakeet":
+        order = ["parakeet", "moonshine", "sensevoice"]
+    elif pref == "sensevoice":
+        order = ["sensevoice", "moonshine", "parakeet"]
+    else:
+        order = ["moonshine", "parakeet", "sensevoice"]
+
+    for candidate in order:
+        if candidate == "moonshine":
+            mdir = cfg.moonshine_model_dir
+            prep = os.path.join(mdir, "preprocess.onnx")
+            enc = os.path.join(mdir, "encode.int8.onnx")
+            unc = os.path.join(mdir, "uncached_decode.int8.onnx")
+            cac = os.path.join(mdir, "cached_decode.int8.onnx")
+            tok = os.path.join(mdir, "tokens.txt")
+            if all(os.path.isfile(p) for p in (prep, enc, unc, cac, tok)):
+                rec = sherpa_onnx.OfflineRecognizer.from_moonshine(
+                    preprocessor=prep,
+                    encoder=enc,
+                    uncached_decoder=unc,
+                    cached_decoder=cac,
+                    tokens=tok,
+                    num_threads=cfg.asr_num_threads,
+                    provider="cpu",
+                )
+                return rec, "moonshine-base-en-int8"
+        elif candidate == "parakeet":
+            pdir = cfg.parakeet_model_dir
+            enc = os.path.join(pdir, "encoder.int8.onnx")
+            dec = os.path.join(pdir, "decoder.int8.onnx")
+            joi = os.path.join(pdir, "joiner.int8.onnx")
+            tok = os.path.join(pdir, "tokens.txt")
+            if all(os.path.isfile(p) for p in (enc, dec, joi, tok)):
+                rec = sherpa_onnx.OfflineRecognizer.from_transducer(
+                    encoder=enc,
+                    decoder=dec,
+                    joiner=joi,
+                    tokens=tok,
+                    num_threads=cfg.asr_num_threads,
+                    sample_rate=cfg.asr_sample_rate_hz,
+                    model_type="nemo_transducer",
+                    provider="cpu",
+                )
+                return rec, "parakeet-tdt-0.6b-v2-int8"
+        elif candidate == "sensevoice":
+            sv_model = os.path.join(cfg.sensevoice_model_dir, "model.int8.onnx")
+            sv_tokens = os.path.join(cfg.sensevoice_model_dir, "tokens.txt")
+            if os.path.isfile(sv_model) and os.path.isfile(sv_tokens):
+                rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                    model=sv_model,
+                    tokens=sv_tokens,
+                    language=cfg.asr_language,
+                    use_itn=True,
+                    num_threads=cfg.asr_num_threads,
+                    sample_rate=cfg.asr_sample_rate_hz,
+                    feature_dim=80,
+                    provider="cpu",
+                )
+                return rec, "sensevoice-small-int8"
+
+    raise FileNotFoundError(
+        f"No valid ASR model found across moonshine ({cfg.moonshine_model_dir}), "
+        f"parakeet ({cfg.parakeet_model_dir}), or sensevoice ({cfg.sensevoice_model_dir})"
+    )
+
+
 class AlwaysOpenPowerConfEars:
-    """Continuous 48 kHz parec capture + Silero VAD + SenseVoice-Small ASR with barge-in hook."""
+    """Direct 16 kHz parec capture + 450 ms pre-roll ring + microWakeWord/KWS + Moonshine/Parakeet ASR."""
 
     def __init__(self, cfg: GemmaOSConfig, pa_source: str) -> None:
+        import numpy as np
         import sherpa_onnx
 
         self.cfg = cfg
         self.pa_source = pa_source
-        sv_model = os.path.join(cfg.sensevoice_model_dir, "model.int8.onnx")
-        sv_tokens = os.path.join(cfg.sensevoice_model_dir, "tokens.txt")
-        if not os.path.isfile(sv_model):
-            raise FileNotFoundError(f"SenseVoice int8 ONNX not found at {sv_model}")
         if not os.path.isfile(cfg.silero_vad_model_path):
             raise FileNotFoundError(f"Silero VAD ONNX not found at {cfg.silero_vad_model_path}")
 
-        self.recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-            model=sv_model,
-            tokens=sv_tokens,
-            language=cfg.asr_language,
-            use_itn=True,
-            num_threads=4,
-            sample_rate=cfg.asr_sample_rate_hz,
-            feature_dim=80,
-            provider="cpu",
-        )
+        if cfg.cpu_pinning_enabled:
+            apply_thread_or_process_affinity(cfg.voice_asr_cpu_cores, pid_or_tid=0)
+
+        self.recognizer, self.active_asr_backend = _build_offline_recognizer(cfg)
+        self.wakeword_engine = HybridAcousticWakeWordEngine(cfg)
         vad_cfg = sherpa_onnx.VadModelConfig(
             silero_vad=sherpa_onnx.SileroVadModelConfig(
                 model=cfg.silero_vad_model_path,
@@ -807,6 +889,11 @@ class AlwaysOpenPowerConfEars:
             provider="cpu",
         )
         self.vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=30)
+        self._ring_capacity = max(8000, int(cfg.asr_sample_rate_hz * 2.5))
+        self._ring_buf = np.zeros(self._ring_capacity, dtype=np.float32)
+        self._total_samples_fed = 0
+        self._pending_wake_event: Optional[WakeDetectionEvent] = None
+        self.last_wake_event: Optional[WakeDetectionEvent] = None
         self._stream_proc: Optional[subprocess.Popen] = None
         self._verified_live_pcm = False
         self._startup_zero_chunks = 0
@@ -815,11 +902,12 @@ class AlwaysOpenPowerConfEars:
     def _ensure_stream(self) -> None:
         if self._stream_proc is not None and self._stream_proc.poll() is None:
             return
+        # Direct 16 kHz capture from PulseAudio eliminates stateless 32 ms Python FIR block clicks & 36% idle CPU
         self._stream_proc = subprocess.Popen(
             [
                 "parec",
                 f"--device={self.pa_source}",
-                f"--rate={self.cfg.audio_sample_rate_hz}",
+                f"--rate={self.cfg.asr_sample_rate_hz}",
                 "--channels=1",
                 "--format=s16le",
                 f"--latency-msec={self.cfg.audio_capture_latency_ms}",
@@ -828,14 +916,16 @@ class AlwaysOpenPowerConfEars:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
+        if self.cfg.cpu_pinning_enabled and self._stream_proc.pid:
+            apply_thread_or_process_affinity(self.cfg.voice_asr_cpu_cores, pid_or_tid=self._stream_proc.pid)
 
     def read_probe_stats(self, duration_sec: float = 0.4) -> Dict[str, Any]:
-        """Captures a brief window of raw 48 kHz samples and returns peak & RMS liveness stats."""
+        """Captures a brief window of 16 kHz samples and returns peak & RMS liveness stats."""
         import numpy as np
 
         self._ensure_stream()
         assert self._stream_proc is not None and self._stream_proc.stdout is not None
-        n_bytes = max(4800, int(self.cfg.audio_sample_rate_hz * duration_sec) * 2)
+        n_bytes = max(1600, int(self.cfg.asr_sample_rate_hz * duration_sec) * 2)
         raw = self._stream_proc.stdout.read(n_bytes)
         if not raw or len(raw) < 2:
             return {"samples": 0, "nonzero": 0, "peak": 0, "rms": 0.0}
@@ -845,20 +935,35 @@ class AlwaysOpenPowerConfEars:
         nz = int(np.count_nonzero(pcm))
         return {"samples": int(pcm.size), "nonzero": nz, "peak": peak, "rms": round(rms, 2)}
 
+    def _prepend_preroll(self, seg_start: int, seg_samples: Any) -> Any:
+        """Prepends up to `cfg.audio_preroll_ms` preceding samples from the circular ring buffer."""
+        import numpy as np
+
+        preroll_n = int(self.cfg.asr_sample_rate_hz * self.cfg.audio_preroll_ms / 1000.0)
+        if preroll_n <= 0 or self._total_samples_fed <= 0:
+            return seg_samples
+        clamped_end = min(int(seg_start), self._total_samples_fed)
+        earliest_in_ring = max(0, self._total_samples_fed - self._ring_capacity)
+        want_start = max(earliest_in_ring, clamped_end - preroll_n)
+        if clamped_end <= want_start:
+            return seg_samples
+        idxs = np.arange(want_start, clamped_end, dtype=np.int64) % self._ring_capacity
+        return np.concatenate([self._ring_buf[idxs], seg_samples])
+
     def poll_next_utterance(
         self,
         *,
         muted: bool = False,
+        standby_wakeword_only: bool = False,
         on_speech_onset: Optional[Callable[[], None]] = None,
     ) -> Optional[str]:
-        """Streams continuously, triggers on_speech_onset immediately for barge-in, returns transcript."""
+        """Streams 16 kHz PCM continuously, runs acoustic wakeword + pre-rolled ASR, and returns transcript."""
         import numpy as np
-        from scipy.signal import resample_poly
 
         self._ensure_stream()
-        down_factor = self.cfg.audio_sample_rate_hz // self.cfg.asr_sample_rate_hz
-        vad_window = 512
-        bytes_per_chunk = vad_window * down_factor * 2  # int16 = 2 bytes
+        self.last_wake_event = None
+        vad_window = 512  # 32 ms @ 16 kHz
+        bytes_per_chunk = vad_window * 2  # int16 = 2 bytes
 
         assert self._stream_proc is not None and self._stream_proc.stdout is not None
         raw = self._stream_proc.stdout.read(bytes_per_chunk)
@@ -868,6 +973,8 @@ class AlwaysOpenPowerConfEars:
 
         if muted:
             self._startup_zero_chunks = 0
+            self._pending_wake_event = None
+            self.wakeword_engine.reset()
             while not self.vad.empty():
                 self.vad.pop()
             if hasattr(self.vad, "reset"):
@@ -882,24 +989,77 @@ class AlwaysOpenPowerConfEars:
                 self._startup_zero_chunks = 0
                 rms = float(np.sqrt(np.mean(pcm_i16.astype(np.float32) ** 2)))
                 _voice_log(
-                    f"PowerConf 6-mic hardware AEC stream verified live (peak={peak}, rms={rms:.1f})"
+                    f"PowerConf 6-mic hardware AEC 16 kHz stream verified live "
+                    f"(peak={peak}, rms={rms:.1f}, asr={self.active_asr_backend}, "
+                    f"wake={','.join(self.wakeword_engine.active_backends())})"
                 )
 
-        chunk_48k = pcm_i16.astype(np.float32) / 32768.0
-        chunk_16k = resample_poly(chunk_48k, 1, down_factor).astype(np.float32)
-        self.vad.accept_waveform(chunk_16k.tolist())
+        raw_f32 = pcm_i16.astype(np.float32) / 32768.0
+        if abs(self.cfg.audio_digital_pregain - 1.0) > 1e-3:
+            chunk_16k = np.tanh(raw_f32 * self.cfg.audio_digital_pregain).astype(np.float32)
+            wake_pcm_s16 = (np.clip(chunk_16k, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+        else:
+            chunk_16k = raw_f32
+            wake_pcm_s16 = raw
 
-        # Instantaneous barge-in trigger while operator is still mid-sentence!
-        if on_speech_onset is not None and hasattr(self.vad, "is_speech_detected"):
-            if self.vad.is_speech_detected():
-                on_speech_onset()
+        # Write into sample-accurate 2.5s circular pre-roll ring buffer
+        write_idxs = np.arange(
+            self._total_samples_fed,
+            self._total_samples_fed + vad_window,
+            dtype=np.int64,
+        ) % self._ring_capacity
+        self._ring_buf[write_idxs] = chunk_16k
+        self._total_samples_fed += vad_window
+
+        # Continuous streaming acoustic wakeword evaluation (<1.5% CPU)
+        if self.cfg.voice_wakeword_enabled:
+            ev = self.wakeword_engine.process_chunk(wake_pcm_s16, chunk_16k)
+            if ev is not None:
+                self._pending_wake_event = ev
+
+        self.vad.accept_waveform(chunk_16k)
+
+        # Instantaneous barge-in trigger while operator is mid-sentence!
+        if (
+            on_speech_onset is not None
+            and (not standby_wakeword_only or self._pending_wake_event is not None)
+            and hasattr(self.vad, "is_speech_detected")
+            and self.vad.is_speech_detected()
+        ):
+            on_speech_onset()
 
         if not self.vad.empty():
-            if on_speech_onset is not None:
-                on_speech_onset()
             segment = self.vad.front
-            samples_16k = np.array(segment.samples, dtype=np.float32)
+            seg_start = int(getattr(segment, "start", self._total_samples_fed - len(segment.samples)))
+            seg_raw = np.array(segment.samples, dtype=np.float32)
             self.vad.pop()
+
+            if (
+                standby_wakeword_only
+                and self._pending_wake_event is None
+                and self.wakeword_engine.has_acoustic_spotter
+            ):
+                tail_ev = self.wakeword_engine.flush_utterance_tail()
+                if tail_ev is not None:
+                    self._pending_wake_event = tail_ev
+
+            wake_ev = self._pending_wake_event
+            self._pending_wake_event = None
+            self.last_wake_event = wake_ev
+
+            # In wake-standby, skip heavy ASR on long background chatter (>5s) if no acoustic spotter fired
+            if (
+                standby_wakeword_only
+                and wake_ev is None
+                and self.wakeword_engine.has_acoustic_spotter
+                and len(seg_raw) > int(self.cfg.asr_sample_rate_hz * 5.0)
+            ):
+                return None
+
+            if on_speech_onset is not None and (not standby_wakeword_only or wake_ev is not None):
+                on_speech_onset()
+
+            samples_16k = self._prepend_preroll(seg_start, seg_raw)
             stream = self.recognizer.create_stream()
             stream.accept_waveform(self.cfg.asr_sample_rate_hz, samples_16k)
             self.recognizer.decode_stream(stream)
@@ -907,9 +1067,9 @@ class AlwaysOpenPowerConfEars:
             if self.cfg.asr_language.lower().startswith("en"):
                 text = re.sub(r"[\u3000-\u9fff\uf900-\ufaff]+", " ", text).strip()
                 if len(re.findall(r"[A-Za-z0-9]", text)) < 2:
-                    return None
+                    return self.cfg.voice_wakeword_phrase if wake_ev is not None else None
             elif len(_WORD_CHAR_RE.findall(text)) < 2:
-                return None
+                return self.cfg.voice_wakeword_phrase if wake_ev is not None else None
             return text
         return None
 
@@ -1247,20 +1407,27 @@ class VoiceDaemonManager:
         return self.get_status()
 
 
-_WAKE_GREETINGS = {"hello", "helo", "halo", "hulloa", "allo"}
+_WAKE_GREETINGS = {"hello", "helo", "halo", "hulloa", "allo", "hey"}
 _GEMMA_PRIME_PHONETIC_STEMS = {
     "gemmaprime",
     "jemmaprime",
     "jemaprime",
     "jimmaprime",
     "jimaprime",
+    "jimmprime",
+    "jimprime",
+    "jemprime",
     "gemaprime",
+    "gmaprime",
+    "gaprime",
     "jennaprime",
     "jenaprime",
     "gammaprime",
     "gimmiprime",
     "jemmyprime",
     "jimmyprime",
+    "gemmaprimeme",
+    "gemaprimeme",
 }
 _WAKE_WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9']+")
 _SLEEP_PATTERNS = (
@@ -1306,10 +1473,10 @@ def match_wakeword_utterance(
                 tail_collapsed = "".join(tail_words)
                 is_stem = tail_collapsed in _GEMMA_PRIME_PHONETIC_STEMS
                 is_fuzzy = (
-                    len(tail_collapsed) >= 7
+                    len(tail_collapsed) >= 6
                     and tail_collapsed[0] in ("g", "j")
-                    and tail_collapsed.endswith(("prime", "prim", "pryme", "pime", "time"))
-                    and difflib.SequenceMatcher(None, tail_collapsed, "gemmaprime").ratio() >= 0.76
+                    and tail_collapsed.endswith(("prime", "prim", "pryme", "pime", "time", "primeme"))
+                    and difflib.SequenceMatcher(None, tail_collapsed, "gemmaprime").ratio() >= 0.72
                 )
                 if is_stem or is_fuzzy:
                     end_pos = matches[i + k].end()
@@ -1390,8 +1557,9 @@ def run_full_duplex_voice_loop(
             f"hidraw={leds.hidraw_path or 'none'} | mute_sysfs={leds.mute_brightness_path or 'none'} | "
             f"led_write={led_ok} | pcm_nonzero={stats['nonzero']}/{stats['samples']} | "
             f"pcm_peak={stats['peak']} | pcm_rms={stats['rms']} | "
+            f"asr={ears.active_asr_backend} | wake_backends={','.join(ears.wakeword_engine.active_backends())} | "
             f"wakeword='{cfg.voice_wakeword_phrase}' ({cfg.voice_wakeword_enabled}) | "
-            f"rate={cfg.audio_sample_rate_hz}Hz | voice={cfg.tts_voice_name}\n"
+            f"capture_rate={cfg.asr_sample_rate_hz}Hz | preroll={cfg.audio_preroll_ms}ms | voice={cfg.tts_voice_name}\n"
         )
         ears.close()
         return 0
@@ -1502,7 +1670,9 @@ def run_full_duplex_voice_loop(
 
     _voice_log(
         f"Full-Duplex Voice Active on Anker PowerConf ({pa_source} / {pa_sink} | "
-        f"hidraw={leds.hidraw_path or 'auto'} | wakeword='{cfg.voice_wakeword_phrase}' [{wakeword_enabled}])"
+        f"hidraw={leds.hidraw_path or 'auto'} | asr={ears.active_asr_backend} [cores {cfg.voice_asr_cpu_cores}] | "
+        f"tts=kokoro [cores {cfg.voice_tts_cpu_cores}] | "
+        f"wake='{cfg.voice_wakeword_phrase}' [{','.join(ears.wakeword_engine.active_backends())}])"
     )
 
     def _on_barge_in() -> None:
@@ -1572,11 +1742,25 @@ def run_full_duplex_voice_loop(
                     f"standing by for '{cfg.voice_wakeword_phrase}'"
                 )
 
-            utterance = ears.poll_next_utterance(muted=is_muted, on_speech_onset=_on_barge_in)
+            in_standby = bool(
+                wakeword_enabled
+                and not mouth.is_speaking()
+                and time.monotonic() >= engaged_until_mono
+            )
+            utterance = ears.poll_next_utterance(
+                muted=is_muted,
+                standby_wakeword_only=in_standby,
+                on_speech_onset=_on_barge_in,
+            )
             if not utterance or is_muted:
                 continue
 
+            acoustic_ev = ears.last_wake_event
             wake_matched, wake_remainder = match_wakeword_utterance(utterance, cfg.voice_wakeword_phrase)
+            if acoustic_ev is not None and not wake_matched:
+                # Acoustic microWakeWord / KWS fired even if ASR clipped part of the wake prefix!
+                wake_matched = True
+                wake_remainder = ""
             currently_engaged = (not wakeword_enabled) or (time.monotonic() < engaged_until_mono)
 
             if wakeword_enabled and not currently_engaged and not wake_matched:
@@ -1586,16 +1770,24 @@ def run_full_duplex_voice_loop(
             if wake_matched:
                 engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds
                 _publish_state("LISTENING")
+                src_tag = (
+                    f"{acoustic_ev.backend} score={acoustic_ev.score:.2f}"
+                    if acoustic_ev is not None
+                    else "asr-phonetic"
+                )
                 if len(re.findall(r"[A-Za-z0-9]", wake_remainder)) < 2:
                     ack = "Yes, Alan? I'm listening."
-                    _voice_log(f"Wakeword '{cfg.voice_wakeword_phrase}' matched -> engaged")
+                    _voice_log(f"Wakeword '{cfg.voice_wakeword_phrase}' matched [{src_tag}] -> engaged")
                     leds.set_state("SPEAKING")
                     _publish_state("SPEAKING")
                     if not mouth.speak_async(ack, on_complete=_on_speech_complete):
                         leds.set_state("LISTENING")
                         _publish_state("LISTENING")
                     continue
-                _voice_log(f"Wakeword '{cfg.voice_wakeword_phrase}' + command -> {scrub_potential_secrets(wake_remainder)[:110]}")
+                _voice_log(
+                    f"Wakeword '{cfg.voice_wakeword_phrase}' [{src_tag}] + command -> "
+                    f"{scrub_potential_secrets(wake_remainder)[:110]}"
+                )
                 utterance = wake_remainder
 
             if wakeword_enabled and is_sleep_standby_command(utterance):

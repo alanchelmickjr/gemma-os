@@ -125,6 +125,10 @@ class GemmaOSConfig:
     audio_sample_rate_hz: int
     asr_sample_rate_hz: int
     asr_language: str
+    asr_backend: str
+    asr_num_threads: int
+    audio_preroll_ms: int
+    audio_digital_pregain: float
     kokoro_sample_rate_hz: int
     audio_capture_latency_ms: int
     vad_speech_threshold: float
@@ -133,12 +137,29 @@ class GemmaOSConfig:
     vad_max_speech_seconds: float
     tts_voice_name: str
     tts_speed: float
+    tts_num_threads: int
     voice_wakeword_enabled: bool
     voice_wakeword_phrase: str
     voice_conversation_window_seconds: float
+    wakeword_backend: str
+    microwakeword_model_path: str
+    microwakeword_prob_cutoff: float
+    microwakeword_sliding_window: int
+    kws_model_dir: str
+    kws_keywords_score: float
+    kws_keywords_threshold: float
+    moonshine_model_dir: str
+    parakeet_model_dir: str
     sensevoice_model_dir: str
     kokoro_model_dir: str
     silero_vad_model_path: str
+
+    # Volta GPU & 8-core Carmel CPU affinity balancing
+    cpu_pinning_enabled: bool
+    llm_cpu_range: str
+    llm_num_threads: int
+    voice_asr_cpu_cores: str
+    voice_tts_cpu_cores: str
 
     # Space-Edge Steampunk Command Deck & Telemetry Dashboard
     dashboard_enabled: bool
@@ -196,6 +217,14 @@ class GemmaOSConfig:
             raise ValueError("CONSOLIDATION_CHECK_INTERVAL_SECONDS must be positive")
         if self.audio_sample_rate_hz <= 0 or self.asr_sample_rate_hz <= 0:
             raise ValueError("Audio sample rates must be positive")
+        if self.asr_backend not in ("moonshine", "parakeet", "sensevoice", "auto"):
+            raise ValueError("ASR_BACKEND must be moonshine, parakeet, sensevoice, or auto")
+        if self.wakeword_backend not in ("auto", "microwakeword", "kws", "asr"):
+            raise ValueError("WAKEWORD_BACKEND must be auto, microwakeword, kws, or asr")
+        if self.audio_preroll_ms < 0 or self.audio_digital_pregain <= 0.0:
+            raise ValueError("AUDIO_PREROLL_MS >= 0 and AUDIO_DIGITAL_PREGAIN > 0 required")
+        if self.asr_num_threads < 1 or self.tts_num_threads < 1 or self.llm_num_threads < 1:
+            raise ValueError("Thread counts must be >= 1")
         if self.sandbox_cmd_timeout_seconds <= 0.0 or self.sandbox_net_timeout_seconds <= 0.0:
             raise ValueError("Sandbox command/network timeouts must be positive")
         if self.sandbox_max_output_chars < 256 or self.sandbox_max_tool_steps < 1:
@@ -324,17 +353,43 @@ class GemmaOSConfig:
             audio_sample_rate_hz=int(get_str("AUDIO_SAMPLE_RATE_HZ", "48000")),
             asr_sample_rate_hz=int(get_str("ASR_SAMPLE_RATE_HZ", "16000")),
             asr_language=get_str("ASR_LANGUAGE", "en"),
+            asr_backend=get_str("ASR_BACKEND", "moonshine").strip().lower(),
+            asr_num_threads=int(get_str("ASR_NUM_THREADS", "2")),
+            audio_preroll_ms=int(get_str("AUDIO_PREROLL_MS", "450")),
+            audio_digital_pregain=float(get_str("AUDIO_DIGITAL_PREGAIN", "1.75")),
             kokoro_sample_rate_hz=int(get_str("KOKORO_SAMPLE_RATE_HZ", "24000")),
-            audio_capture_latency_ms=int(get_str("AUDIO_CAPTURE_LATENCY_MS", "80")),
-            vad_speech_threshold=float(get_str("VAD_SPEECH_THRESHOLD", "0.50")),
-            vad_min_silence_seconds=float(get_str("VAD_MIN_SILENCE_SECONDS", "0.80")),
-            vad_min_speech_seconds=float(get_str("VAD_MIN_SPEECH_SECONDS", "0.25")),
+            audio_capture_latency_ms=int(get_str("AUDIO_CAPTURE_LATENCY_MS", "40")),
+            vad_speech_threshold=float(get_str("VAD_SPEECH_THRESHOLD", "0.35")),
+            vad_min_silence_seconds=float(get_str("VAD_MIN_SILENCE_SECONDS", "0.95")),
+            vad_min_speech_seconds=float(get_str("VAD_MIN_SPEECH_SECONDS", "0.18")),
             vad_max_speech_seconds=float(get_str("VAD_MAX_SPEECH_SECONDS", "20.0")),
             tts_voice_name=get_str("TTS_VOICE_NAME", "bf_emma"),
             tts_speed=float(get_str("TTS_SPEED", "1.05")),
+            tts_num_threads=int(get_str("TTS_NUM_THREADS", "2")),
             voice_wakeword_enabled=_parse_bool(get_str("VOICE_WAKEWORD_ENABLED", "true")),
             voice_wakeword_phrase=get_str("VOICE_WAKEWORD_PHRASE", "Hello Gemma-Prime").strip(),
             voice_conversation_window_seconds=float(get_str("VOICE_CONVERSATION_WINDOW_SECONDS", "45.0")),
+            wakeword_backend=get_str("WAKEWORD_BACKEND", "auto").strip().lower(),
+            microwakeword_model_path=get_str(
+                "MICROWAKEWORD_MODEL_PATH",
+                os.path.join(storage_root, "models", "wakeword", "hello_gemma_prime.json"),
+            ),
+            microwakeword_prob_cutoff=float(get_str("MICROWAKEWORD_PROB_CUTOFF", "0.82")),
+            microwakeword_sliding_window=int(get_str("MICROWAKEWORD_SLIDING_WINDOW", "5")),
+            kws_model_dir=get_str(
+                "KWS_MODEL_DIR",
+                os.path.join(storage_root, "models", "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"),
+            ),
+            kws_keywords_score=float(get_str("KWS_KEYWORDS_SCORE", "2.0")),
+            kws_keywords_threshold=float(get_str("KWS_KEYWORDS_THRESHOLD", "0.20")),
+            moonshine_model_dir=get_str(
+                "MOONSHINE_MODEL_DIR",
+                os.path.join(storage_root, "models", "sherpa-onnx-moonshine-base-en-int8"),
+            ),
+            parakeet_model_dir=get_str(
+                "PARAKEET_MODEL_DIR",
+                os.path.join(storage_root, "models", "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"),
+            ),
             sensevoice_model_dir=get_str(
                 "SENSEVOICE_MODEL_DIR",
                 os.path.join(storage_root, "models", "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"),
@@ -347,6 +402,11 @@ class GemmaOSConfig:
                 "SILERO_VAD_MODEL_PATH",
                 os.path.join(storage_root, "models", "silero_vad.onnx"),
             ),
+            cpu_pinning_enabled=_parse_bool(get_str("CPU_PINNING_ENABLED", "true")),
+            llm_cpu_range=get_str("LLM_CPU_RANGE", "0-3").strip(),
+            llm_num_threads=int(get_str("LLM_NUM_THREADS", "4")),
+            voice_asr_cpu_cores=get_str("VOICE_ASR_CPU_CORES", "4,5").strip(),
+            voice_tts_cpu_cores=get_str("VOICE_TTS_CPU_CORES", "6,7").strip(),
             dashboard_enabled=_parse_bool(get_str("DASHBOARD_ENABLED", "true")),
             dashboard_host=get_str("DASHBOARD_HOST", "127.0.0.1"),
             dashboard_port=int(get_str("DASHBOARD_PORT", "8095")),
