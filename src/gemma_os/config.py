@@ -136,6 +136,12 @@ class GemmaOSConfig:
     kokoro_model_dir: str
     silero_vad_model_path: str
 
+    # Space-Edge Steampunk Command Deck & Telemetry Dashboard
+    dashboard_enabled: bool
+    dashboard_host: str
+    dashboard_port: int
+    dashboard_poll_interval_ms: int
+
     def validate(self) -> None:
         weight_sum = (
             self.salience_weight_prediction_error
@@ -303,6 +309,10 @@ class GemmaOSConfig:
                 "SILERO_VAD_MODEL_PATH",
                 os.path.join(storage_root, "models", "silero_vad.onnx"),
             ),
+            dashboard_enabled=_parse_bool(get_str("DASHBOARD_ENABLED", "true")),
+            dashboard_host=get_str("DASHBOARD_HOST", "127.0.0.1"),
+            dashboard_port=int(get_str("DASHBOARD_PORT", "8095")),
+            dashboard_poll_interval_ms=int(get_str("DASHBOARD_POLL_INTERVAL_MS", "2000")),
         )
         cfg.validate()
         return cfg

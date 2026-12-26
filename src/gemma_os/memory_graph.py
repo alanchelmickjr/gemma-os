@@ -853,3 +853,133 @@ class SalienceMemoryGraph:
             "queued_lora_candidates": new_candidates,
             "exported_lora_records": exported_count,
         }
+
+    def get_telemetry_summary(self, now_epoch: Optional[float] = None) -> Dict[str, Any]:
+        """Aggregates live memory, salience, priority-tier, causal-edge, and retrieval metrics."""
+        ts = now_epoch if now_epoch is not None else time.time()
+
+        status_counts: Dict[str, int] = {
+            "ACTIVE": 0,
+            "OPEN_LOOP": 0,
+            "CLOSED_LOOP": 0,
+            "SUPERSEDED": 0,
+            "PRUNED": 0,
+        }
+        for row in self._conn.execute(
+            "SELECT status, COUNT(*) AS cnt FROM memory_nodes GROUP BY status"
+        ).fetchall():
+            status_counts[str(row["status"])] = int(row["cnt"])
+
+        kind_counts: Dict[str, int] = {}
+        for row in self._conn.execute(
+            "SELECT kind, COUNT(*) AS cnt FROM memory_nodes WHERE status IN ('ACTIVE', 'OPEN_LOOP') GROUP BY kind"
+        ).fetchall():
+            kind_counts[str(row["kind"])] = int(row["cnt"])
+
+        priority_counts: Dict[str, int] = {p: 0 for p in PRIORITY_TIERS}
+        active_rows = self._conn.execute(
+            """
+            SELECT node_id, kind, status, summary, detail_json, salience_init,
+                   decay_lambda, recall_count, last_recall_epoch, created_at_epoch
+            FROM memory_nodes
+            WHERE status IN ('ACTIVE', 'OPEN_LOOP')
+            """
+        ).fetchall()
+
+        retained_values: List[float] = []
+        locked_immortal = 0
+        scored_nodes: List[Dict[str, Any]] = []
+
+        for r in active_rows:
+            nid = str(r["node_id"])
+            elapsed = max(0.0, ts - float(r["created_at_epoch"]))
+            lam = float(r["decay_lambda"])
+            s_init = float(r["salience_init"])
+            ret = retained_salience(s_init, lam, elapsed)
+            retained_values.append(ret)
+            if lam == 0.0:
+                locked_immortal += 1
+
+            prio = "EPISODIC_STANDARD"
+            if r["detail_json"]:
+                try:
+                    d_obj = json.loads(str(r["detail_json"]))
+                    if isinstance(d_obj, dict) and d_obj.get("priority") in PRIORITY_TIERS:
+                        prio = str(d_obj["priority"])
+                except (ValueError, TypeError):
+                    pass
+            if r["kind"] == "RULE" or nid.startswith("VAULT_REF:"):
+                prio = "CRITICAL_LOCKED"
+            priority_counts[prio] = priority_counts.get(prio, 0) + 1
+
+            scored_nodes.append(
+                {
+                    "node_id": nid,
+                    "kind": str(r["kind"]),
+                    "status": str(r["status"]),
+                    "priority": prio,
+                    "summary": str(r["summary"]),
+                    "salience_init": round(s_init, 4),
+                    "retained_salience": round(ret, 4),
+                    "decay_lambda": round(lam, 6),
+                    "recall_count": int(r["recall_count"]),
+                    "created_at_epoch": float(r["created_at_epoch"]),
+                }
+            )
+
+        scored_nodes.sort(
+            key=lambda x: (x["retained_salience"] + 0.05 * min(x["recall_count"], 10), x["created_at_epoch"]),
+            reverse=True,
+        )
+
+        edge_counts: Dict[str, int] = {}
+        total_edges = 0
+        for row in self._conn.execute(
+            "SELECT relation, COUNT(*) AS cnt FROM causal_edges GROUP BY relation"
+        ).fetchall():
+            cnt = int(row["cnt"])
+            edge_counts[str(row["relation"])] = cnt
+            total_edges += cnt
+
+        rec_agg = self._conn.execute(
+            """
+            SELECT COALESCE(SUM(recall_count), 0) AS total_hits,
+                   COALESCE(SUM(CASE WHEN recall_count > 0 THEN 1 ELSE 0 END), 0) AS unique_recalled
+            FROM memory_nodes
+            """
+        ).fetchone()
+        frames_cnt = int(
+            self._conn.execute("SELECT COUNT(*) AS cnt FROM attention_frames").fetchone()["cnt"]
+        )
+        lora_cnt = int(
+            self._conn.execute("SELECT COUNT(*) AS cnt FROM consolidation_candidates").fetchone()["cnt"]
+        )
+
+        db_size_kib = 0.0
+        if os.path.isfile(self.db_path):
+            db_size_kib = round(os.path.getsize(self.db_path) / 1024.0, 2)
+
+        mean_sal = round(sum(retained_values) / len(retained_values), 4) if retained_values else 0.0
+        max_sal = round(max(retained_values), 4) if retained_values else 0.0
+
+        return {
+            "status_counts": status_counts,
+            "kind_counts": kind_counts,
+            "priority_counts": priority_counts,
+            "active_total": len(active_rows),
+            "locked_immortal_nodes": locked_immortal,
+            "mean_retained_salience": mean_sal,
+            "max_retained_salience": max_sal,
+            "edge_counts": edge_counts,
+            "total_edges": total_edges,
+            "total_recall_hits": int(rec_agg["total_hits"]),
+            "recalled_unique_nodes": int(rec_agg["unique_recalled"]),
+            "frames_published": frames_cnt,
+            "lora_candidates_total": lora_cnt,
+            "db_size_kib": db_size_kib,
+            "top_memories": scored_nodes[:10],
+            "latest_frame": self.get_latest_attention_frame(),
+            "active_rules": self.list_active_rules(),
+            "open_loops": self.list_open_loops(),
+            "plasticity": self.plasticity.get_status(),
+        }

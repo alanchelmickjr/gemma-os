@@ -39,7 +39,7 @@ class _ActivityTrackingService(GemmaOSService):
         self.last_activity_monotonic = time.monotonic()
 
     def handle(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        if method not in ("status", "training_status"):
+        if method not in ("status", "training_status", "graph_telemetry", "vault_list"):
             self.last_activity_monotonic = time.monotonic()
         return super().handle(method, params)
 
@@ -233,6 +233,14 @@ class MasterOrchestrator:
         if self.spawn_models:
             self._spawn_llama_child("steward")
             self._spawn_llama_child("executive")
+            if self.cfg.dashboard_enabled and not _http_healthy(self.cfg.dashboard_host, self.cfg.dashboard_port):
+                try:
+                    from .dashboard import GemmaOSDashboardServer
+
+                    self._dashboard = GemmaOSDashboardServer(self.cfg)
+                    self._dashboard.start_in_background()
+                except OSError:
+                    self._dashboard = None
         self.write_state_snapshot()
 
     def run_forever(self) -> None:
@@ -266,6 +274,13 @@ class MasterOrchestrator:
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        dash = getattr(self, "_dashboard", None)
+        if dash is not None:
+            try:
+                dash.shutdown()
+            except Exception:
+                pass
+            self._dashboard = None
         for _, (proc, lf) in list(self._children.items()):
             if proc.poll() is None:
                 proc.terminate()

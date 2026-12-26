@@ -2,6 +2,11 @@
 
 from .chat_session import ConversationalSession
 from .config import GemmaOSConfig
+from .dashboard import (
+    DashboardStateController,
+    GemmaOSDashboardServer,
+    XavierHardwareTelemetryProbe,
+)
 from .duplex_audio import (
     POWERCONF_LED_MASKS,
     PowerConfLedController,
@@ -29,10 +34,12 @@ __all__ = [
     "ArchitectReadOnlyGate",
     "BridgeClient",
     "ConversationalSession",
+    "DashboardStateController",
     "EncryptedVault",
     "FrontierSubagentRunner",
     "GateViolationError",
     "GemmaOSConfig",
+    "GemmaOSDashboardServer",
     "GemmaOSMcpServer",
     "GemmaOSService",
     "LongTermConsolidationWorker",
@@ -51,6 +58,7 @@ __all__ = [
     "UnixSocketDaemon",
     "VaultIntegrityError",
     "WriteLease",
+    "XavierHardwareTelemetryProbe",
     "discover_powerconf_hidraw",
     "scrub_potential_secrets",
     "weighted_cosine_similarity",

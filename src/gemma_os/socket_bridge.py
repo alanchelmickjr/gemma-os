@@ -78,6 +78,9 @@ class GemmaOSService:
                     "proprioception": dataclasses.asdict(snap),
                 }
 
+            if method == "graph_telemetry":
+                return self.graph.get_telemetry_summary()
+
             if method == "attention_frame":
                 query = str(p.get("query") or p.get("user_message") or "")
                 if not query.strip():

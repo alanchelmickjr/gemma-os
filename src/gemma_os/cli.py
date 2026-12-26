@@ -123,6 +123,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_voice = sub.add_parser("voice", help="Anker PowerConf hardware-AEC full-duplex voice assistant with <50ms barge-in")
     p_voice.add_argument("--probe", action="store_true", help="Verify PowerConf PulseAudio endpoints, SenseVoice, Silero VAD, and Kokoro TTS, then exit")
 
+    p_dash = sub.add_parser("dashboard", help="Launch Space-Edge Steampunk Command Deck & Telemetry Dashboard HTTP server")
+    p_dash.add_argument("--host", default=None, help="Bind host (default from DASHBOARD_HOST)")
+    p_dash.add_argument("--port", type=int, default=None, help="Bind port (default from DASHBOARD_PORT)")
+
     sub.add_parser("daemon", help="Run persistent 0600 UNIX domain socket daemon on SSD")
     sub.add_parser("mcp", help="Run Model Context Protocol (MCP) JSON-RPC 2.0 stdio server")
 
@@ -164,6 +168,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         from .duplex_audio import run_full_duplex_voice_loop
 
         return run_full_duplex_voice_loop(cfg, probe_only=args.probe)
+
+    if args.cmd == "dashboard":
+        from .dashboard import run_dashboard_cli
+
+        return run_dashboard_cli(cfg, host=args.host, port=args.port)
 
     if args.cmd == "daemon":
         daemon = UnixSocketDaemon(cfg)
