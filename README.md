@@ -1,45 +1,84 @@
-# GemmaOS
+# GemmaOS (`Gemma-Prime`)
 
-**A local-first, cooperative dual-Gemma-4 ML & code architecture assistant with proprioceptive, salience-weighted temporal graph memory.**
+**A local-first, cooperative dual-Gemma-4 ML & code architecture assistant, AI Project Manager, and code supervisor with proprioceptive, salience-weighted temporal graph memory, real-time plasticity, and full-duplex hardware-AEC voice.**
 
-Licensed under **Apache 2.0**. Built and verified on a **64 GB NVIDIA Jetson AGX Xavier** (Volta `sm_72`, unified memory)—designed for engineers and researchers who need a 24/7 local co-architect that *understands* codebases, ML pipelines, and embodied system state without flat-RAG amnesia or uninvited file mutations.
-
----
-
-## Why GemmaOS Exists
-
-1. **AI Memory Is Broken by Default:** Dumping every chat log into a flat vector store guarantees noise accumulation. Perfect memory is **knowing what to forget**—coupling exponential decay inversely to **salience** (prediction error, consequence, operator corrections, and open commitments) while anchoring every episode to **proprioceptive system state**.
-2. **Cooperative Navigator + Driver (No "Tasmanian Devil" Loops):** Pitting a critic model against a generator model after generation causes adversarial retry storms. GemmaOS runs two Gemma 4 models *cooperatively*:
-   * **Navigator / Rule-Steward (`Gemma-4-E4B-it`):** Always-on 24/7 memory scribe and rule holder. Evaluates proprioceptive state, traverses the causal graph, updates beliefs cleanly via `SUPERSEDES` edges when changing its mind, and publishes a live **Attention Frame** ("the current scene").
-   * **Executive ML & Code Brain (`Gemma-4-26B-A4B-it` MoE — 26B total / 3.8B active across 128 experts):** Reads the pre-curated Attention Frame in `<2 ms` with zero mid-generation retrieval thrashing and puts 100% of GPU bandwidth into deep code/ML comprehension, debugging, and architecture.
-3. **Enforce at the Gate, Not in Hope:** Hard boundaries (read-only architect mode by default, storage placement rules, git branch gates, secret prevention) are enforced deterministically at the tool/runtime boundary rather than wished for in long system prompts.
+Licensed under **Apache 2.0**. Built and verified on a **64 GB NVIDIA Jetson AGX Xavier** (`Volta sm_72`, 8-core Carmel ARMv8.2 CPU, unified 256-bit LPDDR4x memory, external SSD storage)—designed for engineers and robotics researchers who want a 24/7 local co-architect (**`Gemma-Prime`**) that understands codebases, manages a relational multi-repo **Job Spine**, delegates bounded coding **Work Orders** to frontier coding agents (such as Antigravity `agy` in `herdr`), and supervises returned diffs & tests without flat-RAG amnesia or uninvited file mutations.
 
 ---
 
-## Hardware & Footprint (Reference 64 GB Jetson AGX Xavier)
+## Core Design Principles
 
-| Component | Model / Engine | Disk | Unified RAM | Throughput (`sm_72`) |
-| :--- | :--- | ---: | ---: | ---: |
-| **Executive Brain** | `gemma-4-26B-A4B-it` (`UD-Q4_K_M` + `F16` mmproj) | `16.9 GiB` | `~19–21 GiB` | `~22–30 tok/s` |
-| **Steward & Memory Scribe** | `gemma-4-E4B-it` (`Q4_K_M` + `F16` mmproj) | `5.6 GiB` | `~5.0–5.5 GiB` | `~35–45 tok/s` |
-| **Salience Graph & Frame Bus** | Embedded SQLite WAL (+ optional Redis bus) | `<0.5 GiB` | `<0.5 GiB` | `<2 ms` frame read |
-| **Total System Footprint** | Heartbeat time-sliced on single Volta GPU | **`~23 GiB`** | **`~25–27 GiB`** | **`>34 GiB` RAM free** |
+1. **Salience-Weighted Forgetting & Continuous Free-RAM Context ("Chasing Gold in Hills Full of Iron"):**
+   * Dumping raw chat logs into a flat vector store guarantees GIGO noise accumulation. GemmaOS couples exponential decay inversely to **salience** (prediction error, consequence, operator corrections, open commitments, and rule touches) anchored to **proprioceptive system state** (git branch, exit codes, thermals, RAM/SSD headroom).
+   * Surplus unified RAM dynamically scales a zero-compaction-cliff **Hot Episode Bank** and **Continuous Temporal Dialogue Stream** across Text & Voice, while the Steward asynchronously culls and digests completed turns in the background.
+2. **Cooperative Navigator + Executive (Zero "Tasmanian Devil" Retry Loops):**
+   * **Memory Steward & Rule Navigator (`Gemma-4-E4B-it` on `:8091`):** 24/7 memory culler, rule holder, and open-loop tracker. Revises outdated beliefs cleanly via `SUPERSEDES` causal edges and curates a pre-turn **Attention Frame** ("the current scene").
+   * **Executive Co-Architect & Supervisor (`Gemma-4-26B-A4B-it` MoE on `:8090` — 26B total / 3.8B active across 128 experts):** Self-named **`Gemma-Prime`**. Consumes the pre-curated Attention Frame with single-slot (`-np 1`) KV prefix reuse, inspects repos/LAN/web inside an SSD-backed **Bubblewrap (`bwrap`)** sandbox, and supervises multi-repo engineering work.
+3. **Gemma-Prime Supervises, Frontier Agents Implement (Manual-Read `herdr` Loop):**
+   * Gemma-Prime never mutates production repositories uninvited and never spawns hidden headless coding subprocesses without logs.
+   * Instead, she writes bounded **Work Orders** (`repo_path`, `git_branch_required`, `allowed_paths`, `acceptance_check`) to `data/work_orders/AGY_INBOX.md` (`READY`). The operator's open `herdr` / `agy` agent manually reads & claims the Work Order (`IN_PROGRESS` under `AGY@HERDR`), implements and tests transparently, and submits the commit SHA (`VERIFYING`) for Gemma-Prime's deterministic `SubagentWorkOrderGate` + code review (`DONE`).
+4. **Enforce at the Gate, Not in Hope:**
+   * Read-only architect mode by default, SSD-only storage boundary enforcement (never spilling to system eMMC or `/tmp`), AES-256-GCM vaulted credentials (`VAULT_REF:*` pointers with automatic secret scrubbing), and protected-branch gates are enforced deterministically in Python/kernel boundaries.
 
 ---
 
-## Documentation (Document-Before-Code)
+## Hardware Footprint & Carmel L2 / Volta Pinning Map (64 GB Jetson AGX Xavier)
 
-* [**Architecture Overview (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) — Cooperative Navigator + Driver topology, single-bus GPU heartbeat arbitration, Architect-By-Default read-only gate, and 3-tier biological memory (Working Frame $\rightarrow$ Salience Graph $\rightarrow$ Procedural LoRA Habits).
-* [**Memory & Salience Graph Specification (`docs/MEMORY_GRAPH_SPEC.md`)**](docs/MEMORY_GRAPH_SPEC.md) — Proprioceptive state snapshots, salience equations, coupled forgetting dynamics, `SUPERSEDES` belief revision, `AttentionFrame` JSON contract, and SQLite WAL DDL.
-* [**Bidirectional UNIX Socket, CLI & MCP Bridge (`docs/BIDIRECTIONAL_BRIDGE_MCP.md`)**](docs/BIDIRECTIONAL_BRIDGE_MCP.md) — `0600` UNIX domain socket, zero-daemon SQLite WAL fallback, MCP stdio tool catalog, and gated frontier subagent (`agy` / `gemini`) work orders.
-* [**Real-Time Multi-Timescale Plasticity (`docs/REALTIME_TRAINING_AND_E2E_TESTS.md`)**](docs/REALTIME_TRAINING_AND_E2E_TESTS.md) — `<5 ms` T1 online contrastive metric updates, T2 Volta `CUDA0` PyTorch AdamW batch replay, and T3 `FP16` LoRA export manifest pipeline.
-* [**Master Orchestrator, Chat & Anker PowerConf Full-Duplex Voice (`docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md`)**](docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md) — `up` / `down` / `ps` process orchestration, zero-flag conversational correction learning, and `48 kHz` hardware-AEC voice loop with `<50 ms` Silero VAD barge-in.
-* [**Encrypted Vault, Priority Tiers & PowerConf HID LEDs (`docs/VAULT_PRIORITIES_AND_LED_STATES.md`)**](docs/VAULT_PRIORITIES_AND_LED_STATES.md) — AES-256-GCM local vault + `VAULT_REF:*` capability pointers, automatic secret scrubbing, 4-tier memory retention hierarchy, and USB HID Report `0x02` LED state machine.
-* [**Space-Edge Steampunk Command Deck & Telemetry Dashboard (`docs/STEAMPUNK_DASHBOARD_SPEC.md`)**](docs/STEAMPUNK_DASHBOARD_SPEC.md) — Air-gapped brass/plasma web command console (`gemma-os dashboard`) with animated SVG hardware, salience, and retrieval gauges, Aetheric AES-256-GCM vault lockbox, and real-time plasticity chat teletype.
-* [**Bubblewrap (`bwrap`) Sandbox, Repository & LAN/Internet Harness (`docs/SANDBOX_AND_NETWORK_SPEC.md`)**](docs/SANDBOX_AND_NETWORK_SPEC.md) — Kernel-isolated SSD `/workspace` & `/tmp` redirection, kernel vault/dotfile masking, read-only repo mounts with `WriteLease` upgrades, `--share-net` LAN + Internet access, and bounded Executive 26B-A4B agentic tool loop.
-* [**Continuous Temporal Stream, Free-RAM Context & Async Steward Culling (`docs/CONTINUOUS_RAM_CONTEXT_SPEC.md`)**](docs/CONTINUOUS_RAM_CONTEXT_SPEC.md) — Persistent full-time chat stream across Text & Voice, `/proc/meminfo` dynamic free-RAM hot context bank (zero compaction cliffs), `<3 ms` pre-turn + async post-turn Steward digestion, mechanical retrievals odometer, per-reply `tok/s`, and offscreen 5-line auto-folding.
-* [**Relational Project/Repo Knowledge, Visible AI PM Job Spine & Outbound MCP Client (`docs/PROJECT_SPINE_AND_MCP_CLIENT_SPEC.md`)**](docs/PROJECT_SPINE_AND_MCP_CLIENT_SPEC.md) — First-class git repository registry, relational `job_tasks` / `job_runs` Kanban spine in the Command Deck, expanded code-intelligence tools, and `VAULT_REF`-backed outbound MCP client hub.
-* [**Configuration Template (`.env.example`)**](.env.example) — All runtime paths, ports, salience weights, decay half-lives, and gate flags (zero magic numbers in source code).
+| Resource / Cluster | Assigned Engine / Workload | Disk | Unified RAM | Priority & Pinning |
+| :--- | :--- | ---: | ---: | :--- |
+| **Volta `CUDA0` (`sm_72` FP16) + Carmel Clusters 0–1 (`Cores 0–3`)** | **Executive (`Gemma-4-26B-A4B-it` Q4_K_M)** + **Steward (`Gemma-4-E4B-it` Q4_K_M)** | `22.5 GiB` | `~24–26 GiB` | `SingleBusGpuArbiter`, `-np 1`, `--threads 4 --cpu-range 0-3`, `NI +4` |
+| **Carmel L2 Cluster 2 (`Cores 4,5` shared 2 MB L2)** | **16 kHz Capture + `microWakeWord` MixConv (`104 KiB`) + `Zipformer KWS` + `Moonshine-Base-EN` STT** | `~75 MiB` *(+661 MiB Parakeet opt)* | `~0.4 GiB` | `NI -12` (`CAP_SYS_NICE`), `2` threads (`~290–345 ms` STT decode, `<50 ms` barge-in) |
+| **Carmel L2 Cluster 3 (`Cores 6,7` shared 2 MB L2)** | **Kokoro-82M Pipelined TTS** + **Steampunk Command Deck (`:8095`)** | `384 MiB` | `~0.3 GiB` | Thread affinity `{6,7}`, `2` synthesis threads + pre-warmed wake cache |
+| **Salience Graph, Hot RAM Bank & AES-256-GCM Vault** | Embedded SQLite WAL + `gos.sock` (`0600`) + `AGY_INBOX.md` | `<0.1 GiB` | `Dynamic` (`>30 GiB` free) | `<2 ms` frame read, `<5 ms` T1 online contrastive plasticity |
+
+---
+
+## Quickstart & Operations
+
+### Boot Service & Lifecycle
+GemmaOS runs persistently across reboots via `/etc/systemd/system/gemma-os.service` (staging `Steward -> Executive -> Voice` sequentially to avoid USB-UAS tag storms on external SSDs):
+
+```bash
+# Check supervisor, model endpoints (:8090 / :8091), and consolidation cycles
+python3 -B -m gemma_os.cli ps
+
+# Open the Space-Edge Steampunk Command Deck in a browser
+xdg-open http://127.0.0.1:8095
+
+# Inspect manual-read AGY@HERDR Work-Order inbox or Job Spine from terminal / herdr
+python3 -B -m gemma_os.cli inbox
+python3 -B -m gemma_os.cli spine
+
+# Probe Anker PowerConf USB HID Telephony LEDs, 16 kHz pre-rolled capture, microWakeWord & Moonshine STT
+/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/miniforge3/envs/mother/bin/python3 -B -m gemma_os.cli voice --probe
+
+# Train/re-train custom "Hello Gemma-Prime" microWakeWord MixConv model (--preset xavier-bootstrap or --preset rtx5080)
+/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/miniforge3/envs/mother/bin/python3 -B scripts/train_microwakeword_5080.py --preset rtx5080
+
+# Run the full 39-test verification suite (strictly on SSD TMPDIR)
+/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/miniforge3/envs/mother/bin/python3 -B -m unittest discover -s tests -p "test_*.py"
+```
+
+### Command Deck & REPL Slash Commands
+`/status` • `/spine` • `/inbox` • `/frame [focus]` • `/rules` • `/rule <ID> <text>` • `/loops` • `/loop <text>` • `/close <ID> [why]` • `/sandbox [on|off]` • `/exec <cmd>` • `/web <query>` • `/vault [list|set]` • `/think [on|off]` • `/train` • `/consolidate`
+
+---
+
+## Architecture & Specification Documents (`docs/`)
+
+* [**Architecture Overview (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) — Cooperative Navigator + Driver topology, single-bus GPU heartbeat arbitration, Architect-By-Default read-only gate, and 3-tier biological memory.
+* [**Memory & Salience Graph Specification (`docs/MEMORY_GRAPH_SPEC.md`)**](docs/MEMORY_GRAPH_SPEC.md) — Proprioceptive state snapshots, salience equations, coupled forgetting dynamics, `SUPERSEDES` belief revision, and `AttentionFrame` contract.
+* [**Bidirectional UNIX Socket, CLI & MCP Bridge (`docs/BIDIRECTIONAL_BRIDGE_MCP.md`)**](docs/BIDIRECTIONAL_BRIDGE_MCP.md) — `0600` UNIX domain socket, zero-daemon SQLite WAL fallback, and 28-tool MCP stdio server for `agy` / `gemini` / `codex`.
+* [**Gemma-Prime $\rightarrow$ Antigravity (`herdr`) Manual-Read Work-Order Supervision (`docs/HERDR_MANUAL_WORK_ORDER_SUPERVISION.md`)**](docs/HERDR_MANUAL_WORK_ORDER_SUPERVISION.md) — Zero-phantom-`IN_PROGRESS` invariant, `AGY_INBOX.md` protocol, `work_order_assign` / `claim` / `submit` / `review` lifecycle, and live `SPINE` Chrono-Logs.
+* [**`microWakeWord`, Non-LLM English STT Benchmark & GPU/CPU Pinning (`docs/MICROWAKEWORD_AND_STT_ARCHITECTURE.md`)**](docs/MICROWAKEWORD_AND_STT_ARCHITECTURE.md) — Streaming 10 ms PCAN MixConv wakeword + Zipformer KWS, 450 ms circular pre-roll, `Moonshine-Base-EN` vs `Parakeet-TDT-0.6B-v2` vs `SenseVoice` Xavier benchmarks, Carmel L2 `NI -12` pinning, and Daubechies/Antonini biorthogonal wavelet research roadmap (`TSK-010`).
+* [**Real-Time Multi-Timescale Plasticity (`docs/REALTIME_TRAINING_AND_E2E_TESTS.md`)**](docs/REALTIME_TRAINING_AND_E2E_TESTS.md) — `<5 ms` T1 online contrastive metric learning, T2 Volta `CUDA0` AdamW replay, and T3 `FP16` LoRA manifest export.
+* [**Master Orchestrator, Chat & Anker PowerConf Full-Duplex Voice (`docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md`)**](docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md) — Staged boot orchestration, zero-flag conversational correction learning, and full-duplex barge-in.
+* [**Encrypted Vault, Priority Tiers & PowerConf HID LEDs (`docs/VAULT_PRIORITIES_AND_LED_STATES.md`)**](docs/VAULT_PRIORITIES_AND_LED_STATES.md) — AES-256-GCM vault + `VAULT_REF:*` pointers, secret scrubbing, 4-tier retention, and Anker Report `0x02` Telephony LEDs.
+* [**Space-Edge Steampunk Command Deck (`docs/STEAMPUNK_DASHBOARD_SPEC.md`)**](docs/STEAMPUNK_DASHBOARD_SPEC.md) — Zero-scroll cockpit UI (`:8095`) with hardware/salience gauges, mechanical retrievals odometer, voice/wake/mute deck, and tabbed `SPINE & PM` / `RECALL` / `TIERS` / `VAULT`.
+* [**Bubblewrap (`bwrap`) Sandbox & LAN/Internet Harness (`docs/SANDBOX_AND_NETWORK_SPEC.md`)**](docs/SANDBOX_AND_NETWORK_SPEC.md) — Kernel-isolated SSD `/workspace` & `/tmp`, vault/dotfile masking, and bounded 18-tool Executive agent loop.
+* [**Continuous Temporal Stream & Free-RAM Context (`docs/CONTINUOUS_RAM_CONTEXT_SPEC.md`)**](docs/CONTINUOUS_RAM_CONTEXT_SPEC.md) — Prefix-stable KV-cached temporal dialogue stream, `/proc/meminfo` dynamic free-RAM hot context bank, and async Steward digestion.
+* [**Relational Project Registry, Job Spine & Outbound MCP Client (`docs/PROJECT_SPINE_AND_MCP_CLIENT_SPEC.md`)**](docs/PROJECT_SPINE_AND_MCP_CLIENT_SPEC.md) — Auto-discovered multi-repo registry, relational `job_tasks` / `job_runs` / `work_orders`, and `VAULT_REF`-backed outbound MCP client hub.
+* [**Configuration Template (`.env.example`)**](.env.example) — Complete typed environment template (zero hardcoded magic numbers).
 
 ---
 
