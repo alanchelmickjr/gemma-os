@@ -11,11 +11,30 @@ to external stdio MCP servers configured in `${GEMMA_OS_DATA_DIR}/mcp_client_ser
 import json
 import os
 import subprocess
+import sys
 from typing import Any, Dict, List, Optional
 
 from .config import GemmaOSConfig
 from .gates import StorageBoundaryGate
 from .vault import EncryptedVault, scrub_potential_secrets
+
+
+def build_builtin_gemma_diag_spec(cfg: GemmaOSConfig) -> Dict[str, Any]:
+    """Returns the default stdio MCP server definition for local gemma-os diagnostics."""
+    src_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    return {
+        "command": sys.executable,
+        "args": ["-B", "-m", "gemma_os.builtin_diag_mcp"],
+        "env": {
+            "PYTHONPATH": src_root,
+            "GEMMA_OS_STORAGE_ROOT": cfg.storage_root,
+            "GEMMA_OS_DATA_DIR": cfg.data_dir,
+            "GEMMA_OS_LOG_DIR": cfg.log_dir,
+            "GEMMA_OS_TMP_DIR": cfg.tmp_dir,
+            "MEMORY_GRAPH_DB_PATH": cfg.memory_graph_db_path,
+        },
+        "description": "Built-in read-only GemmaOS SQLite graph, git branch, and SSD storage diagnostic MCP server",
+    }
 
 
 class OutboundMcpClientHub:
@@ -33,14 +52,16 @@ class OutboundMcpClientHub:
         os.makedirs(cfg.data_dir, exist_ok=True)
         self.config_path = config_path or os.path.join(cfg.data_dir, "mcp_client_servers.json")
         self.gate.assert_allowed_storage_path(self.config_path, purpose="outbound MCP client registry")
-        if not os.path.isfile(self.config_path):
+        if not os.path.isfile(self.config_path) or not self.load_servers():
             self._write_default_registry()
 
     def _write_default_registry(self) -> None:
         template = {
-            "servers": {},
+            "servers": {
+                "gemma_diag": build_builtin_gemma_diag_spec(self.cfg),
+            },
             "_doc": (
-                "Register external stdio MCP servers for Gemma here: "
+                "Register local or external stdio MCP servers for Gemma-Prime here: "
                 '{"servers": {"name": {"command": "...", "args": [...], "env": {"API_KEY": "VAULT_REF:my_key"}}}}'
             ),
         }

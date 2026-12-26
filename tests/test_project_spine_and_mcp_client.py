@@ -190,11 +190,30 @@ class ProjectSpineAndMcpClientTest(unittest.TestCase):
             listed = svc.handle("mcp_list", {})
             self.assertTrue(listed["ok"])
             self.assertEqual(listed["servers"]["dexter_bus_mcp"]["tools"][0]["name"], "ping_sensor")
+            self.assertIn("gemma_diag", listed["servers"])
+            self.assertTrue(listed["servers"]["gemma_diag"]["ok"])
+            diag_tool_names = [t["name"] for t in listed["servers"]["gemma_diag"]["tools"]]
+            self.assertIn("sqlite_graph_stats", diag_tool_names)
+            self.assertIn("git_branch_health", diag_tool_names)
+            self.assertIn("ssd_storage_audit", diag_tool_names)
 
             called = svc.handle("mcp_call", {"server": "dexter_bus_mcp", "tool": "ping_sensor", "arguments": {}})
             self.assertTrue(called["ok"])
             self.assertTrue(called["result"]["auth_ok"])
             self.assertEqual(called["result"]["tmpdir"], self.cfg.tmp_dir)
+
+            diag_db = svc.handle("mcp_call", {"server": "gemma_diag", "tool": "sqlite_graph_stats", "arguments": {}})
+            self.assertTrue(diag_db["ok"], f"sqlite_graph_stats failed: {diag_db}")
+            self.assertFalse(diag_db["result"]["isError"])
+            self.assertTrue(diag_db["result"]["structuredContent"]["db_exists"])
+
+            diag_ssd = svc.handle("mcp_call", {"server": "gemma_diag", "tool": "ssd_storage_audit", "arguments": {}})
+            self.assertTrue(diag_ssd["ok"], f"ssd_storage_audit failed: {diag_ssd}")
+            self.assertTrue(diag_ssd["result"]["structuredContent"]["ssd_boundary_compliant"])
+
+            diag_git = svc.handle("mcp_call", {"server": "gemma_diag", "tool": "git_branch_health", "arguments": {"log_limit": 3}})
+            self.assertTrue(diag_git["ok"], f"git_branch_health failed: {diag_git}")
+            self.assertTrue(diag_git["result"]["structuredContent"]["ok"])
         finally:
             svc.close()
 
