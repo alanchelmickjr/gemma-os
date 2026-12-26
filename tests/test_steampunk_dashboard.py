@@ -188,6 +188,61 @@ class SteampunkDashboardAndTelemetryTest(unittest.TestCase):
         finally:
             srv.shutdown()
 
+    def test_nonblocking_telemetry_during_inference_and_single_frame_per_turn(self) -> None:
+        import threading
+        import time
+        from gemma_os.mcp_server import GemmaOSMcpServer
+        from gemma_os.socket_bridge import BridgeClient, GemmaOSService, UnixSocketDaemon
+
+        # 1. Verify MCP gemma_store_memory inputSchema includes priority enum
+        mcp = GemmaOSMcpServer(self.cfg)
+        tools_resp = mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert tools_resp is not None
+        store_tool = [t for t in tools_resp["result"]["tools"] if t["name"] == "gemma_store_memory"][0]
+        self.assertIn("priority", store_tool["inputSchema"]["properties"])
+
+        # 2. Verify UnixSocketDaemon serves graph_telemetry non-blockingly while consult_architect is active
+        svc = GemmaOSService(self.cfg)
+        started_exec = threading.Event()
+
+        def _slow_post(**kwargs: Any) -> Dict[str, Any]:
+            if kwargs.get("port") == self.cfg.executive_port:
+                started_exec.set()
+                time.sleep(0.55)
+                return {"choices": [{"message": {"content": "Simulated Volta 26B-A4B reply"}}]}
+            return {"choices": [{"message": {"content": '{"scene_summary":"test","should_store":false}'}}]}
+
+        svc.coordinator._post_chat_completion = _slow_post  # type: ignore[method-assign]
+        daemon = UnixSocketDaemon(self.cfg, service=svc)
+        daemon.start_in_background()
+        client = BridgeClient(self.cfg, allow_direct_fallback=False)
+        try:
+            chat_out: Dict[str, Any] = {}
+
+            def _run_chat() -> None:
+                from gemma_os.chat_session import ConversationalSession
+
+                sess = ConversationalSession(self.cfg, client=client)
+                chat_out.update(sess.process_turn("Explain single-bus GPU heartbeat arbitration."))
+
+            worker = threading.Thread(target=_run_chat)
+            worker.start()
+            self.assertTrue(started_exec.wait(timeout=3.0))
+
+            # Poll telemetry WHILE Executive turn is still sleeping inside _slow_post
+            t0 = time.monotonic()
+            tel = client.call("graph_telemetry")
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.25, "graph_telemetry blocked on active consult_architect!")
+
+            worker.join(timeout=3.0)
+            self.assertEqual(chat_out["reply"], "Simulated Volta 26B-A4B reply")
+            # Exactly ONE AttentionFrame should have been published for the turn (no duplicate build!)
+            tel_after = client.call("graph_telemetry")
+            self.assertEqual(tel_after["frames_published"], 1)
+        finally:
+            daemon.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
