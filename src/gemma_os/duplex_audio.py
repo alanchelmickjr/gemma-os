@@ -1416,6 +1416,20 @@ class VoiceDaemonManager:
         _atomic_write_json(self.control_file, ctrl)
         return self.get_status()
 
+    def speak_text(self, text: str) -> bool:
+        """Queues text from Dashboard/CLI to be spoken aloud by the running PowerConf voice daemon."""
+        cleaned = (text or "").strip()
+        if not cleaned or self._read_live_pid() is None:
+            return False
+        ctrl = _read_json_if_exists(self.control_file)
+        if bool(ctrl.get("muted", False)):
+            return False
+        ctrl["speak_seq"] = int(ctrl.get("speak_seq", 0)) + 1
+        ctrl["speak_text"] = scrub_potential_secrets(cleaned)[:1400]
+        ctrl["updated_at_epoch"] = time.time()
+        _atomic_write_json(self.control_file, ctrl)
+        return True
+
 
 _WAKE_GREETINGS = {"hello", "helo", "halo", "hulloa", "allo", "hey"}
 _GEMMA_PRIME_PHONETIC_STEMS = {
@@ -1608,6 +1622,7 @@ def run_full_duplex_voice_loop(
     engaged_until_mono = 0.0
     closing_to_standby = False
     seen_shush_seq = int(init_ctrl.get("shush_seq", 0))
+    seen_speak_seq = int(init_ctrl.get("speak_seq", 0))
     last_ctrl_mtime = os.stat(control_path).st_mtime_ns if (managed and os.path.isfile(control_path)) else -1
 
     def _ready_phase() -> str:
@@ -1635,7 +1650,7 @@ def run_full_duplex_voice_loop(
         )
 
     def _sync_control() -> None:
-        nonlocal is_muted, wakeword_enabled, engaged_until_mono, seen_shush_seq, last_ctrl_mtime
+        nonlocal is_muted, wakeword_enabled, engaged_until_mono, seen_shush_seq, seen_speak_seq, last_ctrl_mtime
         if not managed or not os.path.isfile(control_path):
             return
         try:
@@ -1649,6 +1664,7 @@ def run_full_duplex_voice_loop(
         want_mute = bool(ctrl.get("muted", False))
         want_wake = bool(ctrl.get("wakeword_enabled", cfg.voice_wakeword_enabled))
         want_shush = int(ctrl.get("shush_seq", 0))
+        want_speak_seq = int(ctrl.get("speak_seq", 0))
 
         if want_wake != wakeword_enabled:
             wakeword_enabled = want_wake
@@ -1681,6 +1697,17 @@ def run_full_duplex_voice_loop(
                 sync_powerconf_capture_hardware_mute(cfg, pa_source, muted=False, sink_name=pa_sink)
                 _voice_log("Microphone UNMUTED (Listening LED & 6-mic hardware AEC active)")
                 _publish_state(_ready_phase())
+
+        if want_speak_seq > seen_speak_seq:
+            seen_speak_seq = want_speak_seq
+            spoken_payload = str(ctrl.get("speak_text") or "").strip()
+            if spoken_payload and not is_muted:
+                _voice_log(f"Gemma-Prime (verbalized from text): {spoken_payload[:140]}")
+                leds.set_state("SPEAKING")
+                _publish_state("SPEAKING")
+                if not mouth.speak_async(spoken_payload, on_complete=_on_speech_complete):
+                    leds.set_state("LISTENING")
+                    _publish_state(_ready_phase())
 
     session = ConversationalSession(cfg, enable_thinking=False)
     mouth.warm_phrase_cache(["Yes, Alan? I'm listening.", "Standing by."])

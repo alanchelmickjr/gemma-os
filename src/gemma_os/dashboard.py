@@ -386,6 +386,14 @@ class DashboardStateController:
             turn["enable_thinking"] = self.session.enable_thinking
             turn["enable_sandbox_tools"] = self.session.enable_sandbox_tools
             t_cnt = len(turn.get("tool_calls") or [])
+            low_txt = text.lower()
+            if turn.get("reply") and any(
+                kw in low_txt
+                for kw in ("verbally", "speak aloud", "say out loud", "read me ", "read it aloud", "out loud")
+            ):
+                if self.voice_mgr.speak_text(str(turn["reply"])):
+                    turn["spoken_aloud"] = True
+                    self._append_dash_log("Routed text reply to Anker PowerConf Kokoro TTS (verbal request)")
             self._append_dash_log(
                 f"Chat turn frame={turn.get('frame_id')} recalls={turn.get('recalled_count', 0)} "
                 f"tools={t_cnt} plasticity={turn.get('trained_realtime')}"

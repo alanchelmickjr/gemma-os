@@ -724,6 +724,7 @@ class GemmaToolHarness:
         "task_list",
         "task_create",
         "task_update",
+        "rule_add",
         "mcp_list",
         "mcp_call",
     )
@@ -737,6 +738,7 @@ class GemmaToolHarness:
         net_client: Optional[SandboxNetworkClient] = None,
         project_spine: Optional[Any] = None,
         mcp_client: Optional[Any] = None,
+        memory_graph: Optional[Any] = None,
     ) -> None:
         self.cfg = cfg
         self.sandbox = sandbox or GemmaBubblewrapSandbox(cfg)
@@ -744,6 +746,7 @@ class GemmaToolHarness:
         self.net_client = net_client or SandboxNetworkClient(cfg)
         self.project_spine = project_spine
         self.mcp_client = mcp_client
+        self.memory_graph = memory_graph
 
     def execute_tool(
         self,
@@ -854,6 +857,21 @@ class GemmaToolHarness:
                 )
                 append_sandbox_audit_log(self.cfg, f"task_update {task['task_id']} -> {task['state']}")
                 return {"ok": True, "task": task}
+            if name == "rule_add":
+                if self.memory_graph is None:
+                    return {"ok": False, "error": "SalienceMemoryGraph not attached"}
+                raw_rid = str(a.get("rule_id") or "").strip().upper()
+                summary = str(a.get("summary") or "").strip()
+                if not summary:
+                    raise ValueError("'summary' is required for rule_add")
+                if not raw_rid:
+                    slug = re.sub(r"[^A-Z0-9]+", "-", summary.upper()).strip("-")[:24] or "CUSTOM"
+                    raw_rid = f"R-{slug}"
+                elif not raw_rid.startswith("R-"):
+                    raw_rid = f"R-{raw_rid}"
+                nid = self.memory_graph.upsert_rule(raw_rid, summary)
+                append_sandbox_audit_log(self.cfg, f"rule_add {raw_rid} ({nid}): {summary[:80]}")
+                return {"ok": True, "rule_id": raw_rid, "node_id": nid, "summary": summary}
             if name == "mcp_list":
                 if self.mcp_client is None:
                     return {"ok": False, "error": "OutboundMcpClientHub not attached"}
