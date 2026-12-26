@@ -22,6 +22,7 @@ from .config import GemmaOSConfig
 from .coordinator import CooperativeCoordinator, SingleBusGpuArbiter
 from .frontier_subagent import ExecFn, FrontierSubagentRunner
 from .gates import StorageBoundaryGate, SubagentWorkOrder, WriteLease
+from .mcp_client import OutboundMcpClientHub
 from .memory_graph import SalienceMemoryGraph
 from .salience import SalienceSignals
 from .vault import EncryptedVault
@@ -49,7 +50,13 @@ class GemmaOSService:
         self.graph = graph or SalienceMemoryGraph(cfg)
         self.vault = EncryptedVault(cfg)
         self.arbiter = SingleBusGpuArbiter(cfg)
-        self.coordinator = CooperativeCoordinator(cfg, self.graph, arbiter=self.arbiter)
+        self.mcp_client = OutboundMcpClientHub(cfg, vault=self.vault)
+        self.coordinator = CooperativeCoordinator(
+            cfg,
+            self.graph,
+            arbiter=self.arbiter,
+            mcp_client=self.mcp_client,
+        )
         self.subagent_runner = FrontierSubagentRunner(
             cfg, self.graph, exec_fn=subagent_exec_fn
         )
@@ -65,6 +72,7 @@ class GemmaOSService:
             snap = self.graph.sensor.capture(
                 repo_root=p.get("repo_root") or os.path.join(self.cfg.storage_root, "gemma-os")
             )
+            board = self.coordinator.spine.get_board_snapshot()
             return {
                 "db_path": self.graph.db_path,
                 "socket_path": self.cfg.socket_path,
@@ -82,12 +90,25 @@ class GemmaOSService:
                     "tmp_dir": self.cfg.sandbox_tmp_dir,
                 },
                 "ram_context": self.coordinator.ram_context.get_status(),
+                "job_spine": {
+                    "project_count": len(board["projects"]),
+                    "active_tasks": board["active_count"],
+                    "done_tasks": board["done_count"],
+                    "active_focus": board["active_focus"],
+                },
                 "proprioception": dataclasses.asdict(snap),
             }
 
         if method == "graph_telemetry":
             tel = self.graph.get_telemetry_summary()
             tel["ram_context"] = self.coordinator.ram_context.get_status()
+            board = self.coordinator.spine.get_board_snapshot()
+            tel["job_spine"] = {
+                "project_count": len(board["projects"]),
+                "active_tasks": board["active_count"],
+                "done_tasks": board["done_count"],
+                "counts_by_state": board["counts_by_state"],
+            }
             return tel
 
         if method == "chat_history":
@@ -214,7 +235,20 @@ class GemmaOSService:
                 temperature=float(p.get("temperature", 0.2)),
             )
 
-        if method in ("sandbox_exec", "repo_read", "net_fetch", "web_search"):
+        if method in (
+            "sandbox_exec",
+            "repo_read",
+            "code_search",
+            "git_inspect",
+            "net_fetch",
+            "web_search",
+            "project_list",
+            "task_list",
+            "task_create",
+            "task_update",
+            "mcp_list",
+            "mcp_call",
+        ):
             lease: Optional[WriteLease] = None
             if method == "sandbox_exec" and bool(p.get("write_granted", False)):
                 repo_root = str(p.get("repo_root") or os.path.join(self.cfg.storage_root, "gemma-os"))
@@ -226,6 +260,36 @@ class GemmaOSService:
                     granted=True,
                 )
             return self.coordinator.tool_harness.execute_tool(method, p, write_lease=lease)
+
+        if method == "spine_board":
+            if bool(p.get("rescan", False)):
+                self.coordinator.spine.scan_workspace_repos()
+            return self.coordinator.spine.get_board_snapshot(project_id=p.get("project_id"))
+
+        if method == "project_upsert":
+            return self.coordinator.spine.upsert_project(
+                name=str(p["name"]),
+                repo_path=str(p["repo_path"]),
+                project_id=p.get("project_id"),
+                test_command=p.get("test_command"),
+                summary=p.get("summary"),
+            )
+
+        if method == "project_link_memory":
+            return self.coordinator.spine.link_memory_to_project(
+                str(p["project_id"]),
+                str(p["node_id"]),
+                relation=str(p.get("relation", "GROUNDED_IN")),
+            )
+
+        if method == "mcp_client_register":
+            return self.mcp_client.register_server(
+                str(p["name"]),
+                command=str(p["command"]),
+                args=list(p.get("args") or []),
+                env=dict(p.get("env") or {}),
+                description=str(p.get("description") or ""),
+            )
 
         if method == "dispatch_frontier_subagent":
             frame = self.graph.get_latest_attention_frame()

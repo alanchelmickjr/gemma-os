@@ -322,6 +322,7 @@ class DashboardStateController:
                 "open_loops": graph_tel["open_loops"],
             },
             "ram_context": graph_tel.get("ram_context", {}),
+            "job_spine": graph_tel.get("job_spine", {}),
             "retrievals": {
                 "total_recall_hits": graph_tel["total_recall_hits"],
                 "recalled_unique_nodes": graph_tel["recalled_unique_nodes"],
@@ -450,6 +451,53 @@ class DashboardStateController:
             return self.client.call("train_cuda_replay", {"epochs": 12})
         raise ValueError(f"Unknown orchestrator action '{action}'")
 
+    def collect_spine_board(self, project_id: Optional[str] = None, rescan: bool = False) -> Dict[str, Any]:
+        return self.client.call(
+            "spine_board",
+            {"project_id": project_id, "rescan": bool(rescan)},
+        )
+
+    def handle_spine_action(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        act = str(payload.get("action") or "").strip().lower()
+        if act == "scan":
+            self._append_dash_log("Rescanned workspace git repositories into Project Spine")
+            return self.client.call("spine_board", {"rescan": True})
+        if act == "create_task":
+            title = str(payload.get("title") or "").strip()
+            if not title:
+                raise ValueError("Task title is required")
+            res = self.client.call(
+                "task_create",
+                {
+                    "title": title,
+                    "project_id": payload.get("project_id") or None,
+                    "priority": str(payload.get("priority") or "P1_HIGH"),
+                    "state": str(payload.get("state") or "READY"),
+                    "assignee": str(payload.get("assignee") or "GEMMA_26B"),
+                    "description": payload.get("description"),
+                },
+            )
+            task = res.get("task") or res
+            self._append_dash_log(f"Created Job Spine task {task.get('task_id')}: {title[:60]}")
+            return self.client.call("spine_board", {"project_id": payload.get("filter_project_id")})
+        if act == "update_task":
+            tid = str(payload.get("task_id") or "").strip()
+            if not tid:
+                raise ValueError("task_id is required")
+            self.client.call(
+                "task_update",
+                {
+                    "task_id": tid,
+                    "state": payload.get("state"),
+                    "priority": payload.get("priority"),
+                    "assignee": payload.get("assignee"),
+                    "note": payload.get("note"),
+                },
+            )
+            self._append_dash_log(f"Updated Job Spine task {tid} -> {payload.get('state')}")
+            return self.client.call("spine_board", {"project_id": payload.get("filter_project_id")})
+        raise ValueError(f"Unknown spine action '{act}'")
+
 
 class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
@@ -546,6 +594,19 @@ class GemmaOSDashboardServer:
                         self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
                     return
 
+                if path == "/api/spine":
+                    try:
+                        qs = urllib.parse.parse_qs(parsed.query)
+                        proj_id = (qs.get("project_id") or [None])[0]
+                        rescan = ((qs.get("rescan") or ["0"])[0]).lower() in ("1", "true", "yes")
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"ok": True, "spine": outer.controller.collect_spine_board(project_id=proj_id, rescan=rescan)},
+                        )
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                    return
+
                 if path == "/api/logs":
                     try:
                         qs = urllib.parse.parse_qs(parsed.query)
@@ -608,6 +669,11 @@ class GemmaOSDashboardServer:
                     if path == "/api/voice":
                         res = outer.controller.handle_voice_action(str(payload.get("action", "")))
                         self._send_json(HTTPStatus.OK, {"ok": True, "result": res})
+                        return
+
+                    if path == "/api/spine":
+                        res = outer.controller.handle_spine_action(payload)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "spine": res})
                         return
 
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint {path}"})

@@ -17,7 +17,9 @@ from typing import Any, Dict, Iterator, List, Optional
 
 from .config import GemmaOSConfig
 from .gates import StorageBoundaryGate
+from .mcp_client import OutboundMcpClientHub
 from .memory_graph import PRIORITY_TIERS, SalienceMemoryGraph
+from .project_spine import ProjectJobSpine
 from .proprioception import ProprioceptiveSnapshot
 from .ram_context import FreeRamContextManager, approx_tokens
 from .salience import SalienceSignals
@@ -48,12 +50,20 @@ _STEWARD_POSTTURN_DIGEST_PROMPT = (
 )
 
 _EXECUTIVE_TOOLS_PROMPT = (
-    "\n\nBUBBLEWRAP SANDBOX, REPO & LAN/INTERNET TOOLS:\n"
-    "You have an isolated Linux Bubblewrap (`bwrap`) sandbox with SSD `/workspace` & `/tmp` (RW), "
-    "`/home/robot/<repo>` & SSD repos (RO), plus full LAN (`eth0` / `tailscale0` / `127.0.0.1`) & Internet access.\n"
-    "When you need live facts from the computer, repos, LAN, or web, output ONLY ONE tool block and stop:\n"
+    "\n\nBUBBLEWRAP SANDBOX, PROJECT/TASK JOB SPINE, MCP CLIENT & LAN/INTERNET TOOLS:\n"
+    "You have an isolated Linux Bubblewrap (`bwrap`) sandbox (`/workspace` & `/tmp` on SSD RW; `/home/robot/<repo>` & SSD repos RO), "
+    "a relational Project/Repo & AI PM Job Spine, an outbound MCP Client Hub, and full LAN + Internet access.\n"
+    "When you need live facts or want to manage tasks/repos, emit ONLY ONE `<tool_call>` block and stop:\n"
     '  <tool_call>{"tool": "sandbox_exec", "args": {"command": "git status -sb", "cwd": "/home/robot/gemma-os"}}</tool_call>\n'
     '  <tool_call>{"tool": "repo_read", "args": {"path": "/home/robot/gemma-os/README.md", "start_line": 1, "end_line": 80}}</tool_call>\n'
+    '  <tool_call>{"tool": "code_search", "args": {"pattern": "ProjectJobSpine", "path": "/home/robot/gemma-os/src"}}</tool_call>\n'
+    '  <tool_call>{"tool": "git_inspect", "args": {"repo_path": "/home/robot/gemma-os", "action": "log"}}</tool_call>\n'
+    '  <tool_call>{"tool": "project_list", "args": {"rescan": false}}</tool_call>\n'
+    '  <tool_call>{"tool": "task_list", "args": {"project_id": null, "state": null}}</tool_call>\n'
+    '  <tool_call>{"tool": "task_create", "args": {"title": "...", "project_id": "proj_gemma_os", "priority": "P1_HIGH", "state": "READY"}}</tool_call>\n'
+    '  <tool_call>{"tool": "task_update", "args": {"task_id": "TSK-001", "state": "DONE", "note": "Verified"}}</tool_call>\n'
+    '  <tool_call>{"tool": "mcp_list", "args": {}}</tool_call>\n'
+    '  <tool_call>{"tool": "mcp_call", "args": {"server": "name", "tool": "tool_name", "arguments": {}}}</tool_call>\n'
     '  <tool_call>{"tool": "net_fetch", "args": {"url": "https://example.com", "method": "GET"}}</tool_call>\n'
     '  <tool_call>{"tool": "web_search", "args": {"query": "topic", "max_results": 4}}</tool_call>\n'
     "Wait for `<tool_result>` before answering. If no tool is needed, answer directly without `<tool_call>`."
@@ -174,11 +184,19 @@ class CooperativeCoordinator:
         arbiter: Optional[SingleBusGpuArbiter] = None,
         tool_harness: Optional[GemmaToolHarness] = None,
         ram_context: Optional[FreeRamContextManager] = None,
+        spine: Optional[ProjectJobSpine] = None,
+        mcp_client: Optional[OutboundMcpClientHub] = None,
     ) -> None:
         self.cfg = cfg
         self.graph = graph
         self.arbiter = arbiter or SingleBusGpuArbiter(cfg)
-        self.tool_harness = tool_harness or GemmaToolHarness(cfg)
+        self.spine = spine or ProjectJobSpine(cfg, graph)
+        self.mcp_client = mcp_client or OutboundMcpClientHub(cfg)
+        self.tool_harness = tool_harness or GemmaToolHarness(
+            cfg,
+            project_spine=self.spine,
+            mcp_client=self.mcp_client,
+        )
         self.ram_context = ram_context or FreeRamContextManager(cfg, graph)
 
     def _post_chat_completion(
@@ -300,6 +318,9 @@ class CooperativeCoordinator:
             write_lease_active=write_lease_active,
             now_epoch=now_ts,
         )
+        board = self.spine.get_board_snapshot()
+        if board["active_focus"]:
+            frame["job_spine_active"] = board["active_focus"]
         if pre_stored_node_id:
             frame["pre_ingested_node_id"] = pre_stored_node_id
         return frame

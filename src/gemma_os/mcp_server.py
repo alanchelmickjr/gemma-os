@@ -282,6 +282,49 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
             "required": ["query"],
         },
     },
+    {
+        "name": "gemma_spine_board",
+        "description": "Inspect GemmaOS's relational Project/Repo registry and AI PM Job Spine task board.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "description": "Optional project filter (e.g. proj_gemma_os)."},
+                "rescan": {"type": "boolean", "description": "Rescan workspace directories for git repositories."},
+            },
+        },
+    },
+    {
+        "name": "gemma_task_create",
+        "description": "Create a task in GemmaOS's relational AI PM Job Spine tied to a Project/Repo.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "project_id": {"type": "string"},
+                "description": {"type": "string"},
+                "state": {"type": "string", "enum": ["BACKLOG", "READY", "IN_PROGRESS", "VERIFYING", "BLOCKED", "DONE"]},
+                "priority": {"type": "string", "enum": ["P0_CRITICAL", "P1_HIGH", "P2_NORMAL", "P3_LOW"]},
+                "assignee": {"type": "string", "enum": ["GEMMA_26B", "STEWARD_E4B", "FRONTIER_SUBAGENT", "OPERATOR"]},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "gemma_task_update",
+        "description": "Update a task state/priority/note on GemmaOS's AI PM Job Spine and record a job_runs audit entry.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "state": {"type": "string", "enum": ["BACKLOG", "READY", "IN_PROGRESS", "VERIFYING", "BLOCKED", "DONE"]},
+                "priority": {"type": "string", "enum": ["P0_CRITICAL", "P1_HIGH", "P2_NORMAL", "P3_LOW"]},
+                "assignee": {"type": "string", "enum": ["GEMMA_26B", "STEWARD_E4B", "FRONTIER_SUBAGENT", "OPERATOR"]},
+                "note": {"type": "string"},
+                "artifact_or_commit": {"type": "string"},
+            },
+            "required": ["task_id"],
+        },
+    },
 ]
 
 _TOOL_TO_RPC_METHOD = {
@@ -305,6 +348,9 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_repo_read": "repo_read",
     "gemma_net_fetch": "net_fetch",
     "gemma_web_search": "web_search",
+    "gemma_spine_board": "spine_board",
+    "gemma_task_create": "task_create",
+    "gemma_task_update": "task_update",
 }
 
 

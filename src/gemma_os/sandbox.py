@@ -711,9 +711,22 @@ def extract_executive_tool_call(model_output: str) -> Optional[Dict[str, Any]]:
 
 
 class GemmaToolHarness:
-    """Unified dispatcher equipping Gemma (Executive 26B-A4B) with Bubblewrap, Repo, LAN & Web tools."""
+    """Unified dispatcher equipping Gemma (26B-A4B) with Bubblewrap, Repo, PM Spine, MCP & Web tools."""
 
-    SUPPORTED_TOOLS = ("sandbox_exec", "repo_read", "net_fetch", "web_search")
+    SUPPORTED_TOOLS = (
+        "sandbox_exec",
+        "repo_read",
+        "code_search",
+        "git_inspect",
+        "net_fetch",
+        "web_search",
+        "project_list",
+        "task_list",
+        "task_create",
+        "task_update",
+        "mcp_list",
+        "mcp_call",
+    )
 
     def __init__(
         self,
@@ -722,11 +735,15 @@ class GemmaToolHarness:
         sandbox: Optional[GemmaBubblewrapSandbox] = None,
         repo_reader: Optional[SafeRepoReader] = None,
         net_client: Optional[SandboxNetworkClient] = None,
+        project_spine: Optional[Any] = None,
+        mcp_client: Optional[Any] = None,
     ) -> None:
         self.cfg = cfg
         self.sandbox = sandbox or GemmaBubblewrapSandbox(cfg)
         self.repo_reader = repo_reader or SafeRepoReader(cfg)
         self.net_client = net_client or SandboxNetworkClient(cfg)
+        self.project_spine = project_spine
+        self.mcp_client = mcp_client
 
     def execute_tool(
         self,
@@ -735,6 +752,8 @@ class GemmaToolHarness:
         *,
         write_lease: Optional[WriteLease] = None,
     ) -> Dict[str, Any]:
+        import shlex
+
         name = (tool_name or "").strip()
         a = args or {}
         try:
@@ -751,6 +770,33 @@ class GemmaToolHarness:
                     start_line=int(a.get("start_line", 1)),
                     end_line=int(a.get("end_line", 160)),
                 )
+            if name == "code_search":
+                pattern = str(a.get("pattern") or "").strip()
+                if not pattern:
+                    raise ValueError("'pattern' is required for code_search")
+                search_path = str(a.get("path") or "/home/robot/gemma-os").strip()
+                self.repo_reader._assert_readable(search_path)
+                cmd = (
+                    "grep -rnI --exclude-dir=.git --exclude-dir=__pycache__ --exclude-dir=node_modules "
+                    f"-e {shlex.quote(pattern)} {shlex.quote(search_path)} | head -n 80"
+                )
+                return self.sandbox.exec_command(cmd, cwd="/workspace", share_net=False)
+            if name == "git_inspect":
+                repo_path = str(a.get("repo_path") or "/home/robot/gemma-os").strip()
+                self.repo_reader._assert_readable(repo_path)
+                act = str(a.get("action") or "status").strip().lower()
+                git_map = {
+                    "status": "status -sb",
+                    "log": "log -n 10 --oneline --decorate",
+                    "diff": "diff --stat",
+                    "branches": "branch -a",
+                }
+                sub_git = git_map.get(act, "status -sb")
+                return self.sandbox.exec_command(
+                    f"git -C {shlex.quote(repo_path)} {sub_git}",
+                    cwd=repo_path,
+                    share_net=False,
+                )
             if name == "net_fetch":
                 return self.net_client.net_fetch(
                     str(a.get("url") or ""),
@@ -763,6 +809,65 @@ class GemmaToolHarness:
                     str(a.get("query") or ""),
                     max_results=int(a.get("max_results", 5)),
                 )
+            if name == "project_list":
+                if self.project_spine is None:
+                    return {"ok": False, "error": "ProjectJobSpine not attached"}
+                return {
+                    "ok": True,
+                    "projects": self.project_spine.list_projects(rescan=bool(a.get("rescan", False))),
+                }
+            if name == "task_list":
+                if self.project_spine is None:
+                    return {"ok": False, "error": "ProjectJobSpine not attached"}
+                return {
+                    "ok": True,
+                    "tasks": self.project_spine.list_tasks(
+                        project_id=a.get("project_id"),
+                        state=a.get("state"),
+                        include_done=bool(a.get("include_done", True)),
+                    ),
+                }
+            if name == "task_create":
+                if self.project_spine is None:
+                    return {"ok": False, "error": "ProjectJobSpine not attached"}
+                task = self.project_spine.create_task(
+                    title=str(a.get("title") or ""),
+                    project_id=a.get("project_id"),
+                    parent_task_id=a.get("parent_task_id"),
+                    description=a.get("description"),
+                    state=str(a.get("state") or "READY"),
+                    priority=str(a.get("priority") or "P1_HIGH"),
+                    assignee=str(a.get("assignee") or "GEMMA_26B"),
+                )
+                append_sandbox_audit_log(self.cfg, f"task_create {task['task_id']} ({task['state']}): {task['title']}")
+                return {"ok": True, "task": task}
+            if name == "task_update":
+                if self.project_spine is None:
+                    return {"ok": False, "error": "ProjectJobSpine not attached"}
+                task = self.project_spine.update_task(
+                    str(a.get("task_id") or ""),
+                    state=a.get("state"),
+                    priority=a.get("priority"),
+                    assignee=a.get("assignee"),
+                    note=a.get("note"),
+                    artifact_or_commit=a.get("artifact_or_commit"),
+                )
+                append_sandbox_audit_log(self.cfg, f"task_update {task['task_id']} -> {task['state']}")
+                return {"ok": True, "task": task}
+            if name == "mcp_list":
+                if self.mcp_client is None:
+                    return {"ok": False, "error": "OutboundMcpClientHub not attached"}
+                return self.mcp_client.list_tools(server_name=a.get("server"))
+            if name == "mcp_call":
+                if self.mcp_client is None:
+                    return {"ok": False, "error": "OutboundMcpClientHub not attached"}
+                res = self.mcp_client.call_tool(
+                    str(a.get("server") or ""),
+                    str(a.get("tool") or ""),
+                    arguments=a.get("arguments") if isinstance(a.get("arguments"), dict) else {},
+                )
+                append_sandbox_audit_log(self.cfg, f"mcp_call {a.get('server')}.{a.get('tool')} ok={res.get('ok')}")
+                return res
             return {
                 "ok": False,
                 "error": f"Unknown tool '{name}'. Available tools: {list(self.SUPPORTED_TOOLS)}",
