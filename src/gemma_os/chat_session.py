@@ -13,6 +13,7 @@ import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import GemmaOSConfig
+from .coordinator import build_pipeline_waterfall
 from .socket_bridge import BridgeClient
 from .vault import scrub_potential_secrets
 
@@ -184,7 +185,13 @@ class ConversationalSession:
             "/think [on|off] | /train | /consolidate | /quit",
         )
 
-    def process_turn(self, user_text: str, *, channel: str = "TEXT") -> Dict[str, Any]:
+    def process_turn(
+        self,
+        user_text: str,
+        *,
+        channel: str = "TEXT",
+        upstream_timings: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """Processes one conversational turn with secret scrubbing, continuous RAM stream, and plasticity."""
         import time as _time
 
@@ -219,6 +226,7 @@ class ConversationalSession:
 
         # Zero-flag real-time learning when operator corrects prior turn!
         # Never auto-retire CRITICAL_LOCKED memories, VAULT_REF pointers, RULES, or OPEN_LOOPS.
+        t_plast0 = _time.monotonic()
         if is_conversational_correction(cleaned):
             mutable_old: Optional[str] = None
             for item in self.last_recalled_nodes:
@@ -269,8 +277,16 @@ class ConversationalSession:
                 new_correction_id = st_res["node_id"]
                 trained_realtime = True
 
+        plasticity_ms = round((_time.monotonic() - t_plast0) * 1000.0, 2) if trained_realtime else 0.0
+
         # Build fresh pre-turn AttentionFrame (<3ms) reflecting any brand-new belief revision
+        t_frame0 = _time.monotonic()
         frame = self.client.call("attention_frame", {"query": cleaned})
+        session_frame_ms = round((_time.monotonic() - t_frame0) * 1000.0, 2)
+        merged_upstream = dict(upstream_timings or {})
+        merged_upstream["plasticity_ms"] = plasticity_ms
+        merged_upstream["session_frame_ms"] = session_frame_ms
+        pipeline_timings: Optional[Dict[str, Any]] = None
         self.last_frame = frame
         self.last_recalled_nodes = [
             dict(item) for item in frame.get("causal_recalls", []) if isinstance(item, dict)
@@ -289,9 +305,17 @@ class ConversationalSession:
                 else cleaned
             )
             reply_text = self.reply_fn(composed_prompt, frame)
+            gen_ms = round(max(0.5, (_time.monotonic() - turn_t0) * 1000.0 - plasticity_ms - session_frame_ms), 1)
             elapsed_ms = round(max(1.0, (_time.monotonic() - turn_t0) * 1000.0), 1)
             completion_tokens = max(1, (len(reply_text) + 3) // 4)
             tokens_per_sec = round(completion_tokens * 1000.0 / elapsed_ms, 1)
+            pipeline_timings = build_pipeline_waterfall(
+                channel=channel,
+                memory_frame_ms=0.1,
+                llm_prefill_ms=round(gen_ms * 0.35, 1),
+                llm_decode_ms=round(gen_ms * 0.65, 1),
+                upstream_timings=merged_upstream,
+            )
             appended = self.client.call(
                 "chat_append_turn",
                 {
@@ -304,6 +328,7 @@ class ConversationalSession:
                     "tokens_per_sec": tokens_per_sec,
                     "recalled_count": len(self.last_recalled_node_ids),
                     "pinned_high_value": trained_realtime,
+                    "pipeline_timings": pipeline_timings,
                 },
             )
             turn_id = int(appended.get("turn_id", 0))
@@ -322,6 +347,7 @@ class ConversationalSession:
                         "channel": channel,
                         "persist_to_stream": True,
                         "max_tokens": 360 if channel.upper() == "VOICE" else 1024,
+                        "upstream_timings": merged_upstream,
                     },
                 )
                 reply_text = str(exec_res.get("content") or "").strip()
@@ -332,6 +358,7 @@ class ConversationalSession:
                 tokens_per_sec = float(exec_res.get("tokens_per_sec", 0.0))
                 turn_id = int(exec_res.get("turn_id", 0))
                 now_epoch = float(exec_res.get("created_at_epoch", now_epoch))
+                pipeline_timings = exec_res.get("pipeline_timings")
             except Exception as exc:
                 executive_offline = True
                 recalls = frame.get("causal_recalls", [])
@@ -371,6 +398,7 @@ class ConversationalSession:
             "completion_tokens": completion_tokens,
             "elapsed_ms": elapsed_ms,
             "tokens_per_sec": tokens_per_sec,
+            "pipeline_timings": pipeline_timings,
         }
 
 

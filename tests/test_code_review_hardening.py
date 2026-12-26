@@ -8,7 +8,9 @@ from typing import Any, Dict
 
 from gemma_os.chat_session import ConversationalSession
 from gemma_os.config import GemmaOSConfig
+from gemma_os.coordinator import append_pipeline_tts_stage, build_pipeline_waterfall
 from gemma_os.duplex_audio import (
+    _KOKORO_VOICES,
     _atomic_write_json,
     _read_json_if_exists,
     _update_control_json_locked,
@@ -223,6 +225,60 @@ class CodeReviewHardeningTest(unittest.TestCase):
             self.assertIsNotNone(worker.maybe_consolidate(force=False))
         finally:
             svc.close()
+
+    def test_female_kokoro_voice_ids_and_end_to_end_pipeline_waterfall_timings(self) -> None:
+        # 1. Default voice is female af_heart (sid=3) and bf_emma maps to female sid=20 (never male sid=18!)
+        self.assertEqual(self.cfg.tts_voice_name, "af_heart")
+        self.assertEqual(_KOKORO_VOICES["af_heart"], 3)
+        self.assertEqual(_KOKORO_VOICES["bf_emma"], 20)
+        self.assertNotIn(18, _KOKORO_VOICES.values())
+
+        # 2. Verify chronological voice-to-voice pipeline waterfall stages & SQLite persistence
+        pt = build_pipeline_waterfall(
+            channel="VOICE",
+            memory_frame_ms=4.5,
+            llm_prefill_ms=1420.0,
+            llm_decode_ms=1610.0,
+            tool_exec_ms=0.0,
+            upstream_timings={
+                "speech_audio_ms": 1800.0,
+                "vad_endpoint_ms": 700.0,
+                "wakeword_ms": 12.0,
+                "stt_decode_ms": 530.0,
+            },
+        )
+        self.assertEqual(len(pt["stages"]), 7)
+        pt_full = append_pipeline_tts_stage(pt, 320.0)
+        self.assertEqual(len(pt_full["stages"]), 8)
+        self.assertEqual(pt_full["stages"][0]["id"], "speech_audio")
+        self.assertEqual(pt_full["stages"][-1]["id"], "tts_first_out")
+        self.assertAlmostEqual(pt_full["total_span_ms"], 6396.5, places=1)
+        self.assertAlmostEqual(pt_full["response_after_speech_ms"], 4596.5, places=1)
+
+        # Verify SQLite persistence and chat_update_timings roundtrip
+        client = BridgeClient(self.cfg)
+        sess = ConversationalSession(
+            self.cfg,
+            client=client,
+            reply_fn=lambda _p, _f: "Four.",
+        )
+        t_res = sess.process_turn(
+            "What is two plus two?",
+            channel="VOICE",
+            upstream_timings={
+                "speech_audio_ms": 1200.0,
+                "vad_endpoint_ms": 700.0,
+                "wakeword_ms": 10.0,
+                "stt_decode_ms": 480.0,
+            },
+        )
+        self.assertIsNotNone(t_res["pipeline_timings"])
+        tid = int(t_res["turn_id"])
+        updated = append_pipeline_tts_stage(t_res["pipeline_timings"], 290.0)
+        client.call("chat_update_timings", {"turn_id": tid, "pipeline_timings": updated})
+        hist = client.call("chat_history", {"limit": 5})["turns"]
+        self.assertEqual(hist[-1]["pipeline_timings"]["stages"][-1]["id"], "tts_first_out")
+        self.assertAlmostEqual(hist[-1]["pipeline_timings"]["stages"][-1]["duration_ms"], 290.0, places=1)
 
 
 if __name__ == "__main__":

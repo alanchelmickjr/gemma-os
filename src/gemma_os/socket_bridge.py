@@ -137,9 +137,17 @@ class GemmaOSService:
                 tool_count=int(p.get("tool_count", 0)),
                 salience_score=float(p.get("salience_score", 0.25)),
                 pinned_high_value=bool(p.get("pinned_high_value", False)),
+                pipeline_timings=p.get("pipeline_timings") if isinstance(p.get("pipeline_timings"), dict) else None,
             )
             self.coordinator.ram_context.record_turn(rec)
             return rec
+
+        if method == "chat_update_timings":
+            tid = int(p.get("turn_id") or 0)
+            pt = p.get("pipeline_timings")
+            if tid > 0 and isinstance(pt, dict):
+                self.graph.update_dialogue_turn_timings(tid, pt)
+            return {"ok": tid > 0, "turn_id": tid}
 
         if method == "attention_frame":
             query = str(p.get("query") or p.get("user_message") or "")
@@ -235,6 +243,7 @@ class GemmaOSService:
                 async_steward_digest=bool(p.get("async_steward_digest", True)),
                 max_tokens=int(p.get("max_tokens", 1024)),
                 temperature=float(p.get("temperature", 0.2)),
+                upstream_timings=p.get("upstream_timings") if isinstance(p.get("upstream_timings"), dict) else None,
             )
 
         if method in (

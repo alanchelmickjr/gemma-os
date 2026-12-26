@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .chat_session import ConversationalSession
 from .config import GemmaOSConfig
+from .coordinator import append_pipeline_tts_stage
 from .gates import StorageBoundaryGate
 from .vault import scrub_potential_secrets
 from .wakeword import (
@@ -41,12 +42,23 @@ from .wakeword import (
     parse_cpu_core_set,
 )
 
+# Verified against kokoro-multi-lang-v1_0/voices.bin (53 speakers: 0..10 af_*, 11..18 am_*, 19..22 bf_*, 23..26 bm_*)
 _KOKORO_VOICES: Dict[str, int] = {
+    "af_alloy": 0,
+    "af_aoede": 1,
+    "af_bella": 2,
     "af_heart": 3,
-    "bf_alice": 17,
-    "bf_emma": 18,
-    "bf_isabella": 19,
-    "bf_lily": 20,
+    "af_jessica": 4,
+    "af_kore": 5,
+    "af_nicole": 6,
+    "af_nova": 7,
+    "af_river": 8,
+    "af_sarah": 9,
+    "af_sky": 10,
+    "bf_alice": 19,
+    "bf_emma": 20,
+    "bf_isabella": 21,
+    "bf_lily": 22,
 }
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
@@ -638,7 +650,7 @@ class InterruptibleKokoroMouth:
 
         self._sherpa = sherpa_onnx
         self.tts = sherpa_onnx.OfflineTts(tts_cfg)
-        self.voice_sid = _KOKORO_VOICES.get(cfg.tts_voice_name, _KOKORO_VOICES["bf_emma"])
+        self.voice_sid = _KOKORO_VOICES.get(cfg.tts_voice_name, _KOKORO_VOICES["af_heart"])
 
         self._synth_lock = threading.Lock()
         self._lock = threading.Lock()
@@ -714,6 +726,7 @@ class InterruptibleKokoroMouth:
         self,
         text: str,
         on_complete: Optional[Callable[[bool], None]] = None,
+        on_first_audio: Optional[Callable[[float], None]] = None,
     ) -> bool:
         """Interrupts any previous speech and begins streaming new sentences asynchronously."""
         self.barge_in()
@@ -724,11 +737,12 @@ class InterruptibleKokoroMouth:
         if not sentences:
             return False
 
+        t_req_mono = time.monotonic()
         self._barge_in.clear()
         self._speaking.set()
         self._worker = threading.Thread(
             target=self._stream_sentences_worker,
-            args=(sentences, on_complete),
+            args=(sentences, on_complete, on_first_audio, t_req_mono),
             daemon=True,
         )
         self._worker.start()
@@ -738,6 +752,8 @@ class InterruptibleKokoroMouth:
         self,
         sentences: List[str],
         on_complete: Optional[Callable[[bool], None]] = None,
+        on_first_audio: Optional[Callable[[float], None]] = None,
+        t_req_mono: Optional[float] = None,
     ) -> None:
         from concurrent.futures import Future, ThreadPoolExecutor
 
@@ -746,6 +762,9 @@ class InterruptibleKokoroMouth:
                 self.cfg.voice_tts_cpu_cores,
                 pid_or_tid=threading.get_native_id(),
             )
+
+        t0_tts = t_req_mono if t_req_mono is not None else time.monotonic()
+        reported_first = False
 
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -778,6 +797,15 @@ class InterruptibleKokoroMouth:
                             stderr=subprocess.DEVNULL,
                         )
                         self._active_paplay = proc
+
+                    if not reported_first:
+                        reported_first = True
+                        first_ms = round(max(0.5, (time.monotonic() - t0_tts) * 1000.0), 1)
+                        if on_first_audio is not None:
+                            try:
+                                on_first_audio(first_ms)
+                            except Exception:
+                                pass
 
                     try:
                         if proc.stdin is not None:
@@ -931,6 +959,9 @@ class AlwaysOpenPowerConfEars:
         self._total_samples_fed = 0
         self._pending_wake_event: Optional[WakeDetectionEvent] = None
         self.last_wake_event: Optional[WakeDetectionEvent] = None
+        self.last_capture_timings: Dict[str, float] = {}
+        self._speech_active_onset_mono: Optional[float] = None
+        self._last_wake_chunk_ms: float = 0.0
         self._stream_proc: Optional[subprocess.Popen] = None
         self._verified_live_pcm = False
         self._startup_zero_chunks = 0
@@ -1023,6 +1054,7 @@ class AlwaysOpenPowerConfEars:
         if muted:
             self._startup_zero_chunks = 0
             self._pending_wake_event = None
+            self._speech_active_onset_mono = None
             self.wakeword_engine.reset()
             while not self.vad.empty():
                 self.vad.pop()
@@ -1062,27 +1094,41 @@ class AlwaysOpenPowerConfEars:
 
         # Continuous streaming acoustic wakeword evaluation (<1.5% CPU)
         if self.cfg.voice_wakeword_enabled:
+            t_wk0 = time.monotonic()
             ev = self.wakeword_engine.process_chunk(wake_pcm_s16, chunk_16k)
+            self._last_wake_chunk_ms = round((time.monotonic() - t_wk0) * 1000.0, 2)
             if ev is not None:
                 self._pending_wake_event = ev
 
         self.vad.accept_waveform(chunk_16k)
+        speech_now = bool(hasattr(self.vad, "is_speech_detected") and self.vad.is_speech_detected())
+        if speech_now and self._speech_active_onset_mono is None:
+            self._speech_active_onset_mono = time.monotonic()
 
         # Instantaneous barge-in trigger while operator is mid-sentence!
         if (
             on_speech_onset is not None
             and (not standby_wakeword_only or self._pending_wake_event is not None)
-            and hasattr(self.vad, "is_speech_detected")
-            and self.vad.is_speech_detected()
+            and speech_now
         ):
             on_speech_onset()
 
         if not self.vad.empty():
+            t_vad_pop = time.monotonic()
             segment = self.vad.front
             seg_start = int(getattr(segment, "start", self._total_samples_fed - len(segment.samples)))
             seg_raw = np.array(segment.samples, dtype=np.float32)
             self.vad.pop()
 
+            speech_audio_ms = round((len(seg_raw) / float(max(1, self.cfg.asr_sample_rate_hz))) * 1000.0, 1)
+            if self._speech_active_onset_mono is not None:
+                total_capture_ms = max(speech_audio_ms, (t_vad_pop - self._speech_active_onset_mono) * 1000.0)
+                vad_endpoint_ms = round(max(20.0, total_capture_ms - speech_audio_ms), 1)
+            else:
+                vad_endpoint_ms = round(self.cfg.vad_min_silence_seconds * 1000.0, 1)
+            self._speech_active_onset_mono = None
+
+            t_wflush0 = time.monotonic()
             if (
                 standby_wakeword_only
                 and self._pending_wake_event is None
@@ -1091,6 +1137,7 @@ class AlwaysOpenPowerConfEars:
                 tail_ev = self.wakeword_engine.flush_utterance_tail()
                 if tail_ev is not None:
                     self._pending_wake_event = tail_ev
+            wake_verify_ms = round(self._last_wake_chunk_ms + (time.monotonic() - t_wflush0) * 1000.0, 1)
 
             wake_ev = self._pending_wake_event
             self._pending_wake_event = None
@@ -1108,6 +1155,7 @@ class AlwaysOpenPowerConfEars:
             if on_speech_onset is not None and (not standby_wakeword_only or wake_ev is not None):
                 on_speech_onset()
 
+            t_stt0 = time.monotonic()
             samples_16k = self._prepend_preroll(seg_start, seg_raw)
             if self.cfg.audio_wavelet_denoise_enabled:
                 from .wavelets import wavelet_denoise_speech_16k
@@ -1116,6 +1164,13 @@ class AlwaysOpenPowerConfEars:
             stream = self.recognizer.create_stream()
             stream.accept_waveform(self.cfg.asr_sample_rate_hz, samples_16k)
             self.recognizer.decode_stream(stream)
+            stt_decode_ms = round((time.monotonic() - t_stt0) * 1000.0, 1)
+            self.last_capture_timings = {
+                "speech_audio_ms": speech_audio_ms,
+                "vad_endpoint_ms": vad_endpoint_ms,
+                "wakeword_ms": max(0.2, wake_verify_ms),
+                "stt_decode_ms": stt_decode_ms,
+            }
             text = stream.result.text.strip()
             if self.cfg.asr_language.lower().startswith("en"):
                 text = re.sub(r"[\u3000-\u9fff\uf900-\ufaff]+", " ", text).strip()
@@ -1520,7 +1575,7 @@ class VoiceDaemonManager:
             _atomic_write_json(self.state_file, st)
         return self.get_status()
 
-    def speak_text(self, text: str) -> bool:
+    def speak_text(self, text: str, *, turn_id: int = 0) -> bool:
         """Queues text from Dashboard/CLI to be spoken aloud by the running PowerConf voice daemon."""
         cleaned = (text or "").strip()
         if not cleaned or self._read_live_pid() is None:
@@ -1534,6 +1589,7 @@ class VoiceDaemonManager:
                 return
             ctrl["speak_seq"] = int(ctrl.get("speak_seq", 0)) + 1
             ctrl["speak_text"] = scrub_potential_secrets(cleaned)[:1400]
+            ctrl["speak_turn_id"] = int(turn_id)
             ctrl["updated_at_epoch"] = time.time()
 
         _update_control_json_locked(self.control_file, _mut)
@@ -1860,13 +1916,35 @@ def run_full_duplex_voice_loop(
         if want_speak_seq > seen_speak_seq:
             seen_speak_seq = want_speak_seq
             spoken_payload = str(ctrl.get("speak_text") or "").strip()
+            spoken_tid = int(ctrl.get("speak_turn_id") or 0)
             if spoken_payload and not is_muted:
                 # Preserve WAKE_STANDBY after verbalizing a text-chat reply so room mics stay asleep
                 reengage_after_tts = (not wakeword_enabled) or (time.monotonic() < engaged_until_mono)
                 _voice_log(f"Gemma-Prime (verbalized from text): {spoken_payload[:140]}")
                 leds.set_state("SPEAKING")
                 _publish_state("SPEAKING")
-                if not mouth.speak_async(spoken_payload, on_complete=_on_speech_complete):
+
+                def _on_text_tts_first(tts_ms: float, tid_val: int = spoken_tid) -> None:
+                    if tid_val <= 0:
+                        return
+                    try:
+                        hist = session.client.call("chat_history", {"limit": 10})
+                        for tr_item in reversed(hist.get("turns") or []):
+                            if int(tr_item.get("turn_id") or 0) == tid_val:
+                                updated_pt = append_pipeline_tts_stage(tr_item.get("pipeline_timings"), tts_ms)
+                                session.client.call(
+                                    "chat_update_timings",
+                                    {"turn_id": tid_val, "pipeline_timings": updated_pt},
+                                )
+                                break
+                    except Exception:
+                        pass
+
+                if not mouth.speak_async(
+                    spoken_payload,
+                    on_complete=_on_speech_complete,
+                    on_first_audio=_on_text_tts_first,
+                ):
                     leds.set_state("LISTENING")
                     _publish_state(_ready_phase())
 
@@ -2056,34 +2134,39 @@ def run_full_duplex_voice_loop(
                 continue
 
             safe_utt = scrub_potential_secrets(utterance)
-            _voice_log(f"Operator (voice): {safe_utt}")
+            cap_timings = dict(ears.last_capture_timings)
+            _voice_log(
+                f"Operator (voice) [speech={cap_timings.get('speech_audio_ms', 0):.0f}ms "
+                f"vad={cap_timings.get('vad_endpoint_ms', 0):.0f}ms "
+                f"stt={cap_timings.get('stt_decode_ms', 0):.0f}ms]: {safe_utt}"
+            )
             leds.set_state("THINKING")
             _publish_state("THINKING")
 
-            turn = session.process_turn(safe_utt, channel="VOICE")
+            turn = session.process_turn(safe_utt, channel="VOICE", upstream_timings=cap_timings)
             if turn.get("trained_realtime"):
                 _voice_log("Real-time plasticity applied from voice correction")
 
             reply = str(turn.get("reply") or "").strip()
             turn_seq += 1
-            recent_turns.append(
-                {
-                    "seq": turn_seq,
-                    "turn_id": turn.get("turn_id", 0),
-                    "timestamp_epoch": turn.get("created_at_epoch") or time.time(),
-                    "user_text": safe_utt,
-                    "reply_text": reply,
-                    "frame_id": turn.get("frame_id"),
-                    "recalled_count": turn.get("recalled_count", 0),
-                    "completion_tokens": turn.get("completion_tokens", 0),
-                    "elapsed_ms": turn.get("elapsed_ms", 0.0),
-                    "tokens_per_sec": turn.get("tokens_per_sec", 0.0),
-                    "tool_count": len(turn.get("tool_calls") or []),
-                    "trained_realtime": bool(turn.get("trained_realtime")),
-                    "superseded_node_id": turn.get("superseded_node_id"),
-                    "correction_node_id": turn.get("correction_node_id"),
-                }
-            )
+            turn_entry: Dict[str, Any] = {
+                "seq": turn_seq,
+                "turn_id": turn.get("turn_id", 0),
+                "timestamp_epoch": turn.get("created_at_epoch") or time.time(),
+                "user_text": safe_utt,
+                "reply_text": reply,
+                "frame_id": turn.get("frame_id"),
+                "recalled_count": turn.get("recalled_count", 0),
+                "completion_tokens": turn.get("completion_tokens", 0),
+                "elapsed_ms": turn.get("elapsed_ms", 0.0),
+                "tokens_per_sec": turn.get("tokens_per_sec", 0.0),
+                "tool_count": len(turn.get("tool_calls") or []),
+                "trained_realtime": bool(turn.get("trained_realtime")),
+                "superseded_node_id": turn.get("superseded_node_id"),
+                "correction_node_id": turn.get("correction_node_id"),
+                "pipeline_timings": turn.get("pipeline_timings"),
+            }
+            recent_turns.append(turn_entry)
             if len(recent_turns) > 20:
                 recent_turns = recent_turns[-20:]
 
@@ -2099,7 +2182,30 @@ def run_full_duplex_voice_loop(
                 _voice_log(f"Gemma-Prime (voice): {reply[:160]}")
                 leds.set_state("SPEAKING")
                 _publish_state("SPEAKING")
-                if not mouth.speak_async(reply, on_complete=_on_speech_complete):
+
+                def _on_voice_first_audio(tts_ms: float, entry_ref: Dict[str, Any] = turn_entry) -> None:
+                    updated_pt = append_pipeline_tts_stage(entry_ref.get("pipeline_timings"), tts_ms)
+                    entry_ref["pipeline_timings"] = updated_pt
+                    _publish_state("SPEAKING" if mouth.is_speaking() else _ready_phase())
+                    _voice_log(
+                        f"Pipeline complete -> Speaker Audio Out in {updated_pt['response_after_speech_ms']:.0f}ms "
+                        f"after speech (tts_first={tts_ms:.0f}ms, full_span={updated_pt['total_span_ms']:.0f}ms)"
+                    )
+                    tid_db = int(entry_ref.get("turn_id") or 0)
+                    if tid_db > 0:
+                        try:
+                            session.client.call(
+                                "chat_update_timings",
+                                {"turn_id": tid_db, "pipeline_timings": updated_pt},
+                            )
+                        except Exception:
+                            pass
+
+                if not mouth.speak_async(
+                    reply,
+                    on_complete=_on_speech_complete,
+                    on_first_audio=_on_voice_first_audio,
+                ):
                     leds.set_state("LISTENING")
                     _publish_state(_ready_phase())
             else:

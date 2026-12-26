@@ -223,24 +223,49 @@ class FreeRamContextManager:
                 else "first turn in stream"
             )
 
-            # 1. Select chronological verbatim recent tail fitting verbatim_budget
-            tail_selected: List[Dict[str, Any]] = []
-            tail_ids: Set[int] = set()
-            used_verbatim_tokens = 0
-            for item in reversed(self._recent_stream):
+            # 1. Select block-anchored chronological verbatim recent tail fitting verbatim_budget.
+            # Anchoring the window start on 6-turn block boundaries keeps the multi-thousand-token
+            # prefix 100% byte-for-byte identical across 6 consecutive turns (maximizing KV cache hits!).
+            formatted_all: List[Dict[str, Any]] = []
+            for item in self._recent_stream:
                 stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(item["created_at_epoch"])))
                 snippet = (
                     f"[{stamp} | {item.get('channel', 'TEXT')}]\n"
                     f"Operator: {item.get('user_text', '')}\n"
                     f"GemmaOS: {item.get('reply_text', '')}"
                 )
-                toks = approx_tokens(snippet)
-                if used_verbatim_tokens + toks > verbatim_budget and tail_selected:
+                formatted_all.append(
+                    {
+                        "turn_id": int(item["turn_id"]),
+                        "formatted": snippet,
+                        "tokens": approx_tokens(snippet),
+                    }
+                )
+
+            n_all = len(formatted_all)
+            min_start = 0
+            running_toks = 0
+            for idx in range(n_all - 1, -1, -1):
+                t_cnt = formatted_all[idx]["tokens"]
+                if running_toks + t_cnt > verbatim_budget and idx < (n_all - 1):
+                    min_start = idx + 1
                     break
-                used_verbatim_tokens += toks
-                tail_selected.append({"turn_id": int(item["turn_id"]), "formatted": snippet})
-                tail_ids.add(int(item["turn_id"]))
-            tail_selected.reverse()
+                running_toks += t_cnt
+
+            if min_start > 0:
+                # Snap forward to next deterministic 6-turn boundary (while keeping at least 2 recent turns)
+                block_size = 6
+                first_tid = formatted_all[min_start]["turn_id"]
+                aligned_idx = min_start
+                for probe_idx in range(min_start, max(min_start, n_all - 2)):
+                    if formatted_all[probe_idx]["turn_id"] % block_size == 1:
+                        aligned_idx = probe_idx
+                        break
+                min_start = aligned_idx if first_tid > block_size else min_start
+
+            tail_selected = formatted_all[min_start:]
+            tail_ids: Set[int] = {int(t["turn_id"]) for t in tail_selected}
+            used_verbatim_tokens = sum(int(t["tokens"]) for t in tail_selected)
 
             # 2. Select older RAM-pinned high-value episodes outside the immediate tail!
             q_words = set(_TOKEN_WORD_RE.findall((current_user_text or "").lower()))

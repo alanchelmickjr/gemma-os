@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .config import GemmaOSConfig
 from .gates import StorageBoundaryGate
@@ -179,6 +179,91 @@ def deterministic_signal_heuristics(user_text: str, last_exit_code: int = 0) -> 
     }
 
 
+def build_pipeline_waterfall(
+    *,
+    channel: str,
+    memory_frame_ms: float,
+    llm_prefill_ms: float,
+    llm_decode_ms: float,
+    tool_exec_ms: float = 0.0,
+    upstream_timings: Optional[Dict[str, Any]] = None,
+    tts_first_audio_ms: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Builds a strictly time-only chronological `[start_ms, duration_ms, end_ms]` stage waterfall."""
+    ch = (channel or "TEXT").strip().upper()
+    up = upstream_timings or {}
+    raw_stages: List[Tuple[str, str, float]] = []
+
+    speech_ms = max(0.0, float(up.get("speech_audio_ms", 0.0)))
+    if ch == "VOICE" and (speech_ms > 0.0 or "stt_decode_ms" in up):
+        raw_stages.append(("speech_audio", "Speech Capture", speech_ms))
+        raw_stages.append(("vad_endpoint", "VAD Silence Gate", max(0.0, float(up.get("vad_endpoint_ms", 0.0)))))
+        raw_stages.append(("wakeword_check", "Wakeword / KWS", max(0.0, float(up.get("wakeword_ms", 0.0)))))
+        raw_stages.append(("stt_decode", "Parakeet STT", max(0.0, float(up.get("stt_decode_ms", 0.0)))))
+
+    extra_mem = max(0.0, float(up.get("plasticity_ms", 0.0))) + max(0.0, float(up.get("session_frame_ms", 0.0)))
+    raw_stages.append(("memory_frame", "Memory & Frame", max(0.1, float(memory_frame_ms) + extra_mem)))
+    raw_stages.append(("llm_prefill", "26B KV Prefill", max(0.1, float(llm_prefill_ms))))
+    if float(tool_exec_ms) > 0.5:
+        raw_stages.append(("tool_exec", "Sandbox / Web Tools", float(tool_exec_ms)))
+    raw_stages.append(("llm_generate", "26B Generation", max(0.1, float(llm_decode_ms))))
+    if tts_first_audio_ms is not None and float(tts_first_audio_ms) >= 0.0:
+        raw_stages.append(("tts_first_out", "Kokoro TTS -> Audio", float(tts_first_audio_ms)))
+
+    stages: List[Dict[str, Any]] = []
+    cursor_ms = 0.0
+    for idx, (sid, base_lbl, dur) in enumerate(raw_stages, start=1):
+        d_clean = round(max(0.0, dur), 1)
+        end_ms = round(cursor_ms + d_clean, 1)
+        stages.append(
+            {
+                "id": sid,
+                "label": f"{idx}. {base_lbl}",
+                "start_ms": round(cursor_ms, 1),
+                "duration_ms": d_clean,
+                "end_ms": end_ms,
+            }
+        )
+        cursor_ms = end_ms
+
+    total_ms = round(cursor_ms, 1)
+    after_speech_ms = round(max(0.0, total_ms - speech_ms), 1)
+    return {
+        "channel": ch,
+        "total_span_ms": total_ms,
+        "response_after_speech_ms": after_speech_ms,
+        "stages": stages,
+    }
+
+
+def append_pipeline_tts_stage(
+    pipeline_timings: Optional[Dict[str, Any]],
+    tts_first_audio_ms: float,
+) -> Dict[str, Any]:
+    """Appends or updates the final `Kokoro TTS -> Audio` stage once first audio hits the speaker."""
+    base = dict(pipeline_timings or {"channel": "VOICE", "stages": []})
+    existing = [s for s in (base.get("stages") or []) if isinstance(s, dict) and s.get("id") != "tts_first_out"]
+    cursor_ms = float(existing[-1]["end_ms"]) if existing else 0.0
+    dur = round(max(0.1, float(tts_first_audio_ms)), 1)
+    end_ms = round(cursor_ms + dur, 1)
+    existing.append(
+        {
+            "id": "tts_first_out",
+            "label": f"{len(existing) + 1}. Kokoro TTS -> Audio",
+            "start_ms": round(cursor_ms, 1),
+            "duration_ms": dur,
+            "end_ms": end_ms,
+        }
+    )
+    speech_ms = 0.0
+    for s in existing:
+        if s.get("id") == "speech_audio":
+            speech_ms = float(s.get("duration_ms") or 0.0)
+            break
+    base["stages"] = existing
+    base["total_span_ms"] = end_ms
+    base["response_after_speech_ms"] = round(max(0.0, end_ms - speech_ms), 1)
+    return base
 def _append_steward_audit_log(cfg: GemmaOSConfig, msg: str) -> None:
     os.makedirs(cfg.log_dir, exist_ok=True)
     log_path = os.path.join(cfg.log_dir, "master_orchestrator.log")
@@ -234,6 +319,7 @@ class CooperativeCoordinator:
                 "messages": messages,
                 "max_tokens": max_tokens,
                 "temperature": temperature,
+                "cache_prompt": True,
                 "chat_template_kwargs": {"enable_thinking": enable_thinking},
             }
         ).encode("utf-8")
@@ -533,11 +619,13 @@ class CooperativeCoordinator:
         async_steward_digest: bool = True,
         max_tokens: int = 1024,
         temperature: float = 0.2,
+        upstream_timings: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """PHASE_EXECUTIVE: Executive 26B-A4B with continuous Free-RAM temporal context & bwrap tools."""
         turn_t0 = time.monotonic()
         now_epoch = time.time()
         safe_message = scrub_potential_secrets(user_message)
+        t_mem0 = time.monotonic()
         frame = attention_frame or self.curate_pre_turn_frame(safe_message)
         tools_active = self.cfg.sandbox_tools_enabled if enable_sandbox_tools is None else bool(enable_sandbox_tools)
         ch = (channel or "TEXT").strip().upper()
@@ -547,9 +635,10 @@ class CooperativeCoordinator:
             eff_max_tokens = max(max_tokens, 2560) if enable_thinking else max(max_tokens, 1024)
 
         temporal_ctx = self.ram_context.compose_temporal_context(safe_message, now_epoch=now_epoch)
+        memory_frame_ms = round((time.monotonic() - t_mem0) * 1000.0, 2)
 
         voice_hint = (
-            " The operator is speaking over full-duplex voice (transcribed by local acoustic STT): "
+            "\n\nVOICE_CHANNEL_DIRECTIVE: The operator is speaking over full-duplex voice (transcribed by local acoustic STT): "
             "reply naturally in 1-3 crisp spoken sentences without markdown tables. "
             "DEFAULT STT-ERROR TOLERANCE: Automatically compensate for minor STT phonetic near-misses, homophones, "
             "or clipped leading consonants using active system and project context (for example, 'daatus report' -> "
@@ -558,6 +647,8 @@ class CooperativeCoordinator:
             if ch == "VOICE"
             else ""
         )
+        # Keep static header + block-anchored temporal dialogue stream FIRST so Voice and Text
+        # turns share 100% of the multi-thousand-token KV cache prefix!
         system_context = (
             "You are Gemma-Prime (GemmaOS 26B-A4B Executive ML & Code Co-Architect running locally on Alan's 64 GB Jetson AGX Xavier; "
             f"voice wake-phrase: '{self.cfg.voice_wakeword_phrase}'). "
@@ -565,10 +656,10 @@ class CooperativeCoordinator:
             "'[SYSTEM STATUS: ...]' or '[MODE: ...]'. Respect enforced_rules, track open_loops & temporal context accurately, "
             "and use your Bubblewrap tools whenever live repo, system, LAN, or web verification helps."
             + (_EXECUTIVE_TOOLS_PROMPT if tools_active else "")
-            + voice_hint
             + "\n\n"
             + temporal_ctx["context_block"]
-            + f"\n\nATTENTION_FRAME_JSON:\n{json.dumps(frame, indent=2)}"
+            + voice_hint
+            + f"\n\nATTENTION_FRAME_JSON:\n{json.dumps(frame, separators=(',', ':'))}"
         )
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": system_context},
@@ -583,6 +674,8 @@ class CooperativeCoordinator:
         total_prompt_tokens = 0
         total_completion_tokens = 0
         total_pred_ms = 0.0
+        total_prefill_ms = 0.0
+        total_tool_ms = 0.0
 
         for step_idx in range(max_steps + 1):
             step_t0 = time.monotonic()
@@ -609,10 +702,16 @@ class CooperativeCoordinator:
                 or timings.get("predicted_n")
                 or approx_tokens(content_str + reasoning_str)
             )
-            pred_ms = float(timings.get("predicted_ms") or step_ms)
+            if "prompt_ms" in timings or "predicted_ms" in timings:
+                pref_ms = float(timings.get("prompt_ms") or 0.0)
+                pred_ms = float(timings.get("predicted_ms") or max(0.5, step_ms - pref_ms))
+            else:
+                pref_ms = step_ms * 0.35
+                pred_ms = step_ms * 0.65
             total_prompt_tokens = max(total_prompt_tokens, p_tok)
             total_completion_tokens += c_tok
-            total_pred_ms += max(1.0, pred_ms)
+            total_prefill_ms += max(0.1, pref_ms)
+            total_pred_ms += max(0.5, pred_ms)
 
             parsed_call = extract_executive_tool_call(content_str) if (tools_active and step_idx < max_steps) else None
             if parsed_call is None:
@@ -620,13 +719,17 @@ class CooperativeCoordinator:
 
             tool_name = parsed_call["tool"]
             tool_args = parsed_call["args"]
+            t_tool0 = time.monotonic()
             tool_res = self.tool_harness.execute_tool(tool_name, tool_args)
+            t_tool_dt = round((time.monotonic() - t_tool0) * 1000.0, 1)
+            total_tool_ms += t_tool_dt
             tool_trace.append(
                 {
                     "step": step_idx + 1,
                     "tool": tool_name,
                     "args": tool_args,
                     "ok": bool(tool_res.get("ok")),
+                    "duration_ms": t_tool_dt,
                 }
             )
             messages.append({"role": "assistant", "content": content_str})
@@ -677,6 +780,7 @@ class CooperativeCoordinator:
                         or fin_timings.get("predicted_n")
                         or approx_tokens(fin_content)
                     )
+                    total_prefill_ms += float(fin_timings.get("prompt_ms") or 0.0)
                     total_pred_ms += max(1.0, float(fin_timings.get("predicted_ms") or fin_ms))
             except (OSError, urllib.error.URLError, KeyError, ValueError):
                 pass
@@ -687,6 +791,14 @@ class CooperativeCoordinator:
         tok_per_sec = round(
             (total_completion_tokens * 1000.0 / max(1.0, total_pred_ms)),
             1,
+        )
+        pipeline_timings = build_pipeline_waterfall(
+            channel=ch,
+            memory_frame_ms=memory_frame_ms,
+            llm_prefill_ms=total_prefill_ms,
+            llm_decode_ms=total_pred_ms,
+            tool_exec_ms=total_tool_ms,
+            upstream_timings=upstream_timings,
         )
 
         turn_id = 0
@@ -707,6 +819,7 @@ class CooperativeCoordinator:
                 salience_score=0.75 if pre_node else 0.25,
                 pinned_high_value=bool(pre_node or tool_trace),
                 digest_node_id=pre_node,
+                pipeline_timings=pipeline_timings,
                 now_epoch=now_epoch,
             )
             turn_id = int(turn_rec["turn_id"])
@@ -736,4 +849,5 @@ class CooperativeCoordinator:
                 "pinned_episodes_included": temporal_ctx["pinned_episodes_included"],
             },
             "timings": resp.get("timings", {}),
+            "pipeline_timings": pipeline_timings,
         }

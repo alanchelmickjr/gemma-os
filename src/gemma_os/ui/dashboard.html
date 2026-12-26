@@ -871,6 +871,105 @@
   .log-orch { color: var(--nixie-amber); }
   .log-steward { color: var(--verdigris); }
   .log-exec { color: var(--plasma-cyan); }
+
+  /* END-TO-END PIPELINE WATERFALL CHART (STRICTLY TIME-ONLY) */
+  .inline-pipe-box {
+    margin-top: 6px;
+    padding: 5px 7px;
+    background: rgba(5, 9, 14, 0.92);
+    border: 1px solid rgba(200, 155, 60, 0.32);
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  .inline-pipe-box:hover {
+    border-color: var(--plasma-cyan);
+  }
+  .inline-pipe-hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 9px;
+    letter-spacing: 0.05em;
+    color: var(--brass-bright);
+    margin-bottom: 3px;
+  }
+  .inline-pipe-bar {
+    display: flex;
+    width: 100%;
+    height: 7px;
+    border-radius: 4px;
+    overflow: hidden;
+    background: #0b111a;
+    border: 1px solid rgba(200, 155, 60, 0.35);
+    margin-bottom: 4px;
+  }
+  .inline-pipe-seg {
+    height: 100%;
+    min-width: 2px;
+    transition: width 0.35s ease;
+  }
+  .inline-pipe-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    font-size: 9.2px;
+    color: #c9d6e5;
+  }
+  .inline-pipe-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    margin-right: 3px;
+    vertical-align: middle;
+  }
+
+  .gantt-axis {
+    display: flex;
+    justify-content: space-between;
+    font-size: 8.8px;
+    color: var(--muted);
+    padding: 0 58px 2px 132px;
+    border-bottom: 1px dashed rgba(200, 155, 60, 0.25);
+    margin-bottom: 4px;
+    flex-shrink: 0;
+  }
+  .gantt-row {
+    display: grid;
+    grid-template-columns: 128px 1fr 54px;
+    align-items: center;
+    gap: 6px;
+    font-size: 9.8px;
+    padding: 2px 0;
+  }
+  .gantt-lbl {
+    color: var(--parchment);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .gantt-track {
+    position: relative;
+    height: 12px;
+    background: linear-gradient(90deg, rgba(14,20,30,0.95), rgba(8,12,18,0.98));
+    border: 1px solid rgba(200, 155, 60, 0.32);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+  .gantt-bar {
+    position: absolute;
+    top: 1px;
+    bottom: 1px;
+    min-width: 3px;
+    border-radius: 2px;
+    transition: left 0.3s ease, width 0.3s ease;
+  }
+  .gantt-dur {
+    text-align: right;
+    font-weight: 700;
+    color: var(--nixie-amber);
+    font-variant-numeric: tabular-nums;
+  }
 </style>
 </head>
 <body>
@@ -1039,7 +1138,8 @@
       <div class="brass-panel sub-deck">
         <div class="panel-plaque">
           <div class="tab-pills">
-            <button class="chip-btn active" id="tabBtnSpine" onclick="switchRightTab('spine')">SPINE &amp; PM</button>
+            <button class="chip-btn active" id="tabBtnPipe" onclick="switchRightTab('pipe')">&#9201; PIPELINE</button>
+            <button class="chip-btn" id="tabBtnSpine" onclick="switchRightTab('spine')">SPINE &amp; PM</button>
             <button class="chip-btn" id="tabBtnMem" onclick="switchRightTab('mem')">RECALL</button>
             <button class="chip-btn" id="tabBtnPrio" onclick="switchRightTab('prio')">TIERS</button>
             <button class="chip-btn" id="tabBtnVault" onclick="switchRightTab('vault')">&#128274; Aetheric Crypto-Vault</button>
@@ -1047,8 +1147,29 @@
           <span class="badge cyan" id="lblDbSize">-- KiB</span>
         </div>
 
+        <!-- TAB -1: END-TO-END VOICE & INFERENCE PIPELINE WATERFALL CHART (TIME ONLY) -->
+        <div class="tab-pane active" id="panePipe">
+          <div class="mini-stats-strip">
+            <div class="mini-stat"><div class="v cyan" id="pipeStatFull">--</div><div class="l">Speak &rarr; Audio</div></div>
+            <div class="mini-stat"><div class="v" id="pipeStatResp">--</div><div class="l">Post-Speech</div></div>
+            <div class="mini-stat"><div class="v cyan" id="pipeStatStt">--</div><div class="l">STT Decode</div></div>
+            <div class="mini-stat"><div class="v" id="pipeStatTts">--</div><div class="l">TTS &rarr; Out</div></div>
+          </div>
+          <div class="probe-bar">
+            <select class="brass-field" id="selPipelineTurn" onchange="renderSelectedPipelineTurn()" style="padding:3px 6px;">
+              <option value="">Awaiting voice or text turn...</option>
+            </select>
+          </div>
+          <div class="gantt-axis" id="pipeAxisRow">
+            <span>0ms</span><span>25%</span><span>50%</span><span>75%</span><span>--</span>
+          </div>
+          <div class="scroll-pane" id="pipelineGanttList">
+            <div style="color:var(--muted);padding:6px;">Speak ("Hello Gemma-Prime...") or send a message to view the live millisecond stage waterfall from speech onset to speaker output.</div>
+          </div>
+        </div>
+
         <!-- TAB 0: VISIBLE AI PM JOB SPINE & RELATIONAL PROJECT/REPO BOARD -->
-        <div class="tab-pane active" id="paneSpine">
+        <div class="tab-pane" id="paneSpine">
           <div class="probe-bar">
             <select class="brass-field" id="selSpineProject" onchange="refreshSpineBoard(false)" style="max-width:140px;padding:3px 5px;">
               <option value="">ALL PROJECTS / REPOS</option>
@@ -1263,6 +1384,187 @@
   let lastRenderedVoiceSeq = null;
   let lastTimelineEpoch = null;
   const renderedTurnIds = new Set();
+  const turnCardsById = new Map();
+  const pipelineTurnsById = new Map();
+  const pipelineTurnOrder = [];
+
+  const STAGE_COLORS = {
+    speech_audio: "#38e8ff",
+    vad_endpoint: "#8fa0b5",
+    wakeword_check: "#f2cf7e",
+    stt_decode: "#2ee5a8",
+    memory_frame: "#c89b3c",
+    llm_prefill: "#ffae42",
+    tool_exec: "#b388ff",
+    llm_generate: "#00d4ff",
+    tts_first_out: "#4cff9e"
+  };
+
+  function formatDurationOnly(msVal) {
+    const ms = Math.max(0, Number(msVal) || 0);
+    if (ms < 10) return `${ms.toFixed(1)}ms`;
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    return `${(ms / 1000.0).toFixed(2)}s`;
+  }
+
+  function shortStageName(label) {
+    const clean = String(label || "").replace(/^\d+\.\s*/, "");
+    if (clean.includes("Speech")) return "Speech";
+    if (clean.includes("VAD")) return "VAD";
+    if (clean.includes("Wakeword")) return "Wake";
+    if (clean.includes("STT")) return "STT";
+    if (clean.includes("Memory")) return "Mem";
+    if (clean.includes("Prefill")) return "Prefill";
+    if (clean.includes("Sandbox")) return "Tools";
+    if (clean.includes("Generation")) return "Gen";
+    if (clean.includes("TTS")) return "TTS";
+    return clean;
+  }
+
+  function buildInlinePipelineHtml(pt, turnId) {
+    if (!pt || !Array.isArray(pt.stages) || !pt.stages.length) return "";
+    const totalMs = Math.max(1, Number(pt.total_span_ms) || 1);
+    const afterMs = Number(pt.response_after_speech_ms ?? totalMs);
+    const isVoice = String(pt.channel || "").toUpperCase() === "VOICE";
+    const rightHdr = isVoice
+      ? `AFTER SPEECH \u2192 AUDIO: ${formatDurationOnly(afterMs)}`
+      : `TOTAL TIME: ${formatDurationOnly(totalMs)}`;
+
+    const segs = pt.stages.map(s => {
+      const dur = Math.max(0, Number(s.duration_ms) || 0);
+      const pct = Math.max(1.2, (dur / totalMs) * 100.0).toFixed(2);
+      const col = STAGE_COLORS[s.id] || "#38e8ff";
+      const tip = `${s.label}: ${formatDurationOnly(dur)} (${formatDurationOnly(s.start_ms)} \u2192 ${formatDurationOnly(s.end_ms)})`;
+      return `<div class="inline-pipe-seg" style="width:${pct}%;background:${col};" title="${escHtml(tip)}"></div>`;
+    }).join("");
+
+    const legend = pt.stages.map(s => {
+      const col = STAGE_COLORS[s.id] || "#38e8ff";
+      return `<span><i class="inline-pipe-dot" style="background:${col};"></i>${escHtml(shortStageName(s.label))} <strong>${escHtml(formatDurationOnly(s.duration_ms))}</strong></span>`;
+    }).join("");
+
+    const clickAttr = turnId ? ` onclick="focusPipelineTurn(${Number(turnId)}, event)"` : "";
+    return `
+      <div class="inline-pipe-box"${clickAttr} title="Click to inspect full stage Gantt waterfall chart">
+        <div class="inline-pipe-hdr">
+          <span>\u23F1 0ms \u2192 ${escHtml(formatDurationOnly(totalMs))}</span>
+          <span>${escHtml(rightHdr)}</span>
+        </div>
+        <div class="inline-pipe-bar">${segs}</div>
+        <div class="inline-pipe-legend">${legend}</div>
+      </div>
+    `;
+  }
+
+  function recordAndRenderPipelineTurn(turnId, channel, epochSec, pt, autoSelect) {
+    if (!pt || !Array.isArray(pt.stages) || !pt.stages.length) return;
+    const key = Number(turnId) || Math.round((epochSec || (Date.now() / 1000)) * 1000);
+    const existed = pipelineTurnsById.has(key);
+    pipelineTurnsById.set(key, {
+      key,
+      turn_id: Number(turnId) || 0,
+      channel: String(channel || pt.channel || "TEXT").toUpperCase(),
+      epoch: Number(epochSec || (Date.now() / 1000)),
+      pt
+    });
+    if (!existed) {
+      pipelineTurnOrder.push(key);
+      if (pipelineTurnOrder.length > 60) {
+        const dropped = pipelineTurnOrder.shift();
+        pipelineTurnsById.delete(dropped);
+      }
+    }
+
+    // Update inline reply card waterfall bar in-place if already on screen!
+    if (turnId && turnCardsById.has(Number(turnId))) {
+      const card = turnCardsById.get(Number(turnId));
+      let box = card.querySelector(".inline-pipe-wrap");
+      if (!box) {
+        box = document.createElement("div");
+        box.className = "inline-pipe-wrap";
+        card.appendChild(box);
+      }
+      box.innerHTML = buildInlinePipelineHtml(pt, Number(turnId));
+    }
+
+    const sel = document.getElementById("selPipelineTurn");
+    if (!sel) return;
+    const prevSelected = Number(sel.value) || 0;
+    const orderedNewestFirst = [...pipelineTurnOrder].reverse();
+    const targetKey = (autoSelect || !prevSelected || prevSelected === key)
+      ? key
+      : prevSelected;
+
+    sel.innerHTML = orderedNewestFirst.map(k => {
+      const item = pipelineTurnsById.get(k);
+      if (!item) return "";
+      const clock = new Date(item.epoch * 1000).toLocaleTimeString();
+      const tTag = item.turn_id > 0 ? `#${item.turn_id}` : "TURN";
+      const durStr = formatDurationOnly(item.pt.total_span_ms);
+      const selAttr = (k === targetKey) ? " selected" : "";
+      return `<option value="${k}"${selAttr}>${escHtml(`${tTag} [${item.channel}] ${clock} \u2022 ${durStr}`)}</option>`;
+    }).join("");
+
+    renderSelectedPipelineTurn();
+  }
+
+  function focusPipelineTurn(turnId, ev) {
+    if (ev) ev.stopPropagation();
+    switchRightTab("pipe");
+    const sel = document.getElementById("selPipelineTurn");
+    if (sel && pipelineTurnsById.has(Number(turnId))) {
+      sel.value = String(Number(turnId));
+      renderSelectedPipelineTurn();
+    }
+  }
+
+  function renderSelectedPipelineTurn() {
+    const sel = document.getElementById("selPipelineTurn");
+    const list = document.getElementById("pipelineGanttList");
+    if (!sel || !list) return;
+    const key = Number(sel.value);
+    const entry = pipelineTurnsById.get(key);
+    if (!entry || !entry.pt || !Array.isArray(entry.pt.stages)) return;
+
+    const pt = entry.pt;
+    const totalMs = Math.max(1, Number(pt.total_span_ms) || 1);
+    const afterMs = Number(pt.response_after_speech_ms ?? totalMs);
+    const findStage = (id) => pt.stages.find(s => s.id === id);
+    const sttStage = findStage("stt_decode");
+    const ttsStage = findStage("tts_first_out");
+
+    document.getElementById("pipeStatFull").textContent = formatDurationOnly(totalMs);
+    document.getElementById("pipeStatResp").textContent = formatDurationOnly(afterMs);
+    document.getElementById("pipeStatStt").textContent = sttStage ? formatDurationOnly(sttStage.duration_ms) : "--";
+    document.getElementById("pipeStatTts").textContent = ttsStage
+      ? formatDurationOnly(ttsStage.duration_ms)
+      : (entry.channel === "VOICE" ? "SYNTH..." : "--");
+
+    const axis = document.getElementById("pipeAxisRow");
+    if (axis) {
+      axis.innerHTML = [0, 0.25, 0.5, 0.75, 1.0]
+        .map(r => `<span>${escHtml(formatDurationOnly(totalMs * r))}</span>`)
+        .join("");
+    }
+
+    list.innerHTML = pt.stages.map(s => {
+      const startMs = Math.max(0, Number(s.start_ms) || 0);
+      const durMs = Math.max(0, Number(s.duration_ms) || 0);
+      const leftPct = Math.min(98.5, (startMs / totalMs) * 100.0).toFixed(2);
+      const widthPct = Math.max(1.5, Math.min(100.0 - Number(leftPct), (durMs / totalMs) * 100.0)).toFixed(2);
+      const col = STAGE_COLORS[s.id] || "#38e8ff";
+      const tip = `${formatDurationOnly(startMs)} \u2192 ${formatDurationOnly(s.end_ms)} (${formatDurationOnly(durMs)})`;
+      return `
+        <div class="gantt-row" title="${escHtml(tip)}">
+          <div class="gantt-lbl">${escHtml(s.label)}</div>
+          <div class="gantt-track">
+            <div class="gantt-bar" style="left:${leftPct}%;width:${widthPct}%;background:${col};box-shadow:0 0 6px ${col};"></div>
+          </div>
+          <div class="gantt-dur">${escHtml(formatDurationOnly(durMs))}</div>
+        </div>
+      `;
+    }).join("");
+  }
 
   function escHtml(str) {
     return String(str ?? "")
@@ -1358,13 +1660,14 @@
   }
 
   function switchRightTab(tab) {
-    ["spine", "mem", "prio", "vault"].forEach(k => {
+    ["pipe", "spine", "mem", "prio", "vault"].forEach(k => {
       const pane = document.getElementById(`pane${k.charAt(0).toUpperCase() + k.slice(1)}`);
       const btn = document.getElementById(`tabBtn${k.charAt(0).toUpperCase() + k.slice(1)}`);
       if (pane) pane.classList.toggle("active", k === tab);
       if (btn) btn.classList.toggle("active", k === tab);
     });
     if (tab === "spine") refreshSpineBoard(false);
+    if (tab === "pipe") renderSelectedPipelineTurn();
   }
 
   function renderSpineBoard(board) {
@@ -1732,33 +2035,48 @@
       lbl.textContent = "LISTENING";
     }
 
-    // Stream new spoken voice turns into chat console (deduplicated against persistent stream)
+    // Stream new spoken voice turns into chat console (and live-update TTS first-audio waterfall stage!)
     const turns = v.recent_turns || [];
     if (lastRenderedVoiceSeq === null) {
       lastRenderedVoiceSeq = Number(v.turn_seq || 0);
+      for (const tr of turns) {
+        const tid = Number(tr.turn_id || 0);
+        if (tr.pipeline_timings) {
+          recordAndRenderPipelineTurn(tid, "VOICE", tr.timestamp_epoch, tr.pipeline_timings, false);
+        }
+      }
     } else {
       for (const tr of turns) {
         const seq = Number(tr.seq || 0);
         const tid = Number(tr.turn_id || 0);
+        const ep = Number(tr.timestamp_epoch || (Date.now() / 1000));
         if (seq > lastRenderedVoiceSeq) {
           lastRenderedVoiceSeq = seq;
-          if (tid > 0 && renderedTurnIds.has(tid)) continue;
-          if (tid > 0) renderedTurnIds.add(tid);
-          const ep = Number(tr.timestamp_epoch || (Date.now() / 1000));
-          appendChatMessage("operator", "", tr.user_text || "", { epoch: ep, channel: "VOICE" });
-          if (tr.trained_realtime) {
-            showPlasticityBanner(
-              tr.superseded_node_id
-                ? `\u26A1 VOICE PLASTICITY: Superseded ${tr.superseded_node_id} \u2192 ${tr.correction_node_id}`
-                : `\u26A1 VOICE PLASTICITY: Locked correction ${tr.correction_node_id}`
+          if (tid === 0 || !renderedTurnIds.has(tid)) {
+            if (tid > 0) renderedTurnIds.add(tid);
+            appendChatMessage("operator", "", tr.user_text || "", { epoch: ep, channel: "VOICE" });
+            if (tr.trained_realtime) {
+              showPlasticityBanner(
+                tr.superseded_node_id
+                  ? `\u26A1 VOICE PLASTICITY: Superseded ${tr.superseded_node_id} \u2192 ${tr.correction_node_id}`
+                  : `\u26A1 VOICE PLASTICITY: Locked correction ${tr.correction_node_id}`
+              );
+            }
+            appendChatMessage(
+              "gemma",
+              formatReplyTelemetryMeta(tr),
+              tr.reply_text || "(spoken reply)",
+              { epoch: ep, channel: "VOICE", turnId: tid, pipelineTimings: tr.pipeline_timings }
             );
           }
-          appendChatMessage(
-            "gemma",
-            formatReplyTelemetryMeta(tr),
-            tr.reply_text || "(spoken reply)",
-            { epoch: ep, channel: "VOICE" }
-          );
+        }
+        if (tr.pipeline_timings) {
+          const prevEntry = tid ? pipelineTurnsById.get(tid) : null;
+          const prevCount = (prevEntry && prevEntry.pt && prevEntry.pt.stages) ? prevEntry.pt.stages.length : 0;
+          const curCount = (tr.pipeline_timings.stages || []).length;
+          if (!prevEntry || curCount > prevCount) {
+            recordAndRenderPipelineTurn(tid, "VOICE", ep, tr.pipeline_timings, true);
+          }
         }
       }
     }
@@ -1931,6 +2249,22 @@
       </div>
       <div class="msg-body">${escHtml(text)}</div>
     `;
+    if (role === "gemma" && options.turnId) {
+      turnCardsById.set(Number(options.turnId), div);
+    }
+    if (role === "gemma" && options.pipelineTimings) {
+      const wrap = document.createElement("div");
+      wrap.className = "inline-pipe-wrap";
+      wrap.innerHTML = buildInlinePipelineHtml(options.pipelineTimings, options.turnId);
+      div.appendChild(wrap);
+      recordAndRenderPipelineTurn(
+        options.turnId,
+        channel,
+        epochSec,
+        options.pipelineTimings,
+        !options.skipScroll
+      );
+    }
     log.appendChild(div);
 
     if (role === "gemma" && !options.ephemeral) {
@@ -2005,9 +2339,17 @@
           epoch: ep,
           channel: ch,
           startFolded: isOlder,
-          skipScroll: true
+          skipScroll: true,
+          turnId: tid,
+          pipelineTimings: tr.pipeline_timings || null
         });
       });
+      if (pipelineTurnOrder.length > 0) {
+        const latestKey = pipelineTurnOrder[pipelineTurnOrder.length - 1];
+        const sel = document.getElementById("selPipelineTurn");
+        if (sel) sel.value = String(latestKey);
+        renderSelectedPipelineTurn();
+      }
       const log = document.getElementById("chatLog");
       log.scrollTop = log.scrollHeight;
       requestAnimationFrame(foldOffscreenGemmaCards);
@@ -2062,8 +2404,22 @@
           epoch: r.created_at_epoch || (Date.now() / 1000),
           channel: "TEXT",
           ephemeral: Boolean(r.is_command && String(r.reply || "").length < 140),
-          ttlMs: 9000
+          ttlMs: 9000,
+          turnId: r.turn_id || 0,
+          pipelineTimings: r.pipeline_timings || null
         });
+        if (r.spoken_aloud && r.turn_id) {
+          setTimeout(async () => {
+            try {
+              const hr = await fetch("/api/chat/history?limit=5", { cache: "no-store" });
+              const hd = await hr.json();
+              const found = ((hd.history && hd.history.turns) || []).find(x => Number(x.turn_id) === Number(r.turn_id));
+              if (found && found.pipeline_timings) {
+                recordAndRenderPipelineTurn(found.turn_id, "TEXT", found.created_at_epoch, found.pipeline_timings, true);
+              }
+            } catch (_e) {}
+          }, 1300);
+        }
       }
     } catch (err) {
       appendChatMessage("gemma", "ERROR", String(err));

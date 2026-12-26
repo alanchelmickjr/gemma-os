@@ -410,7 +410,7 @@ class DashboardStateController:
                     )
                 )
             ):
-                if self.voice_mgr.speak_text(str(turn["reply"])):
+                if self.voice_mgr.speak_text(str(turn["reply"]), turn_id=int(turn.get("turn_id") or 0)):
                     turn["spoken_aloud"] = True
                     self._append_dash_log("Routed text reply to Anker PowerConf Kokoro TTS (verbal request)")
             self._append_dash_log(

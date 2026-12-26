@@ -127,7 +127,8 @@ CREATE TABLE IF NOT EXISTS temporal_dialogue_stream (
     tool_count        INTEGER NOT NULL DEFAULT 0,
     salience_score    REAL    NOT NULL DEFAULT 0.0,
     pinned_high_value INTEGER NOT NULL DEFAULT 0,
-    digest_node_id    TEXT
+    digest_node_id    TEXT,
+    pipeline_timings_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_dialogue_stream_epoch
@@ -200,6 +201,13 @@ class SalienceMemoryGraph:
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA_DDL)
+        ds_cols = {
+            str(c["name"])
+            for c in self._conn.execute("PRAGMA table_info(temporal_dialogue_stream)").fetchall()
+        }
+        if "pipeline_timings_json" not in ds_cols:
+            self._conn.execute("ALTER TABLE temporal_dialogue_stream ADD COLUMN pipeline_timings_json TEXT")
+            self._conn.commit()
         probe_dim = max(1, len(self.embed_fn("dimension_probe")))
         self.plasticity = OnlinePlasticityEngine(cfg, self._conn, dim=probe_dim, lock=self._lock)
 
@@ -1115,19 +1123,22 @@ class SalienceMemoryGraph:
         salience_score: float = 0.0,
         pinned_high_value: bool = False,
         digest_node_id: Optional[str] = None,
+        pipeline_timings: Optional[Dict[str, Any]] = None,
         now_epoch: Optional[float] = None,
     ) -> Dict[str, Any]:
         ts = float(now_epoch if now_epoch is not None else time.time())
         ch = (channel or "TEXT").strip().upper()
         safe_u = scrub_potential_secrets(user_text or "")
         safe_r = scrub_potential_secrets(reply_text or "")
+        timings_json = json.dumps(pipeline_timings, sort_keys=True) if isinstance(pipeline_timings, dict) else None
         cur = self._conn.execute(
             """
             INSERT INTO temporal_dialogue_stream (
                 created_at_epoch, channel, user_text, reply_text, frame_id,
                 prompt_tokens, completion_tokens, elapsed_ms, tokens_per_sec,
-                recalled_count, tool_count, salience_score, pinned_high_value, digest_node_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                recalled_count, tool_count, salience_score, pinned_high_value,
+                digest_node_id, pipeline_timings_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ts,
@@ -1144,6 +1155,7 @@ class SalienceMemoryGraph:
                 round(float(salience_score), 4),
                 1 if pinned_high_value else 0,
                 digest_node_id,
+                timings_json,
             ),
         )
         self._conn.commit()
@@ -1164,7 +1176,20 @@ class SalienceMemoryGraph:
             "salience_score": round(float(salience_score), 4),
             "pinned_high_value": bool(pinned_high_value),
             "digest_node_id": digest_node_id,
+            "pipeline_timings": pipeline_timings,
         }
+
+    @_locked
+    def update_dialogue_turn_timings(
+        self,
+        turn_id: int,
+        pipeline_timings: Dict[str, Any],
+    ) -> None:
+        self._conn.execute(
+            "UPDATE temporal_dialogue_stream SET pipeline_timings_json = ? WHERE turn_id = ?",
+            (json.dumps(pipeline_timings, sort_keys=True), int(turn_id)),
+        )
+        self._conn.commit()
 
     @_locked
     def update_dialogue_turn_digest(
@@ -1221,23 +1246,33 @@ class SalienceMemoryGraph:
             ).fetchall()
             rows = list(reversed(rows))
 
-        return [
-            {
-                "turn_id": int(r["turn_id"]),
-                "created_at_epoch": float(r["created_at_epoch"]),
-                "channel": str(r["channel"]),
-                "user_text": str(r["user_text"]),
-                "reply_text": str(r["reply_text"]),
-                "frame_id": r["frame_id"],
-                "prompt_tokens": int(r["prompt_tokens"]),
-                "completion_tokens": int(r["completion_tokens"]),
-                "elapsed_ms": float(r["elapsed_ms"]),
-                "tokens_per_sec": float(r["tokens_per_sec"]),
-                "recalled_count": int(r["recalled_count"]),
-                "tool_count": int(r["tool_count"]),
-                "salience_score": float(r["salience_score"]),
-                "pinned_high_value": bool(r["pinned_high_value"]),
-                "digest_node_id": r["digest_node_id"],
-            }
-            for r in rows
-        ]
+        out_turns: List[Dict[str, Any]] = []
+        for r in rows:
+            pt_obj = None
+            raw_pt = r["pipeline_timings_json"] if "pipeline_timings_json" in r.keys() else None
+            if raw_pt:
+                try:
+                    pt_obj = json.loads(str(raw_pt))
+                except (ValueError, TypeError):
+                    pt_obj = None
+            out_turns.append(
+                {
+                    "turn_id": int(r["turn_id"]),
+                    "created_at_epoch": float(r["created_at_epoch"]),
+                    "channel": str(r["channel"]),
+                    "user_text": str(r["user_text"]),
+                    "reply_text": str(r["reply_text"]),
+                    "frame_id": r["frame_id"],
+                    "prompt_tokens": int(r["prompt_tokens"]),
+                    "completion_tokens": int(r["completion_tokens"]),
+                    "elapsed_ms": float(r["elapsed_ms"]),
+                    "tokens_per_sec": float(r["tokens_per_sec"]),
+                    "recalled_count": int(r["recalled_count"]),
+                    "tool_count": int(r["tool_count"]),
+                    "salience_score": float(r["salience_score"]),
+                    "pinned_high_value": bool(r["pinned_high_value"]),
+                    "digest_node_id": r["digest_node_id"],
+                    "pipeline_timings": pt_obj,
+                }
+            )
+        return out_turns
