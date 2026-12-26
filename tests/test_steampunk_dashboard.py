@@ -292,14 +292,16 @@ class SteampunkDashboardAndTelemetryTest(unittest.TestCase):
             with open(fake_mute_brightness, "r", encoding="utf-8") as bfh:
                 self.assertEqual(bfh.read().strip(), "0")
             self.assertEqual(hid_writes[-1], b"\x02\x03\x00")
-            self.assertEqual(pa_mutes[-1], ("gemma_powerconf_in", True))
+            self.assertTrue(pa_mutes[-1][0].startswith("alsa_input."))
+            self.assertIs(pa_mutes[-1][1], True)
 
             u_res = _http_post_json(f"{srv.url}/api/voice", {"action": "unmute"})
             self.assertTrue(u_res["ok"])
             self.assertFalse(u_res["result"]["muted"])
             self.assertEqual(u_res["result"]["phase"], "LISTENING")
             self.assertEqual(hid_writes[-1], b"\x02\x11\x00")
-            self.assertEqual(pa_mutes[-1], ("gemma_powerconf_in", False))
+            self.assertTrue(pa_mutes[-1][0].startswith("alsa_input."))
+            self.assertIs(pa_mutes[-1][1], False)
 
             # Even when voice daemon is OFF (no PID), clicking MUTE turns both Anker (0x03) and Dashboard RED,
             # and unmuting while OFF returns cleanly to OFF (0x00), NEVER LISTENING!

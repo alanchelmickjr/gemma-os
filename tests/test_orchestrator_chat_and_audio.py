@@ -146,23 +146,33 @@ class OrchestratorChatAndDuplexAudioTest(unittest.TestCase):
         found = discover_alsa_card_by_name("PowerConf", cards_proc_path=fake_cards)
         self.assertEqual(found, (2, "PowerConf"))
 
-        # Verify PulseAudio module registration commands when only auto_null exists initially
+        # Verify PulseAudio module-alsa-card registration & legacy raw hw: cleanup
         issued_cmds: List[List[str]] = []
 
         def fake_pactl(cmd: List[str]) -> Tuple[int, str]:
             issued_cmds.append(cmd)
+            if cmd == ["pactl", "list", "short", "modules"]:
+                return (
+                    0,
+                    "22\tmodule-alsa-sink\tdevice=hw:CARD=PowerConf,DEV=0 sink_name=gemma_powerconf_out\n"
+                    "23\tmodule-alsa-source\tdevice=hw:CARD=PowerConf,DEV=0 source_name=gemma_powerconf_in\n",
+                )
             if cmd[:3] == ["pactl", "list", "short"]:
                 return 0, "0\tauto_null\tmodule-null-sink.c\ts16le 2ch 44100Hz\tIDLE\n"
-            return 0, "24\n"
+            return 0, "25\n"
 
-        # Temporarily monkeypatch /proc/asound/cards check if live card also matches PowerConf
-        if os.path.isfile("/proc/asound/cards") and discover_alsa_card_by_name("PowerConf") is not None:
-            src_name, sink_name = ensure_powerconf_pulseaudio_endpoints(self.cfg, run_cmd_fn=fake_pactl)
-            self.assertEqual(src_name, "gemma_powerconf_in")
-            self.assertEqual(sink_name, "gemma_powerconf_out")
-            flat_cmds = [" ".join(c) for c in issued_cmds]
-            self.assertTrue(any("module-alsa-sink" in c and "CARD=PowerConf" in c for c in flat_cmds))
-            self.assertTrue(any("module-alsa-source" in c and "CARD=PowerConf" in c for c in flat_cmds))
+        src_name, sink_name = ensure_powerconf_pulseaudio_endpoints(
+            self.cfg,
+            run_cmd_fn=fake_pactl,
+            cards_proc_path=fake_cards,
+        )
+        self.assertEqual(src_name, "alsa_input.2.mono-fallback")
+        self.assertEqual(sink_name, "alsa_output.2.analog-stereo")
+        flat_cmds = [" ".join(c) for c in issued_cmds]
+        self.assertIn("pactl unload-module 22", flat_cmds)
+        self.assertIn("pactl unload-module 23", flat_cmds)
+        self.assertTrue(any("module-alsa-card device_id=2 name=2" in c for c in flat_cmds))
+        self.assertTrue(any("output:analog-stereo+input:mono-fallback" in c for c in flat_cmds))
 
         chunks = split_sentences_for_streaming("**Mode:** `ARCHITECT_READ_ONLY`. Speak anytime! Ready?")
         self.assertEqual(len(chunks), 3)

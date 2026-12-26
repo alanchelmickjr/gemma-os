@@ -141,7 +141,7 @@ class PowerConfLedController:
                     vendor_hex=cfg.powerconf_usb_vendor_hex,
                     product_hex=cfg.powerconf_usb_product_hex,
                 )
-                if hidraw_path is None
+                if self.hidraw_path is None
                 else None
             )
         )
@@ -239,41 +239,88 @@ class PowerConfLedController:
                 return False
             return self._write_locked(nxt)
 
-    def poll_mute_button_pressed(self) -> bool:
-        """Non-blockingly drains HID input reports; returns True on odd number of physical Mute taps."""
-        with self._lock:
-            target = self.hidraw_path
-            if target is None:
-                return False
-            packets: List[bytes] = []
-            if self._custom_read_fn is not None:
-                packets = list(self._custom_read_fn(target))
-            else:
-                try:
-                    fd = self._ensure_fd_locked(target)
-                    while True:
-                        ready, _, _ = select.select([fd], [], [], 0.0)
-                        if not ready:
-                            break
-                        pkt = os.read(fd, 64)
-                        if not pkt:
-                            break
-                        packets.append(pkt)
-                except BlockingIOError:
-                    pass
-                except OSError:
-                    self._close_fd_locked()
-                    return False
+    def _drain_packets_locked(self) -> List[bytes]:
+        target = self.hidraw_path
+        if target is None:
+            return []
+        if self._custom_read_fn is not None:
+            return list(self._custom_read_fn(target))
+        packets: List[bytes] = []
+        try:
+            fd = self._ensure_fd_locked(target)
+            while True:
+                ready, _, _ = select.select([fd], [], [], 0.0)
+                if not ready:
+                    break
+                pkt = os.read(fd, 64)
+                if not pkt:
+                    break
+                packets.append(pkt)
+        except BlockingIOError:
+            pass
+        except OSError:
+            self._close_fd_locked()
+        return packets
 
-            toggles = 0
-            for pkt in packets:
-                if (
-                    len(pkt) >= 2
-                    and pkt[0] in (POWERCONF_CONSUMER_REPORT_ID, POWERCONF_TELEPHONY_REPORT_ID)
-                    and (pkt[1] & POWERCONF_INPUT_MUTE_BIT) != 0
-                ):
-                    toggles += 1
-            return (toggles % 2) == 1
+    def drain_input_reports(self) -> List[bytes]:
+        """Non-blockingly drains queued HID input reports (e.g. Off-Hook greeting echoes)."""
+        with self._lock:
+            return self._drain_packets_locked()
+
+    def force_unmute_and_listen(self) -> bool:
+        """Forces Anker firmware out of any latched standalone/call mute into LISTENING (0x03 -> 0x11)."""
+        with self._lock:
+            self._write_locked("MUTED")
+            if self._custom_write_fn is None:
+                time.sleep(0.025)
+            ok = self._write_locked("LISTENING")
+            if self._custom_write_fn is None:
+                time.sleep(0.025)
+            self._drain_packets_locked()
+            return ok
+
+    def poll_hardware_mute_state(self, current_muted: bool) -> Optional[bool]:
+        """Synchronizes with Anker physical Mute button using absolute Telephony PhoneMute (0x02 bit 2).
+
+        Hardware protocol (decoded from Anker PowerConf A3321 HID report descriptor):
+        - Report 0x02 (Telephony): byte 1 bit 0 (0x01) is Hook Switch; bit 2 (0x04) is ABSOLUTE
+          Phone Mute state (`02 07 00` = hardware muted, `02 03 00` = hardware unmuted).
+          Evaluating bit 2 as absolute state handles BOTH physical Mute (`False -> True`) AND
+          physical Unmute (`True -> False`) while naturally ignoring `[02 03 00]` Off-Hook echoes
+          when already unmuted!
+        - Report 0x01 (Consumer Control): byte 1 bit 2 (0x04) is momentary Consumer Mute press.
+        """
+        with self._lock:
+            packets = self._drain_packets_locked()
+        if not packets:
+            return None
+        desired = bool(current_muted)
+        changed = False
+        for pkt in packets:
+            if len(pkt) < 2:
+                continue
+            rep_id = pkt[0]
+            b1 = pkt[1]
+            if rep_id == POWERCONF_TELEPHONY_REPORT_ID:
+                if (b1 & 0x01) != 0:  # Active Off-Hook report
+                    hw_muted = (b1 & POWERCONF_INPUT_MUTE_BIT) != 0
+                    if hw_muted != desired:
+                        desired = hw_muted
+                        changed = True
+                elif (b1 & POWERCONF_INPUT_MUTE_BIT) != 0:
+                    if not desired:
+                        desired = True
+                        changed = True
+            elif rep_id == POWERCONF_CONSUMER_REPORT_ID:
+                if (b1 & POWERCONF_INPUT_MUTE_BIT) != 0:
+                    desired = not desired
+                    changed = True
+        return desired if changed else None
+
+    def poll_mute_button_pressed(self) -> bool:
+        """Backward-compatible wrapper returning True when hardware mute transitions from False -> True."""
+        res = self.poll_hardware_mute_state(False)
+        return bool(res)
 
     def close(self) -> None:
         self.set_state("OFF")
@@ -300,11 +347,105 @@ def discover_alsa_card_by_name(
     return None
 
 
+def _match_powerconf_endpoint_line(line: str, card_idx: int, alsa_id: str, prefix: str) -> Optional[str]:
+    cols = line.split("\t")
+    if len(cols) < 2:
+        return None
+    ep_name = cols[1].strip()
+    if prefix == "alsa_input" and ".monitor" in ep_name:
+        return None
+    if ep_name in ("gemma_powerconf_in", "gemma_powerconf_out"):
+        return None
+    low = line.lower()
+    if (
+        ep_name.startswith(f"{prefix}.{card_idx}.")
+        or alsa_id.lower() in low
+        or "powerconf" in low
+    ):
+        return ep_name
+    return None
+
+
+def resolve_powerconf_pa_source(cfg: GemmaOSConfig) -> str:
+    """Finds the live PulseAudio capture source name for PowerConf (e.g. alsa_input.0.mono-fallback)."""
+    found = discover_alsa_card_by_name(cfg.powerconf_card_name)
+    card_idx, alsa_id = found if found is not None else (0, cfg.powerconf_card_name)
+    try:
+        out = subprocess.check_output(
+            ["pactl", "list", "short", "sources"],
+            stderr=subprocess.DEVNULL,
+            timeout=2.5,
+        ).decode("utf-8", errors="replace")
+        for ln in out.splitlines():
+            ep = _match_powerconf_endpoint_line(ln, card_idx, alsa_id, "alsa_input")
+            if ep:
+                return ep
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return f"alsa_input.{card_idx}.mono-fallback"
+
+
+def sync_powerconf_capture_hardware_mute(
+    cfg: GemmaOSConfig,
+    source_name: str,
+    *,
+    muted: bool,
+    sink_name: Optional[str] = None,
+) -> None:
+    """Synchronizes both PulseAudio source mute and Anker USB Audio Class Feature Unit (FU_MUTE).
+
+    Crucial Anker PowerConf A3321 hardware quirk:
+    - Direct ALSA `hw:` returns digital zeros, and USB Audio Class `Mic Capture Switch` (FU_MUTE)
+      can stay latched muted in Anker DSP firmware across call hangup unless pulsed `off -> on`!
+    - `Keep Interface` lives on `iface=CARD`, NOT default `iface=MIXER`.
+    """
+    found = discover_alsa_card_by_name(cfg.powerconf_card_name)
+    alsa_id = found[1] if found is not None else cfg.powerconf_card_name
+
+    cmds: List[List[str]] = []
+    if muted:
+        cmds.extend(
+            [
+                ["pactl", "set-source-mute", source_name, "1"],
+                ["amixer", "-c", alsa_id, "cset", "name=Mic Capture Switch", "off"],
+            ]
+        )
+    else:
+        cmds.extend(
+            [
+                ["amixer", "-c", alsa_id, "cset", "iface=CARD,name=Keep Interface", "on"],
+                ["amixer", "-c", alsa_id, "cset", "name=PCM Playback Switch", "on"],
+                ["amixer", "-c", alsa_id, "sset", "PCM", "85%"],
+                # Explicit off -> on USB Audio Class SET_CUR FU_MUTE=0 wake pulse to Anker DSP!
+                ["amixer", "-c", alsa_id, "cset", "name=Mic Capture Switch", "off"],
+                ["amixer", "-c", alsa_id, "cset", "name=Mic Capture Switch", "on"],
+                ["amixer", "-c", alsa_id, "cset", "name=Mic Capture Volume", "7248"],
+                ["pactl", "set-source-mute", source_name, "0"],
+                ["pactl", "set-source-volume", source_name, "100%"],
+            ]
+        )
+        if sink_name:
+            cmds.append(["pactl", "set-sink-mute", sink_name, "0"])
+
+    for cmd in cmds:
+        try:
+            subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
 def ensure_powerconf_pulseaudio_endpoints(
     cfg: GemmaOSConfig,
     run_cmd_fn: Optional[Callable[[List[str]], Tuple[int, str]]] = None,
+    cards_proc_path: str = "/proc/asound/cards",
 ) -> Tuple[str, str]:
-    """Ensures PulseAudio source & sink exist for Anker PowerConf by ALSA card name."""
+    """Registers Anker PowerConf via PulseAudio `module-alsa-card` (never silent raw `hw:`)."""
 
     def _default_run(cmd: List[str]) -> Tuple[int, str]:
         p = subprocess.run(
@@ -317,105 +458,92 @@ def ensure_powerconf_pulseaudio_endpoints(
         return int(p.returncode), p.stdout.decode("utf-8", errors="replace")
 
     runner = run_cmd_fn or _default_run
-    found = discover_alsa_card_by_name(cfg.powerconf_card_name)
+    found = discover_alsa_card_by_name(cfg.powerconf_card_name, cards_proc_path=cards_proc_path)
     if found is None:
         raise RuntimeError(
-            f"Anker PowerConf ALSA card matching '{cfg.powerconf_card_name}' not found in /proc/asound/cards"
+            f"Anker PowerConf ALSA card matching '{cfg.powerconf_card_name}' not found in {cards_proc_path}"
         )
-    _, alsa_id = found
+    card_idx, alsa_id = found
+
+    # Remove any legacy raw `hw:` module-alsa-source / module-alsa-sink (`gemma_powerconf_*`),
+    # because raw ALSA `hw:` lacks HW_MUTE_CTRL and returns all-zero PCM on PowerConf A3321!
+    _, mods_out = runner(["pactl", "list", "short", "modules"])
+    for ln in mods_out.splitlines():
+        if "gemma_powerconf_in" in ln or "gemma_powerconf_out" in ln:
+            mod_id = ln.split("\t", 1)[0].strip()
+            if mod_id.isdigit():
+                runner(["pactl", "unload-module", mod_id])
 
     _, sources_out = runner(["pactl", "list", "short", "sources"])
     _, sinks_out = runner(["pactl", "list", "short", "sinks"])
 
     source_name: Optional[str] = None
     for ln in sources_out.splitlines():
-        cols = ln.split("\t")
-        if len(cols) >= 2 and ".monitor" not in cols[1]:
-            if alsa_id.lower() in ln.lower() or "gemma_powerconf_in" in cols[1]:
-                source_name = cols[1].strip()
-                break
+        source_name = _match_powerconf_endpoint_line(ln, card_idx, alsa_id, "alsa_input")
+        if source_name:
+            break
 
     sink_name: Optional[str] = None
     for ln in sinks_out.splitlines():
-        cols = ln.split("\t")
-        if len(cols) >= 2:
-            if alsa_id.lower() in ln.lower() or "gemma_powerconf_out" in cols[1]:
-                sink_name = cols[1].strip()
+        sink_name = _match_powerconf_endpoint_line(ln, card_idx, alsa_id, "alsa_output")
+        if sink_name:
+            break
+
+    if source_name is None or sink_name is None:
+        rc, _ = runner(
+            [
+                "pactl",
+                "load-module",
+                "module-alsa-card",
+                f"device_id={card_idx}",
+                f"name={card_idx}",
+            ]
+        )
+        if rc != 0:
+            rc2, _ = runner(
+                [
+                    "pactl",
+                    "load-module",
+                    "module-alsa-card",
+                    f"device_id={alsa_id}",
+                    f"name={card_idx}",
+                ]
+            )
+            if rc2 != 0:
+                raise RuntimeError(f"Failed to load PulseAudio module-alsa-card for PowerConf card {card_idx}")
+
+        runner(
+            [
+                "pactl",
+                "set-card-profile",
+                f"alsa_card.{card_idx}",
+                "output:analog-stereo+input:mono-fallback",
+            ]
+        )
+
+        _, sources_out = runner(["pactl", "list", "short", "sources"])
+        _, sinks_out = runner(["pactl", "list", "short", "sinks"])
+        for ln in sources_out.splitlines():
+            source_name = _match_powerconf_endpoint_line(ln, card_idx, alsa_id, "alsa_input")
+            if source_name:
+                break
+        for ln in sinks_out.splitlines():
+            sink_name = _match_powerconf_endpoint_line(ln, card_idx, alsa_id, "alsa_output")
+            if sink_name:
                 break
 
-    alsa_dev = f"device=hw:CARD={alsa_id},DEV=0"
-    if sink_name is None:
-        rc, _ = runner(
-            [
-                "pactl",
-                "load-module",
-                "module-alsa-sink",
-                alsa_dev,
-                "sink_name=gemma_powerconf_out",
-                f"rate={cfg.audio_sample_rate_hz}",
-                "channels=1",
-                "format=s16le",
-            ]
-        )
-        if rc != 0:
-            # Fallback without forcing single-channel hw params if PowerConf stereo endpoint prefers 2ch
-            rc2, _ = runner(
-                [
-                    "pactl",
-                    "load-module",
-                    "module-alsa-sink",
-                    alsa_dev,
-                    "sink_name=gemma_powerconf_out",
-                ]
-            )
-            if rc2 != 0:
-                raise RuntimeError(f"Failed to register PulseAudio sink for {alsa_dev}")
-        sink_name = "gemma_powerconf_out"
-
-    if source_name is None:
-        rc, _ = runner(
-            [
-                "pactl",
-                "load-module",
-                "module-alsa-source",
-                alsa_dev,
-                "source_name=gemma_powerconf_in",
-                f"rate={cfg.audio_sample_rate_hz}",
-                "channels=1",
-                "format=s16le",
-            ]
-        )
-        if rc != 0:
-            rc2, _ = runner(
-                [
-                    "pactl",
-                    "load-module",
-                    "module-alsa-source",
-                    alsa_dev,
-                    "source_name=gemma_powerconf_in",
-                ]
-            )
-            if rc2 != 0:
-                raise RuntimeError(f"Failed to register PulseAudio source for {alsa_dev}")
-        source_name = "gemma_powerconf_in"
+        if source_name is None:
+            source_name = f"alsa_input.{card_idx}.mono-fallback"
+        if sink_name is None:
+            sink_name = f"alsa_output.{card_idx}.analog-stereo"
 
     if run_cmd_fn is None:
-        # Keep Anker PowerConf USB Audio interface awake & ensure audible speaker playback level
-        for amixer_cmd in (
-            ["amixer", "-c", alsa_id, "cset", "name=Keep Interface", "on"],
-            ["amixer", "-c", alsa_id, "cset", "name=PCM Playback Switch", "on"],
-            ["amixer", "-c", alsa_id, "sset", "PCM", "80%"],
-        ):
-            try:
-                subprocess.run(
-                    amixer_cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2.0,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
+        sync_powerconf_capture_hardware_mute(
+            cfg,
+            source_name,
+            muted=False,
+            sink_name=sink_name,
+        )
 
     return source_name, sink_name
 
@@ -654,6 +782,8 @@ class AlwaysOpenPowerConfEars:
         )
         self.vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=30)
         self._stream_proc: Optional[subprocess.Popen] = None
+        self._verified_live_pcm = False
+        self._startup_zero_chunks = 0
         self._ensure_stream()
 
     def _ensure_stream(self) -> None:
@@ -672,6 +802,22 @@ class AlwaysOpenPowerConfEars:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
+
+    def read_probe_stats(self, duration_sec: float = 0.4) -> Dict[str, Any]:
+        """Captures a brief window of raw 48 kHz samples and returns peak & RMS liveness stats."""
+        import numpy as np
+
+        self._ensure_stream()
+        assert self._stream_proc is not None and self._stream_proc.stdout is not None
+        n_bytes = max(4800, int(self.cfg.audio_sample_rate_hz * duration_sec) * 2)
+        raw = self._stream_proc.stdout.read(n_bytes)
+        if not raw or len(raw) < 2:
+            return {"samples": 0, "nonzero": 0, "peak": 0, "rms": 0.0}
+        pcm = np.frombuffer(raw, dtype=np.int16)
+        peak = int(np.max(np.abs(pcm))) if pcm.size else 0
+        rms = float(np.sqrt(np.mean(pcm.astype(np.float32) ** 2))) if pcm.size else 0.0
+        nz = int(np.count_nonzero(pcm))
+        return {"samples": int(pcm.size), "nonzero": nz, "peak": peak, "rms": round(rms, 2)}
 
     def poll_next_utterance(
         self,
@@ -695,13 +841,25 @@ class AlwaysOpenPowerConfEars:
             return None
 
         if muted:
+            self._startup_zero_chunks = 0
             while not self.vad.empty():
                 self.vad.pop()
             if hasattr(self.vad, "reset"):
                 self.vad.reset()
             return None
 
-        chunk_48k = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        pcm_i16 = np.frombuffer(raw, dtype=np.int16)
+        if not self._verified_live_pcm:
+            peak = int(np.max(np.abs(pcm_i16))) if pcm_i16.size else 0
+            if peak > 0:
+                self._verified_live_pcm = True
+                self._startup_zero_chunks = 0
+                rms = float(np.sqrt(np.mean(pcm_i16.astype(np.float32) ** 2)))
+                _voice_log(
+                    f"PowerConf 6-mic hardware AEC stream verified live (peak={peak}, rms={rms:.1f})"
+                )
+
+        chunk_48k = pcm_i16.astype(np.float32) / 32768.0
         chunk_16k = resample_poly(chunk_48k, 1, down_factor).astype(np.float32)
         self.vad.accept_waveform(chunk_16k.tolist())
 
@@ -783,7 +941,7 @@ class VoiceDaemonManager:
         self.gate = StorageBoundaryGate(cfg)
         self._leds = led_controller
         self._proc: Optional[subprocess.Popen] = None
-        self._set_pa_mute = set_pa_mute_fn or _set_pulseaudio_source_mute_best_effort
+        self._custom_pa_mute_fn = set_pa_mute_fn
         os.makedirs(cfg.data_dir, exist_ok=True)
         os.makedirs(cfg.log_dir, exist_ok=True)
         self.pid_file = os.path.join(cfg.data_dir, "voice_daemon.pid")
@@ -797,6 +955,13 @@ class VoiceDaemonManager:
         if self._leds is None:
             self._leds = PowerConfLedController(self.cfg)
         return self._leds
+
+    def _apply_capture_mute(self, muted: bool) -> None:
+        pa_src = resolve_powerconf_pa_source(self.cfg)
+        if self._custom_pa_mute_fn is not None:
+            self._custom_pa_mute_fn(pa_src, muted)
+        else:
+            sync_powerconf_capture_hardware_mute(self.cfg, pa_src, muted=muted)
 
     @staticmethod
     def _is_linux_zombie(pid: int) -> bool:
@@ -853,6 +1018,17 @@ class VoiceDaemonManager:
         ctrl = _read_json_if_exists(self.control_file)
         muted = bool(ctrl.get("muted", False))
         if pid is None:
+            # While voice daemon is OFF, poll physical PowerConf Mute button here so hardware & UI never drift
+            leds = self._leds
+            if leds is not None:
+                hw_mute = leds.poll_hardware_mute_state(muted)
+                if hw_mute is not None:
+                    muted = hw_mute
+                    ctrl["muted"] = muted
+                    ctrl["updated_at_epoch"] = time.time()
+                    _atomic_write_json(self.control_file, ctrl)
+                    leds.set_state("MUTED" if muted else "OFF")
+                    self._apply_capture_mute(muted)
             return {
                 "running": False,
                 "pid": None,
@@ -881,6 +1057,12 @@ class VoiceDaemonManager:
         if existing is not None:
             return self.set_mute(False)
 
+        if self._custom_pa_mute_fn is None:
+            try:
+                ensure_powerconf_pulseaudio_endpoints(self.cfg)
+            except Exception:
+                pass
+
         ctrl = {"muted": False, "shush_seq": 0, "updated_at_epoch": time.time()}
         _atomic_write_json(self.control_file, ctrl)
         _atomic_write_json(
@@ -893,9 +1075,9 @@ class VoiceDaemonManager:
                 "updated_at_epoch": time.time(),
             },
         )
-        # Immediately assert physical PowerConf LISTENING LED + unmute source
-        self._get_leds().set_state("LISTENING")
-        self._set_pa_mute("gemma_powerconf_in", False)
+        # Force Anker firmware out of any latched mute (0x03 -> 0x11) + wake USB Audio FU_MUTE
+        self._get_leds().force_unmute_and_listen()
+        self._apply_capture_mute(False)
 
         py_bin = self.cfg.trainer_python_bin if os.path.isfile(self.cfg.trainer_python_bin) else sys.executable
         src_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -919,6 +1101,7 @@ class VoiceDaemonManager:
         return self.get_status()
 
     def stop(self) -> Dict[str, Any]:
+        was_muted = bool(_read_json_if_exists(self.control_file).get("muted", False))
         pid = self._read_live_pid()
         if pid is not None:
             try:
@@ -952,8 +1135,14 @@ class VoiceDaemonManager:
         self._proc = None
         self._cleanup_stale_pid_files()
         _atomic_write_json(self.control_file, {"muted": False, "shush_seq": 0, "updated_at_epoch": time.time()})
-        self._set_pa_mute("gemma_powerconf_in", False)
-        self._get_leds().close()
+        leds = self._get_leds()
+        if was_muted:
+            # Clear firmware PhoneMute while still Off-Hook before hanging up to OFF (0x00)
+            leds.set_state("LISTENING")
+            time.sleep(0.02)
+        self._apply_capture_mute(False)
+        leds.close()
+        leds.drain_input_reports()
         return self.get_status()
 
     def set_mute(self, muted: bool) -> Dict[str, Any]:
@@ -968,10 +1157,15 @@ class VoiceDaemonManager:
         leds = self._get_leds()
         if muted:
             leds.set_state("MUTED")
-            self._set_pa_mute("gemma_powerconf_in", True)
+            leds.drain_input_reports()
+            self._apply_capture_mute(True)
         else:
-            leds.set_state("LISTENING" if running else "OFF")
-            self._set_pa_mute("gemma_powerconf_in", False)
+            if running:
+                leds.force_unmute_and_listen()
+            else:
+                leds.set_state("OFF")
+                leds.drain_input_reports()
+            self._apply_capture_mute(False)
         return self.get_status()
 
     def shush(self) -> Dict[str, Any]:
@@ -1022,12 +1216,15 @@ def run_full_duplex_voice_loop(
     leds = PowerConfLedController(cfg)
 
     if probe_only:
-        led_ok = leds.set_state("LISTENING")
+        led_ok = leds.force_unmute_and_listen()
+        stats = ears.read_probe_stats(duration_sec=0.45)
         leds.close()
         sys.stdout.write(
             f"PowerConf Full-Duplex Probe OK | source={pa_source} | sink={pa_sink} | "
             f"hidraw={leds.hidraw_path or 'none'} | mute_sysfs={leds.mute_brightness_path or 'none'} | "
-            f"led_write={led_ok} | rate={cfg.audio_sample_rate_hz}Hz | voice={cfg.tts_voice_name}\n"
+            f"led_write={led_ok} | pcm_nonzero={stats['nonzero']}/{stats['samples']} | "
+            f"pcm_peak={stats['peak']} | pcm_rms={stats['rms']} | "
+            f"rate={cfg.audio_sample_rate_hz}Hz | voice={cfg.tts_voice_name}\n"
         )
         ears.close()
         return 0
@@ -1044,9 +1241,10 @@ def run_full_duplex_voice_loop(
     control_path = os.path.join(cfg.data_dir, "voice_control.json")
     recent_turns: List[Dict[str, Any]] = []
     turn_seq = 0
-    is_muted = False
-    seen_shush_seq = int(_read_json_if_exists(control_path).get("shush_seq", 0))
-    last_ctrl_mtime = -1
+    init_ctrl = _read_json_if_exists(control_path) if managed else {}
+    is_muted = bool(init_ctrl.get("muted", False))
+    seen_shush_seq = int(init_ctrl.get("shush_seq", 0))
+    last_ctrl_mtime = os.stat(control_path).st_mtime_ns if (managed and os.path.isfile(control_path)) else -1
 
     def _publish_state(phase: str) -> None:
         if not managed:
@@ -1090,25 +1288,30 @@ def run_full_duplex_voice_loop(
             if is_muted:
                 mouth.barge_in()
                 leds.set_state("MUTED")
-                _set_pulseaudio_source_mute_best_effort(pa_source, True)
+                leds.drain_input_reports()
+                sync_powerconf_capture_hardware_mute(cfg, pa_source, muted=True)
                 _voice_log("Microphone MUTED (Red LED Ring active)")
                 _publish_state("MUTED")
             else:
-                _set_pulseaudio_source_mute_best_effort(pa_source, False)
-                leds.set_state("LISTENING")
-                _voice_log("Microphone UNMUTED (Listening LED active)")
+                leds.force_unmute_and_listen()
+                sync_powerconf_capture_hardware_mute(cfg, pa_source, muted=False, sink_name=pa_sink)
+                _voice_log("Microphone UNMUTED (Listening LED & 6-mic hardware AEC active)")
                 _publish_state("LISTENING")
 
     session = ConversationalSession(cfg, enable_thinking=False)
-    _set_pulseaudio_source_mute_best_effort(pa_source, False)
-    leds.set_state("LISTENING")
-    _sync_control()
-    if not is_muted:
+    if is_muted:
+        leds.set_state("MUTED")
+        leds.drain_input_reports()
+        sync_powerconf_capture_hardware_mute(cfg, pa_source, muted=True)
+        _publish_state("MUTED")
+    else:
+        leds.force_unmute_and_listen()
+        sync_powerconf_capture_hardware_mute(cfg, pa_source, muted=False, sink_name=pa_sink)
         _publish_state("LISTENING")
 
     _voice_log(
         f"Full-Duplex Voice Active on Anker PowerConf ({pa_source} / {pa_sink} | "
-        f"hidraw={leds.hidraw_path or 'auto'} | mute_led={leds.mute_brightness_path or 'auto'})"
+        f"hidraw={leds.hidraw_path or 'auto'} | mute_led={leds.mute_brightness_path or 'none'})"
     )
 
     def _on_barge_in() -> None:
@@ -1126,9 +1329,10 @@ def run_full_duplex_voice_loop(
 
     def _poll_hardware_mute() -> None:
         nonlocal is_muted, last_ctrl_mtime
-        if not leds.poll_mute_button_pressed():
+        hw_muted = leds.poll_hardware_mute_state(is_muted)
+        if hw_muted is None:
             return
-        is_muted = not is_muted
+        is_muted = hw_muted
         if managed:
             ctrl = _read_json_if_exists(control_path)
             ctrl["muted"] = is_muted
@@ -1141,11 +1345,11 @@ def run_full_duplex_voice_loop(
         if is_muted:
             mouth.barge_in()
             leds.set_state("MUTED")
-            _set_pulseaudio_source_mute_best_effort(pa_source, True)
+            sync_powerconf_capture_hardware_mute(cfg, pa_source, muted=True)
             _voice_log("Physical PowerConf button -> Microphone MUTED (Red LED Ring active)")
             _publish_state("MUTED")
         else:
-            _set_pulseaudio_source_mute_best_effort(pa_source, False)
+            sync_powerconf_capture_hardware_mute(cfg, pa_source, muted=False, sink_name=pa_sink)
             leds.set_state("LISTENING")
             _voice_log("Physical PowerConf button -> Microphone UNMUTED (Listening LED active)")
             _publish_state("LISTENING")

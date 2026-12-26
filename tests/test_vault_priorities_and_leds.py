@@ -285,14 +285,16 @@ class VaultPrioritiesAndPowerConfLedsTest(unittest.TestCase):
             ],
         )
 
-        # Physical button polling: 02 03 00 (Hook Switch + Line Busy echo) must NOT trigger mute toggle;
-        # 02 04 00 (Telephony Phone Mute) and 01 04 (Consumer Mute) MUST trigger mute toggle!
+        # Physical button polling: 02 03 00 (Hook Switch + Line Busy echo) must NOT trigger mute when unmuted;
+        # 02 07 00 (PhoneMute=1) transitions False -> True, and 02 03 00 (PhoneMute=0) transitions True -> False!
         incoming_packets.extend([b"\x02\x03\x00"])
-        self.assertFalse(leds.poll_mute_button_pressed())
-        incoming_packets.extend([b"\x02\x03\x00", b"\x02\x07\x00"])
-        self.assertTrue(leds.poll_mute_button_pressed())
+        self.assertIsNone(leds.poll_hardware_mute_state(False))
+        incoming_packets.extend([b"\x02\x07\x00"])
+        self.assertIs(leds.poll_hardware_mute_state(False), True)
+        incoming_packets.extend([b"\x02\x03\x00"])
+        self.assertIs(leds.poll_hardware_mute_state(True), False)
         incoming_packets.extend([b"\x01\x04"])
-        self.assertTrue(leds.poll_mute_button_pressed())
+        self.assertIs(leds.poll_hardware_mute_state(False), True)
 
         # Graceful degradation when no HID device is attached or permission fails
         def _fail_write(_path: str, _payload: bytes) -> int:
