@@ -314,10 +314,14 @@ class DashboardStateController:
                 "total_edges": graph_tel["total_edges"],
                 "db_size_kib": graph_tel["db_size_kib"],
                 "lora_candidates_total": graph_tel["lora_candidates_total"],
+                "dialogue_turns_total": graph_tel.get("dialogue_turns_total", 0),
+                "pinned_high_value_turns": graph_tel.get("pinned_high_value_turns", 0),
+                "total_completion_tokens": graph_tel.get("total_completion_tokens", 0),
                 "top_memories": graph_tel["top_memories"],
                 "active_rules": graph_tel["active_rules"],
                 "open_loops": graph_tel["open_loops"],
             },
+            "ram_context": graph_tel.get("ram_context", {}),
             "retrievals": {
                 "total_recall_hits": graph_tel["total_recall_hits"],
                 "recalled_unique_nodes": graph_tel["recalled_unique_nodes"],
@@ -337,6 +341,17 @@ class DashboardStateController:
                 "state": orch.get("state", {}),
             },
         }
+
+    def collect_chat_history(self, limit: int = 100) -> Dict[str, Any]:
+        lim = max(1, min(300, int(limit)))
+        res = self.client.call("chat_history", {"limit": lim})
+        turns = list(res.get("turns") or [])
+        # Keep in-memory session tail warm across browser reloads
+        self.session.history = [
+            (str(t.get("user_text", "")), str(t.get("reply_text", "")))
+            for t in turns[-self.cfg.chat_history_max_turns :]
+        ]
+        return res
 
     def handle_chat(
         self,
@@ -515,6 +530,18 @@ class GemmaOSDashboardServer:
                 if path == "/api/telemetry":
                     try:
                         self._send_json(HTTPStatus.OK, {"ok": True, "telemetry": outer.controller.collect_telemetry()})
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/chat/history":
+                    try:
+                        qs = urllib.parse.parse_qs(parsed.query)
+                        limit = int((qs.get("limit") or ["100"])[0])
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"ok": True, "history": outer.controller.collect_chat_history(limit=limit)},
+                        )
                     except Exception as exc:
                         self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
                     return

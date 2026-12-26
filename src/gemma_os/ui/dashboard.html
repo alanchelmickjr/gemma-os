@@ -298,6 +298,78 @@
     text-shadow: 0 0 7px var(--nixie-glow);
   }
 
+  /* MECHANICAL BRASS ROLLING-DRUM ODOMETER (Retrievals Counter) */
+  .odo-housing {
+    width: 100%;
+    height: 58px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+  }
+  .odo-bezel {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px 5px;
+    background: linear-gradient(180deg, #271b08 0%, #0a0e14 45%, #231807 100%);
+    border: 1.5px solid var(--brass-mid);
+    border-radius: 5px;
+    box-shadow:
+      inset 0 2px 5px rgba(0, 0, 0, 0.95),
+      0 1px 4px rgba(0, 0, 0, 0.65);
+  }
+  .odo-window {
+    position: relative;
+    width: 13px;
+    height: 22px;
+    overflow: hidden;
+    background: linear-gradient(180deg, #040609 0%, #141c27 48%, #040609 100%);
+    border: 1px solid rgba(200, 155, 60, 0.42);
+    border-radius: 2.5px;
+  }
+  .odo-window::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(
+      180deg,
+      rgba(0, 0, 0, 0.58) 0%,
+      rgba(255, 255, 255, 0.07) 46%,
+      rgba(0, 0, 0, 0.62) 100%
+    );
+  }
+  .odo-strip {
+    display: flex;
+    flex-direction: column;
+    transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .odo-digit {
+    height: 22px;
+    line-height: 22px;
+    text-align: center;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #516072;
+  }
+  .odo-window.sig .odo-digit {
+    color: var(--plasma-cyan);
+    text-shadow: 0 0 6px rgba(56, 232, 255, 0.55);
+  }
+  .odo-window.ones .odo-digit {
+    color: var(--nixie-amber);
+    text-shadow: 0 0 6px var(--nixie-glow);
+  }
+  .odo-caption {
+    font-size: 8px;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+    text-transform: uppercase;
+  }
+
   .dial-submeta {
     font-size: 9.2px;
     color: var(--muted);
@@ -482,9 +554,10 @@
   .msg-header {
     display: flex;
     justify-content: space-between;
+    align-items: center;
     gap: 8px;
     font-size: 9.2px;
-    letter-spacing: 0.06em;
+    letter-spacing: 0.05em;
     text-transform: uppercase;
     color: var(--brass-bright);
     margin-bottom: 3px;
@@ -493,11 +566,75 @@
   }
   .msg-card.gemma .msg-header { color: var(--plasma-cyan); }
 
+  .msg-header-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .fold-btn {
+    cursor: pointer;
+    background: rgba(12, 20, 30, 0.9);
+    border: 1px solid rgba(56, 232, 255, 0.35);
+    color: var(--brass-bright);
+    border-radius: 3px;
+    padding: 0 5px;
+    font-family: var(--font-mono);
+    font-size: 8.5px;
+    line-height: 14px;
+  }
+  .fold-btn:hover {
+    border-color: var(--plasma-cyan);
+    color: var(--plasma-cyan);
+  }
+
   .msg-body {
     white-space: pre-wrap;
     word-break: break-word;
     font-size: 11.8px;
     line-height: 1.45;
+  }
+
+  /* Offscreen / older Gemma replies fold cleanly to Header + 5 text lines */
+  .msg-card.gemma.folded {
+    opacity: 0.88;
+    border-color: rgba(200, 155, 60, 0.36);
+  }
+  .msg-card.gemma.folded .msg-body {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 5;
+    overflow: hidden;
+    max-height: calc(1.45em * 5);
+    cursor: pointer;
+  }
+
+  /* Temporal awareness gap divider & disappearing transient notice balloon */
+  .temporal-divider {
+    align-self: center;
+    font-size: 9px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--muted);
+    background: rgba(10, 15, 22, 0.86);
+    border: 1px dashed rgba(200, 155, 60, 0.28);
+    border-radius: 999px;
+    padding: 1px 10px;
+  }
+
+  .msg-card.ephemeral {
+    transition: opacity 0.8s ease, max-height 0.8s ease, padding 0.8s ease, margin 0.8s ease;
+    overflow: hidden;
+  }
+  .msg-card.ephemeral.vanished {
+    opacity: 0;
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    margin: 0;
+    border-width: 0;
   }
 
   .quick-telegraph-bar {
@@ -829,7 +966,10 @@
 
     <div class="dial-card">
       <div class="dial-label">Retrievals</div>
-      <svg class="dial-svg" viewBox="0 0 160 118" id="svgRetrieval"></svg>
+      <div class="odo-housing" aria-label="Mechanical Retrieval Drum Odometer">
+        <div class="odo-bezel" id="odoRetrieval"></div>
+        <div class="odo-caption" id="odoRamSub">RAM CTX --K</div>
+      </div>
       <div class="dial-readout-row">
         <span class="nixie-mini" id="valRetrieval">0 Hits</span>
         <span class="dial-submeta" id="subRetrieval">0 Fr</span>
@@ -861,12 +1001,12 @@
       </div>
 
       <div class="teletype-log" id="chatLog">
-        <div class="msg-card gemma">
+        <div class="msg-card gemma ephemeral" id="welcomeBalloon">
           <div class="msg-header">
-            <span>GEMMA-OS // DUAL-CORE ARCHITECT</span>
-            <span>READ-ONLY GATE</span>
+            <span>GEMMA-OS // CONTINUOUS TEMPORAL STREAM</span>
+            <span>FULL-TIME RAM CTX</span>
           </div>
-          <div class="msg-body">Aether-Volta Mk.IV ready. Pre-turn AttentionFrames curate in &lt;2ms; conversational corrections ("No, use X instead...") revise beliefs &amp; train recall weights in &lt;5ms; passwords stay sealed in the 0600 AES-256-GCM Vault.</div>
+          <div class="msg-body">Continuous temporal life-stream active. Free unified RAM dynamically powers hot high-value recall with zero compaction cliffs; Steward culls every turn in the background; offscreen replies fold cleanly to Header + 5 lines.</div>
         </div>
       </div>
 
@@ -1043,7 +1183,47 @@
 
   ["svgGpu", "svgCpu", "svgRam", "svgSsd"].forEach((id, idx) => initDial(id, idx < 2 ? "#38e8ff" : "#ffae42"));
   initDial("svgSalience", "#2ee5a8");
-  initDial("svgRetrieval", "#38e8ff");
+
+  const ODO_DIGITS = 6;
+  const odoWindows = [];
+  function initOdometer(containerId) {
+    const bezel = document.getElementById(containerId);
+    if (!bezel) return;
+    let html = "";
+    for (let i = 0; i < ODO_DIGITS; i++) {
+      let strip = "";
+      for (let d = 0; d <= 9; d++) {
+        strip += `<div class="odo-digit">${d}</div>`;
+      }
+      const isOnes = (i === ODO_DIGITS - 1);
+      html += `<div class="odo-window${isOnes ? " ones" : ""}" id="${containerId}_w${i}">`
+            + `<div class="odo-strip" id="${containerId}_s${i}">${strip}</div></div>`;
+    }
+    bezel.innerHTML = html;
+    for (let i = 0; i < ODO_DIGITS; i++) {
+      odoWindows.push({
+        win: document.getElementById(`${containerId}_w${i}`),
+        strip: document.getElementById(`${containerId}_s${i}`)
+      });
+    }
+  }
+
+  function setOdometerCount(rawCount) {
+    const val = Math.max(0, Math.min(999999, Math.floor(Number(rawCount) || 0)));
+    const padded = String(val).padStart(ODO_DIGITS, "0");
+    let seenNonZero = false;
+    for (let i = 0; i < ODO_DIGITS; i++) {
+      const digit = Number(padded.charAt(i)) || 0;
+      if (digit > 0) seenNonZero = true;
+      const w = odoWindows[i];
+      if (!w || !w.strip || !w.win) continue;
+      w.strip.style.transform = `translateY(-${digit * 22}px)`;
+      const isOnes = (i === ODO_DIGITS - 1);
+      w.win.className = "odo-window" + (isOnes ? " ones" : (seenNonZero ? " sig" : ""));
+    }
+  }
+
+  initOdometer("odoRetrieval");
 
   let enableThinking = false;
   let enableSandboxTools = true;
@@ -1053,6 +1233,8 @@
   let textChatInFlight = false;
   let lastVoiceState = { running: false, phase: "OFF", muted: false };
   let lastRenderedVoiceSeq = null;
+  let lastTimelineEpoch = null;
+  const renderedTurnIds = new Set();
 
   function escHtml(str) {
     return String(str ?? "")
@@ -1060,6 +1242,91 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function formatRelativeAge(epochSec) {
+    if (!epochSec) return "";
+    const diff = Math.max(0, Math.round((Date.now() / 1000) - Number(epochSec)));
+    if (diff < 10) return "just now";
+    if (diff < 60) return `${diff}s ago`;
+    const mins = Math.floor(diff / 60);
+    if (mins < 60) return `${mins}m ago`;
+    const hrs = Math.floor(mins / 60);
+    const remM = mins % 60;
+    if (hrs < 24) return remM ? `${hrs}h ${remM}m ago` : `${hrs}h ago`;
+    const days = Math.floor(hrs / 24);
+    return `${days}d ago`;
+  }
+
+  function formatElapsedGap(gapSec) {
+    const mins = Math.round(gapSec / 60);
+    if (mins < 60) return `${mins}m elapsed`;
+    const hrs = Math.floor(mins / 60);
+    const rem = mins % 60;
+    return rem ? `${hrs}h ${rem}m elapsed` : `${hrs}h elapsed`;
+  }
+
+  function formatReplyTelemetryMeta(info) {
+    const parts = [];
+    const cTok = Number(info.completion_tokens || 0);
+    const elMs = Number(info.elapsed_ms || 0);
+    const tps = Number(info.tokens_per_sec || 0);
+    if (cTok > 0) parts.push(`${cTok} tok`);
+    if (elMs > 0) {
+      const secStr = `${(elMs / 1000.0).toFixed(1)}s`;
+      parts.push(tps > 0 ? `${secStr} (${tps.toFixed(1)} tok/s)` : secStr);
+    }
+    if (info.recalled_count !== undefined && info.recalled_count !== null) {
+      parts.push(`${info.recalled_count} REC`);
+    }
+    const toolsCnt = Number(info.tool_count ?? (info.tool_calls ? info.tool_calls.length : 0));
+    if (toolsCnt > 0) parts.push(`${toolsCnt} BWRAP`);
+    if (info.pinned_high_value) parts.push("RAM-PIN");
+    return parts.length ? parts.join(" \u2022 ") : (info.frame_id || "REPLY");
+  }
+
+  function updateAllRelativeTimestamps() {
+    document.querySelectorAll("[data-epoch]").forEach(el => {
+      const ep = Number(el.getAttribute("data-epoch"));
+      if (ep > 0) {
+        const clock = new Date(ep * 1000).toLocaleTimeString();
+        const ch = el.getAttribute("data-channel") || "";
+        const prefix = ch === "VOICE" ? "VOICE \u2022 " : "";
+        el.textContent = `${prefix}${clock} (${formatRelativeAge(ep)})`;
+      }
+    });
+  }
+
+  function dismissWelcomeBalloonSoon(delayMs) {
+    const wb = document.getElementById("welcomeBalloon");
+    if (!wb || wb.dataset.dismissing === "1") return;
+    wb.dataset.dismissing = "1";
+    setTimeout(() => {
+      wb.classList.add("vanished");
+      setTimeout(() => { if (wb.parentNode) wb.parentNode.removeChild(wb); }, 850);
+    }, delayMs);
+  }
+
+  function setCardFolded(card, wantFolded) {
+    card.classList.toggle("folded", wantFolded);
+    const btn = card.querySelector(".fold-btn");
+    if (btn) btn.textContent = wantFolded ? "\u25B8 EXPAND" : "\u25BE FOLD";
+  }
+
+  function foldOffscreenGemmaCards() {
+    const log = document.getElementById("chatLog");
+    if (!log) return;
+    const logRect = log.getBoundingClientRect();
+    const cards = log.querySelectorAll(".msg-card.gemma:not(.ephemeral)");
+    cards.forEach((card, idx) => {
+      if (card.dataset.manualOpen === "1") return;
+      if (card.dataset.foldable !== "1") return;
+      const rect = card.getBoundingClientRect();
+      // Auto-fold to Header + 5 text lines as soon as reply passes offscreen above viewport!
+      if (rect.bottom < logRect.top + 20 && idx < cards.length - 1) {
+        setCardFolded(card, true);
+      }
+    });
   }
 
   function switchRightTab(tab) {
@@ -1153,6 +1420,13 @@
     `).join("");
   }
 
+  function showPlasticityBanner(text) {
+    const banner = document.getElementById("plasticityBanner");
+    document.getElementById("plasticityBannerText").textContent = text;
+    banner.classList.add("visible");
+    setTimeout(() => banner.classList.remove("visible"), 9500);
+  }
+
   function renderVoiceState(v) {
     if (!v) return;
     lastVoiceState = v;
@@ -1200,28 +1474,32 @@
       lbl.textContent = "LISTENING";
     }
 
-    // Stream new spoken voice turns into chat console
+    // Stream new spoken voice turns into chat console (deduplicated against persistent stream)
     const turns = v.recent_turns || [];
     if (lastRenderedVoiceSeq === null) {
       lastRenderedVoiceSeq = Number(v.turn_seq || 0);
     } else {
       for (const tr of turns) {
         const seq = Number(tr.seq || 0);
+        const tid = Number(tr.turn_id || 0);
         if (seq > lastRenderedVoiceSeq) {
           lastRenderedVoiceSeq = seq;
-          const stamp = tr.timestamp_epoch ? new Date(tr.timestamp_epoch * 1000).toLocaleTimeString() : "VOICE";
-          appendChatMessage("operator", `VOICE \u2022 ${stamp}`, tr.user_text || "");
+          if (tid > 0 && renderedTurnIds.has(tid)) continue;
+          if (tid > 0) renderedTurnIds.add(tid);
+          const ep = Number(tr.timestamp_epoch || (Date.now() / 1000));
+          appendChatMessage("operator", "", tr.user_text || "", { epoch: ep, channel: "VOICE" });
           if (tr.trained_realtime) {
-            const banner = document.getElementById("plasticityBanner");
-            document.getElementById("plasticityBannerText").textContent = tr.superseded_node_id
-              ? `\u26A1 VOICE PLASTICITY: Superseded ${tr.superseded_node_id} \u2192 ${tr.correction_node_id}`
-              : `\u26A1 VOICE PLASTICITY: Locked correction ${tr.correction_node_id}`;
-            banner.classList.add("visible");
+            showPlasticityBanner(
+              tr.superseded_node_id
+                ? `\u26A1 VOICE PLASTICITY: Superseded ${tr.superseded_node_id} \u2192 ${tr.correction_node_id}`
+                : `\u26A1 VOICE PLASTICITY: Locked correction ${tr.correction_node_id}`
+            );
           }
           appendChatMessage(
             "gemma",
-            `VOICE \u2022 ${tr.frame_id || "FRAME"} \u2022 ${tr.recalled_count ?? 0} REC`,
-            tr.reply_text || "(spoken reply)"
+            formatReplyTelemetryMeta(tr),
+            tr.reply_text || "(spoken reply)",
+            { epoch: ep, channel: "VOICE" }
           );
         }
       }
@@ -1257,6 +1535,7 @@
       const mem = t.memory;
       const ret = t.retrievals;
       const eng = t.engines;
+      const ramCtx = t.ram_context || {};
 
       document.getElementById("platformSubtitle").textContent = `${hw.hostname} \u2022 sm_72`;
 
@@ -1280,7 +1559,7 @@
 
       renderVoiceState(t.voice);
 
-      // 6 Half-Size Gauges
+      // 5 Gauges + 1 Mechanical Rolling-Drum Retrievals Odometer
       setDialRatio("svgGpu", hw.gpu_pct / 100.0);
       document.getElementById("valGpu").textContent = `${hw.gpu_pct.toFixed(1)}%`;
       document.getElementById("subGpu").textContent = `${hw.gpu_temp_c.toFixed(0)}\u00B0C`;
@@ -1301,10 +1580,13 @@
       document.getElementById("valSalience").textContent = mem.mean_retained_salience.toFixed(2);
       document.getElementById("subSalience").textContent = `${mem.active_total} Act`;
 
-      const resonance = Math.min(1.0, Math.log10(1 + ret.total_recall_hits + ret.frames_published) / 2.6);
-      setDialRatio("svgRetrieval", resonance);
+      setOdometerCount(ret.total_recall_hits);
       document.getElementById("valRetrieval").textContent = `${ret.total_recall_hits} Hits`;
       document.getElementById("subRetrieval").textContent = `${ret.frames_published} Fr`;
+      const dynK = ramCtx.dynamic_prompt_tokens ? Math.round(ramCtx.dynamic_prompt_tokens / 1024) : 20;
+      const pinCnt = ramCtx.hot_pinned_episodes ?? mem.pinned_high_value_turns ?? 0;
+      const odoSub = document.getElementById("odoRamSub");
+      if (odoSub) odoSub.textContent = `RAM ${dynK}K \u2022 ${pinCnt} PIN`;
 
       document.getElementById("lblDbSize").textContent = `${mem.db_size_kib} KiB`;
 
@@ -1338,25 +1620,134 @@
         pollTimer = setInterval(() => {
           refreshTelemetry();
           refreshLogs();
+          updateAllRelativeTimestamps();
         }, Math.max(1200, t.poll_interval_ms));
       }
     } catch (_err) {}
   }
 
-  function appendChatMessage(role, headerRight, text) {
+  function maybeInsertTemporalGap(epochSec) {
+    if (!epochSec) return;
+    if (lastTimelineEpoch !== null && (epochSec - lastTimelineEpoch) >= 300) {
+      const log = document.getElementById("chatLog");
+      const div = document.createElement("div");
+      div.className = "temporal-divider";
+      div.textContent = `\u23F1 ${formatElapsedGap(epochSec - lastTimelineEpoch)}`;
+      log.appendChild(div);
+    }
+    if (lastTimelineEpoch === null || epochSec > lastTimelineEpoch) {
+      lastTimelineEpoch = epochSec;
+    }
+  }
+
+  function appendChatMessage(role, headerRight, text, opts) {
+    const options = opts || {};
     const log = document.getElementById("chatLog");
+    const epochSec = Number(options.epoch || (Date.now() / 1000));
+    const channel = String(options.channel || "TEXT").toUpperCase();
+
+    if (role === "operator") {
+      maybeInsertTemporalGap(epochSec);
+    }
+    dismissWelcomeBalloonSoon(1200);
+
     const div = document.createElement("div");
-    div.className = `msg-card ${role}`;
+    div.className = `msg-card ${role}` + (options.ephemeral ? " ephemeral" : "");
     const title = role === "operator" ? "OPERATOR" : "GEMMA-OS";
+    const clock = new Date(epochSec * 1000).toLocaleTimeString();
+    const chPrefix = channel === "VOICE" ? "VOICE \u2022 " : "";
+    const timeLabel = `${chPrefix}${clock} (${formatRelativeAge(epochSec)})`;
+
     div.innerHTML = `
       <div class="msg-header">
-        <span>${title}</span>
-        <span>${escHtml(headerRight)}</span>
+        <span>${title} &bull; <span data-epoch="${epochSec}" data-channel="${escHtml(channel)}">${escHtml(timeLabel)}</span></span>
+        <span class="msg-header-right">
+          <span class="msg-meta-text">${escHtml(headerRight)}</span>
+        </span>
       </div>
       <div class="msg-body">${escHtml(text)}</div>
     `;
     log.appendChild(div);
-    log.scrollTop = log.scrollHeight;
+
+    if (role === "gemma" && !options.ephemeral) {
+      const bodyEl = div.querySelector(".msg-body");
+      const rightEl = div.querySelector(".msg-header-right");
+      const lineCount = String(text || "").split("\n").length;
+      if ((bodyEl && bodyEl.scrollHeight > 94) || lineCount > 5 || String(text || "").length > 340) {
+        div.dataset.foldable = "1";
+        const foldBtn = document.createElement("button");
+        foldBtn.className = "fold-btn";
+        foldBtn.type = "button";
+        foldBtn.textContent = options.startFolded ? "\u25B8 EXPAND" : "\u25BE FOLD";
+        foldBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          const nowFolded = !div.classList.contains("folded");
+          div.dataset.manualOpen = nowFolded ? "0" : "1";
+          setCardFolded(div, nowFolded);
+        };
+        rightEl.appendChild(foldBtn);
+        bodyEl.onclick = () => {
+          if (div.classList.contains("folded")) {
+            div.dataset.manualOpen = "1";
+            setCardFolded(div, false);
+          }
+        };
+        if (options.startFolded) {
+          setCardFolded(div, true);
+        }
+      }
+    }
+
+    if (options.ephemeral) {
+      setTimeout(() => {
+        div.classList.add("vanished");
+        setTimeout(() => { if (div.parentNode) div.parentNode.removeChild(div); }, 850);
+      }, options.ttlMs || 7000);
+    }
+
+    if (!options.skipScroll) {
+      log.scrollTop = log.scrollHeight;
+      requestAnimationFrame(foldOffscreenGemmaCards);
+    }
+    return div;
+  }
+
+  async function loadChatHistory() {
+    try {
+      const resp = await fetch("/api/chat/history?limit=100", { cache: "no-store" });
+      const data = await resp.json();
+      if (!data.ok || !data.history) return;
+      const turns = data.history.turns || [];
+      if (!turns.length) {
+        dismissWelcomeBalloonSoon(12000);
+        return;
+      }
+      const wb = document.getElementById("welcomeBalloon");
+      if (wb && wb.parentNode) wb.parentNode.removeChild(wb);
+
+      turns.forEach((tr, idx) => {
+        const tid = Number(tr.turn_id || 0);
+        if (tid > 0 && renderedTurnIds.has(tid)) return;
+        if (tid > 0) renderedTurnIds.add(tid);
+        const ep = Number(tr.created_at_epoch || (Date.now() / 1000));
+        const ch = String(tr.channel || "TEXT").toUpperCase();
+        appendChatMessage("operator", "", tr.user_text || "", {
+          epoch: ep,
+          channel: ch,
+          skipScroll: true
+        });
+        const isOlder = idx < (turns.length - 2);
+        appendChatMessage("gemma", formatReplyTelemetryMeta(tr), tr.reply_text || "", {
+          epoch: ep,
+          channel: ch,
+          startFolded: isOlder,
+          skipScroll: true
+        });
+      });
+      const log = document.getElementById("chatLog");
+      log.scrollTop = log.scrollHeight;
+      requestAnimationFrame(foldOffscreenGemmaCards);
+    } catch (_err) {}
   }
 
   async function sendChatTurn(overrideText) {
@@ -1365,7 +1756,8 @@
     if (!text) return;
     if (overrideText === undefined) input.value = "";
 
-    appendChatMessage("operator", new Date().toLocaleTimeString(), text);
+    const sendEpoch = Date.now() / 1000;
+    appendChatMessage("operator", "", text, { epoch: sendEpoch, channel: "TEXT" });
     textChatInFlight = true;
     renderVoiceState(lastVoiceState);
     document.getElementById("btnTransmit").disabled = true;
@@ -1385,6 +1777,7 @@
         appendChatMessage("gemma", "FAULT", `Error: ${data.error}`);
       } else {
         const r = data.result;
+        if (r.turn_id) renderedTurnIds.add(Number(r.turn_id));
         enableThinking = Boolean(r.enable_thinking);
         if (r.enable_sandbox_tools !== undefined) {
           enableSandboxTools = Boolean(r.enable_sandbox_tools);
@@ -1393,16 +1786,20 @@
         updateThinkingButton();
 
         if (r.trained_realtime) {
-          const banner = document.getElementById("plasticityBanner");
-          document.getElementById("plasticityBannerText").textContent = r.superseded_node_id
-            ? `\u26A1 PLASTICITY: Superseded ${r.superseded_node_id} \u2192 ${r.correction_node_id}`
-            : `\u26A1 PLASTICITY: Locked correction ${r.correction_node_id}`;
-          banner.classList.add("visible");
+          showPlasticityBanner(
+            r.superseded_node_id
+              ? `\u26A1 PLASTICITY: Superseded ${r.superseded_node_id} \u2192 ${r.correction_node_id}`
+              : `\u26A1 PLASTICITY: Locked correction ${r.correction_node_id}`
+          );
         }
 
-        const toolCnt = (r.tool_calls && r.tool_calls.length) ? ` \u2022 ${r.tool_calls.length} BWRAP` : "";
-        const metaTag = r.is_command ? "CMD" : `${r.frame_id || "FRAME"} \u2022 ${r.recalled_count ?? 0} REC${toolCnt}`;
-        appendChatMessage("gemma", metaTag, r.reply || "(empty)");
+        const metaTag = r.is_command ? "CMD" : formatReplyTelemetryMeta(r);
+        appendChatMessage("gemma", metaTag, r.reply || "(empty)", {
+          epoch: r.created_at_epoch || (Date.now() / 1000),
+          channel: "TEXT",
+          ephemeral: Boolean(r.is_command && String(r.reply || "").length < 140),
+          ttlMs: 9000
+        });
       }
     } catch (err) {
       appendChatMessage("gemma", "ERROR", String(err));
@@ -1443,7 +1840,6 @@
   async function runRecallProbe() {
     const q = document.getElementById("inRecallQuery").value.trim();
     if (!q) return;
-    setDialRatio("svgRetrieval", 0.92);
     const resp = await fetch("/api/recall", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1502,10 +1898,14 @@
     });
     const data = await resp.json();
     const summary = data.ok ? JSON.stringify(data.result, null, 2) : `Error: ${data.error}`;
-    appendChatMessage("gemma", `ENGINE // ${action.toUpperCase()}`, summary);
+    appendChatMessage("gemma", `ENGINE // ${action.toUpperCase()}`, summary, { ephemeral: true, ttlMs: 10000 });
     refreshTelemetry();
     refreshLogs();
   }
+
+  document.getElementById("chatLog").addEventListener("scroll", () => {
+    requestAnimationFrame(foldOffscreenGemmaCards);
+  });
 
   document.getElementById("chatInput").addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" && !ev.shiftKey) {
@@ -1514,8 +1914,10 @@
     }
   });
 
-  refreshTelemetry();
-  refreshLogs();
+  loadChatHistory().then(() => {
+    refreshTelemetry();
+    refreshLogs();
+  });
 </script>
 </body>
 </html>
