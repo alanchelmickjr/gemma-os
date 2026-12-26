@@ -161,6 +161,37 @@ def split_sentences_for_streaming(text: str) -> List[str]:
     return parts
 
 
+_ESPEAK_TO_KOKORO_IPA = (
+    ("dʒ", "ʤ"),
+    ("tʃ", "ʧ"),
+    ("eɪ", "A"),
+    ("aɪ", "I"),
+    ("ɔɪ", "Y"),
+    ("əʊ", "O"),
+    ("oʊ", "O"),
+    ("aʊ", "W"),
+)
+
+
+def espeak_to_kokoro_codepoints(text: str, voice_name: str) -> Optional[List[List[int]]]:
+    """Converts text to Kokoro Misaki IPA codepoints via espeak-ng (zero OOV word skips)."""
+    lang_flag = "en-gb" if voice_name.startswith("b") else "en-us"
+    try:
+        raw_ipa = subprocess.check_output(
+            ["espeak-ng", "-v", lang_flag, "-q", "--ipa", text],
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+        ).decode("utf-8", errors="replace").strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not raw_ipa:
+        return None
+    ipa = " ".join(raw_ipa.splitlines())
+    for src, dst in _ESPEAK_TO_KOKORO_IPA:
+        ipa = ipa.replace(src, dst)
+    return [[ord(ch) for ch in ipa]]
+
+
 class InterruptibleKokoroMouth:
     """Streams Kokoro-82M TTS at 48 kHz to PowerConf with <50 ms barge-in cutoff."""
 
@@ -174,19 +205,23 @@ class InterruptibleKokoroMouth:
         if not os.path.isfile(model_path):
             raise FileNotFoundError(f"Kokoro ONNX model not found at {model_path}")
 
+        lexicons = [
+            os.path.join(kdir, name)
+            for name in ("lexicon-gb-en.txt", "lexicon-us-en.txt", "lexicon-zh.txt")
+            if os.path.isfile(os.path.join(kdir, name))
+        ]
         tts_cfg = sherpa_onnx.OfflineTtsConfig(
             model=sherpa_onnx.OfflineTtsModelConfig(
                 kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
                     model=model_path,
                     voices=os.path.join(kdir, "voices.bin"),
                     tokens=os.path.join(kdir, "tokens.txt"),
-                    data_dir=os.path.join(kdir, "espeak-ng-data"),
-                    lexicon=f"{os.path.join(kdir, 'lexicon-us-en.txt')},{os.path.join(kdir, 'lexicon-zh.txt')}",
+                    lexicon=",".join(lexicons),
                 ),
                 provider="cpu",
                 num_threads=4,
             ),
-            max_num_sentences=2,
+            max_num_sentences=1,
         )
         if not tts_cfg.validate():
             raise ValueError("Invalid Kokoro TTS configuration")
@@ -217,6 +252,18 @@ class InterruptibleKokoroMouth:
                     pass
         return was_speaking
 
+    def synthesize_sentence(self, sentence: str):
+        import numpy as np
+
+        gen_cfg = self._sherpa.GenerationConfig()
+        gen_cfg.sid = self.voice_sid
+        gen_cfg.speed = self.cfg.tts_speed
+        codepoints = espeak_to_kokoro_codepoints(sentence, self.cfg.tts_voice_name)
+        if codepoints is not None:
+            gen_cfg.phoneme_codepoints = codepoints
+        audio = self.tts.generate(sentence, gen_cfg)
+        return np.array(audio.samples, dtype=np.float32), int(audio.sample_rate)
+
     def speak_async(self, text: str) -> None:
         """Interrupts any previous speech and begins streaming new sentences asynchronously."""
         self.barge_in()
@@ -241,18 +288,14 @@ class InterruptibleKokoroMouth:
         from scipy.signal import resample_poly
 
         up_factor = self.cfg.audio_sample_rate_hz // self.cfg.kokoro_sample_rate_hz
-        gen_cfg = self._sherpa.GenerationConfig()
-        gen_cfg.sid = self.voice_sid
-        gen_cfg.speed = self.cfg.tts_speed
 
         try:
             for sentence in sentences:
                 if self._barge_in.is_set():
                     break
-                audio = self.tts.generate(sentence, gen_cfg)
+                samples, _ = self.synthesize_sentence(sentence)
                 if self._barge_in.is_set():
                     break
-                samples = np.array(audio.samples, dtype=np.float32)
                 if samples.size == 0:
                     continue
                 samples_48k = (
