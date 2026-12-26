@@ -354,24 +354,62 @@
     }
   }
 
+  .voice-controls-bar {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
   .powerconf-ring-badge {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 1px 8px;
+    padding: 2px 8px;
     border-radius: 999px;
-    border: 1px solid rgba(56, 232, 255, 0.42);
-    background: rgba(8, 17, 26, 0.9);
+    border: 1px solid rgba(143, 160, 181, 0.38);
+    background: rgba(8, 13, 20, 0.92);
     font-size: 9.5px;
+    color: var(--muted);
+    transition: all 0.2s ease;
+  }
+  .powerconf-ring-badge.listening {
+    border-color: rgba(56, 232, 255, 0.55);
     color: var(--plasma-cyan);
+  }
+  .powerconf-ring-badge.muted {
+    border-color: rgba(255, 82, 82, 0.75);
+    background: rgba(42, 10, 14, 0.92);
+    color: #ff8a8a;
+  }
+  .powerconf-ring-badge.speaking {
+    border-color: rgba(46, 229, 168, 0.65);
+    color: var(--verdigris);
+  }
+  .powerconf-ring-badge.thinking {
+    border-color: rgba(255, 174, 66, 0.65);
+    color: var(--nixie-amber);
   }
 
   .ring-halo {
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    border: 2px solid var(--plasma-cyan);
-    box-shadow: 0 0 6px var(--plasma-cyan);
+    border: 2px solid #5c6675;
+  }
+  .ring-halo.listening {
+    border-color: var(--plasma-cyan);
+    box-shadow: 0 0 7px var(--plasma-cyan);
+  }
+  .ring-halo.muted {
+    background: var(--crimson);
+    border-color: #ff9e9e;
+    box-shadow: 0 0 8px var(--crimson);
+  }
+  .ring-halo.speaking {
+    border-color: var(--verdigris);
+    box-shadow: 0 0 8px var(--verdigris);
+    animation: pulseHalo 0.6s ease-in-out infinite alternate;
   }
   .ring-halo.thinking {
     border-color: var(--nixie-amber);
@@ -379,6 +417,19 @@
     animation: pulseHalo 0.75s ease-in-out infinite alternate;
   }
   @keyframes pulseHalo { from { transform: scale(0.85); opacity: 0.65; } to { transform: scale(1.2); opacity: 1; } }
+
+  .brass-btn.danger-active {
+    color: #fff;
+    background: linear-gradient(180deg, #ff6b6b 0%, #b82525 100%);
+    border-color: #ffb3b3;
+    box-shadow: 0 0 10px rgba(255, 82, 82, 0.45);
+  }
+  .brass-btn.voice-on {
+    color: #041810;
+    background: linear-gradient(180deg, #6ef7c8 0%, #1ea87a 100%);
+    border-color: #b8ffe6;
+    box-shadow: 0 0 10px rgba(46, 229, 168, 0.35);
+  }
 
   .plasticity-banner {
     display: none;
@@ -791,9 +842,14 @@
     <section class="brass-panel chat-panel">
       <div class="panel-plaque">
         <div class="plaque-title">&#9998; Aether-Teletype Architect Console</div>
-        <div class="powerconf-ring-badge">
-          <span class="ring-halo" id="chatRingHalo"></span>
-          <span id="chatStateLabel">LISTENING</span>
+        <div class="voice-controls-bar">
+          <div class="powerconf-ring-badge" id="voiceBadge">
+            <span class="ring-halo" id="chatRingHalo"></span>
+            <span id="chatStateLabel">VOICE OFF</span>
+          </div>
+          <button class="brass-btn ghost" id="btnVoiceToggle" onclick="triggerVoice('toggle')" title="Turn Anker PowerConf Full-Duplex Voice On or Off">VOICE ON</button>
+          <button class="brass-btn ghost" id="btnVoiceMute" onclick="triggerVoice('toggle_mute')" title="Mute or Unmute PowerConf Microphone (Red Ring LED)">MUTE</button>
+          <button class="brass-btn ghost" id="btnVoiceShush" onclick="triggerVoice('shush')" style="display:none;" title="Interrupt active Kokoro TTS playback">SHUSH</button>
         </div>
       </div>
 
@@ -909,13 +965,14 @@
         </div>
       </div>
 
-      <!-- LOWER DECK: LIVE CHRONO-LOGS (ORCHESTRATOR / STEWARD :8091 / EXECUTIVE :8090) -->
+      <!-- LOWER DECK: LIVE CHRONO-LOGS (ORCHESTRATOR / VOICE / STEWARD :8091 / EXECUTIVE :8090) -->
       <div class="brass-panel sub-deck">
         <div class="panel-plaque">
           <div class="plaque-title">&#9776; Live Chrono-Logs</div>
           <div class="tab-pills">
             <button class="chip-btn active" id="logBtn_all" onclick="setLogSource('all')">ALL</button>
             <button class="chip-btn" id="logBtn_orchestrator" onclick="setLogSource('orchestrator')">ORCH</button>
+            <button class="chip-btn" id="logBtn_voice" onclick="setLogSource('voice')">VOICE</button>
             <button class="chip-btn" id="logBtn_steward" onclick="setLogSource('steward')">E4B</button>
             <button class="chip-btn" id="logBtn_executive" onclick="setLogSource('executive')">26B</button>
           </div>
@@ -989,6 +1046,9 @@
   let pollTimer = null;
   let customRecallItems = null;
   let activeLogSource = "all";
+  let textChatInFlight = false;
+  let lastVoiceState = { running: false, phase: "OFF", muted: false };
+  let lastRenderedVoiceSeq = null;
 
   function escHtml(str) {
     return String(str ?? "")
@@ -1007,8 +1067,9 @@
 
   function setLogSource(src) {
     activeLogSource = src;
-    ["all", "orchestrator", "steward", "executive"].forEach(k => {
-      document.getElementById(`logBtn_${k}`).classList.toggle("active", k === src);
+    ["all", "orchestrator", "voice", "steward", "executive"].forEach(k => {
+      const el = document.getElementById(`logBtn_${k}`);
+      if (el) el.classList.toggle("active", k === src);
     });
     refreshLogs();
   }
@@ -1028,6 +1089,7 @@
       box.innerHTML = lines.map(ln => {
         let cls = "log-line";
         if (ln.includes("[ORCH]") || ln.includes("[DASH]")) cls += " log-orch";
+        else if (ln.includes("[VOICE]")) cls += " log-exec";
         else if (ln.includes("[STEWARD]")) cls += " log-steward";
         else if (ln.includes("[EXEC]")) cls += " log-exec";
         return `<div class="${cls}">${escHtml(ln)}</div>`;
@@ -1086,6 +1148,100 @@
     `).join("");
   }
 
+  function renderVoiceState(v) {
+    if (!v) return;
+    lastVoiceState = v;
+    const badge = document.getElementById("voiceBadge");
+    const halo = document.getElementById("chatRingHalo");
+    const lbl = document.getElementById("chatStateLabel");
+    const btnToggle = document.getElementById("btnVoiceToggle");
+    const btnMute = document.getElementById("btnVoiceMute");
+    const btnShush = document.getElementById("btnVoiceShush");
+
+    const running = Boolean(v.running);
+    const muted = Boolean(v.muted);
+    const phase = String(v.phase || (running ? "LISTENING" : "OFF")).toUpperCase();
+
+    btnToggle.textContent = running ? "VOICE OFF" : "VOICE ON";
+    btnToggle.className = running ? "brass-btn voice-on" : "brass-btn ghost";
+
+    btnMute.textContent = muted ? "UNMUTE" : "MUTE";
+    btnMute.className = muted ? "brass-btn danger-active" : "brass-btn ghost";
+    btnShush.style.display = (running && phase === "SPEAKING") ? "inline-block" : "none";
+
+    if (textChatInFlight) {
+      badge.className = "powerconf-ring-badge thinking";
+      halo.className = "ring-halo thinking";
+      lbl.textContent = "THINKING...";
+    } else if (!running) {
+      badge.className = "powerconf-ring-badge";
+      halo.className = "ring-halo";
+      lbl.textContent = "VOICE OFF";
+    } else if (muted || phase === "MUTED") {
+      badge.className = "powerconf-ring-badge muted";
+      halo.className = "ring-halo muted";
+      lbl.textContent = "MIC MUTED";
+    } else if (phase === "SPEAKING") {
+      badge.className = "powerconf-ring-badge speaking";
+      halo.className = "ring-halo speaking";
+      lbl.textContent = "SPEAKING";
+    } else if (phase === "THINKING" || phase === "STARTING") {
+      badge.className = "powerconf-ring-badge thinking";
+      halo.className = "ring-halo thinking";
+      lbl.textContent = phase === "STARTING" ? "STARTING..." : "THINKING...";
+    } else {
+      badge.className = "powerconf-ring-badge listening";
+      halo.className = "ring-halo listening";
+      lbl.textContent = "LISTENING";
+    }
+
+    // Stream new spoken voice turns into chat console
+    const turns = v.recent_turns || [];
+    if (lastRenderedVoiceSeq === null) {
+      lastRenderedVoiceSeq = Number(v.turn_seq || 0);
+    } else {
+      for (const tr of turns) {
+        const seq = Number(tr.seq || 0);
+        if (seq > lastRenderedVoiceSeq) {
+          lastRenderedVoiceSeq = seq;
+          const stamp = tr.timestamp_epoch ? new Date(tr.timestamp_epoch * 1000).toLocaleTimeString() : "VOICE";
+          appendChatMessage("operator", `VOICE \u2022 ${stamp}`, tr.user_text || "");
+          if (tr.trained_realtime) {
+            const banner = document.getElementById("plasticityBanner");
+            document.getElementById("plasticityBannerText").textContent = tr.superseded_node_id
+              ? `\u26A1 VOICE PLASTICITY: Superseded ${tr.superseded_node_id} \u2192 ${tr.correction_node_id}`
+              : `\u26A1 VOICE PLASTICITY: Locked correction ${tr.correction_node_id}`;
+            banner.classList.add("visible");
+          }
+          appendChatMessage(
+            "gemma",
+            `VOICE \u2022 ${tr.frame_id || "FRAME"} \u2022 ${tr.recalled_count ?? 0} REC`,
+            tr.reply_text || "(spoken reply)"
+          );
+        }
+      }
+    }
+  }
+
+  async function triggerVoice(action) {
+    try {
+      const resp = await fetch("/api/voice", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action })
+      });
+      const data = await resp.json();
+      if (data.ok && data.result) {
+        if (action === "start" || (action === "toggle" && data.result.running)) {
+          lastRenderedVoiceSeq = Number(data.result.turn_seq || 0);
+        }
+        renderVoiceState(data.result);
+      }
+      refreshTelemetry();
+      refreshLogs();
+    } catch (_err) {}
+  }
+
   async function refreshTelemetry() {
     try {
       const resp = await fetch("/api/telemetry", { cache: "no-store" });
@@ -1102,13 +1258,21 @@
       document.getElementById("lampSteward").className = "lamp-jewel " + (eng.steward_healthy ? "online" : "amber");
       document.getElementById("lampExec").className = "lamp-jewel " + (eng.executive_healthy ? "online" : "amber");
       const pcOk = hw.powerconf && hw.powerconf.alsa_present;
-      document.getElementById("lampPowerConf").className = "lamp-jewel " + (pcOk ? "cyan" : "");
-      document.getElementById("lblPowerConf").textContent = pcOk ? "AEC+LED" : "AUDIO OFF";
+      const vRun = t.voice && t.voice.running;
+      const vMute = t.voice && t.voice.muted;
+      document.getElementById("lampPowerConf").className = "lamp-jewel " + (
+        !pcOk ? "" : (vMute ? "amber" : (vRun ? "online" : "cyan"))
+      );
+      document.getElementById("lblPowerConf").textContent = !pcOk
+        ? "NO AUDIO"
+        : (vRun ? (vMute ? "AEC MUTED" : "VOICE LIVE") : "AEC READY");
 
       const btnIgnite = document.getElementById("btnIgnite");
       btnIgnite.textContent = (eng.steward_healthy && eng.executive_healthy)
         ? "ONLINE"
         : (eng.orchestrator_running ? "WARMING..." : "IGNITE");
+
+      renderVoiceState(t.voice);
 
       // 6 Half-Size Gauges
       setDialRatio("svgGpu", hw.gpu_pct / 100.0);
@@ -1189,13 +1353,6 @@
     log.scrollTop = log.scrollHeight;
   }
 
-  function setChatState(mode) {
-    const halo = document.getElementById("chatRingHalo");
-    const lbl = document.getElementById("chatStateLabel");
-    halo.className = mode === "THINKING" ? "ring-halo thinking" : "ring-halo";
-    lbl.textContent = mode === "THINKING" ? "THINKING..." : "LISTENING";
-  }
-
   async function sendChatTurn(overrideText) {
     const input = document.getElementById("chatInput");
     const text = (overrideText !== undefined ? overrideText : input.value).trim();
@@ -1203,7 +1360,8 @@
     if (overrideText === undefined) input.value = "";
 
     appendChatMessage("operator", new Date().toLocaleTimeString(), text);
-    setChatState("THINKING");
+    textChatInFlight = true;
+    renderVoiceState(lastVoiceState);
     document.getElementById("btnTransmit").disabled = true;
 
     try {
@@ -1234,7 +1392,8 @@
     } catch (err) {
       appendChatMessage("gemma", "ERROR", String(err));
     } finally {
-      setChatState("LISTENING");
+      textChatInFlight = false;
+      renderVoiceState(lastVoiceState);
       document.getElementById("btnTransmit").disabled = false;
       refreshTelemetry();
       refreshLogs();
