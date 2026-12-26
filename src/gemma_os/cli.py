@@ -95,6 +95,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("train-rollback", help="Atomically roll back latest online parameter update")
 
+    p_up = sub.add_parser("up", help="Start independent 24/7 MasterOrchestrator (models + socket + consolidation)")
+    p_up.add_argument("--foreground", action="store_true", help="Run supervisor in foreground")
+    p_up.add_argument("--no-models", action="store_true", help="Supervise socket & consolidation without spawning llama-server")
+
+    sub.add_parser("down", help="Gracefully stop running MasterOrchestrator and child servers")
+    sub.add_parser("ps", help="Inspect MasterOrchestrator supervisor health and consolidation cycles")
+
+    p_chat = sub.add_parser("chat", help="Interactive conversational REPL with automatic real-time correction plasticity")
+    p_chat.add_argument("--think", action="store_true", help="Enable Gemma 4 native thinking trace")
+
+    p_voice = sub.add_parser("voice", help="Anker PowerConf hardware-AEC full-duplex voice assistant with <50ms barge-in")
+    p_voice.add_argument("--probe", action="store_true", help="Verify PowerConf PulseAudio endpoints, SenseVoice, Silero VAD, and Kokoro TTS, then exit")
+
     sub.add_parser("daemon", help="Run persistent 0600 UNIX domain socket daemon on SSD")
     sub.add_parser("mcp", help="Run Model Context Protocol (MCP) JSON-RPC 2.0 stdio server")
 
@@ -104,6 +117,38 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     cfg = GemmaOSConfig.from_env(dotenv_path=args.dotenv)
+
+    if args.cmd == "up":
+        from .orchestrator import MasterOrchestrator, launch_detached_orchestrator
+
+        if args.foreground:
+            orch = MasterOrchestrator(cfg, spawn_models=not args.no_models)
+            orch.run_forever()
+            return 0
+        _print_json(launch_detached_orchestrator(cfg, no_models=args.no_models))
+        return 0
+
+    if args.cmd == "down":
+        from .orchestrator import stop_orchestrator
+
+        _print_json(stop_orchestrator(cfg))
+        return 0
+
+    if args.cmd == "ps":
+        from .orchestrator import inspect_orchestrator_status
+
+        _print_json(inspect_orchestrator_status(cfg))
+        return 0
+
+    if args.cmd == "chat":
+        from .chat_session import run_interactive_chat_repl
+
+        return run_interactive_chat_repl(cfg, enable_thinking=args.think)
+
+    if args.cmd == "voice":
+        from .duplex_audio import run_full_duplex_voice_loop
+
+        return run_full_duplex_voice_loop(cfg, probe_only=args.probe)
 
     if args.cmd == "daemon":
         daemon = UnixSocketDaemon(cfg)
