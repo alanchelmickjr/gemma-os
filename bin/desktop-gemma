@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Zero-install executable wrapper for Desktop Gemma CLI, Socket Daemon & MCP Server."""
+
+import os
+import sys
+
+real_script = os.path.realpath(__file__)
+repo_root = os.path.dirname(os.path.dirname(real_script))
+src_dir = os.path.join(repo_root, "src")
+if src_dir not in sys.path:
+    sys.path.insert(0, src_dir)
+
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
+from desktop_gemma.config import DesktopGemmaConfig  # noqa: E402
+from desktop_gemma.cli import main  # noqa: E402
+
+cfg = DesktopGemmaConfig.from_env(
+    dotenv_path=os.path.join(repo_root, ".env") if os.path.isfile(os.path.join(repo_root, ".env")) else None
+)
+os.makedirs(cfg.tmp_dir, exist_ok=True)
+os.environ["TMPDIR"] = cfg.tmp_dir
+
+runtime_lib = os.path.join(os.path.dirname(os.path.dirname(cfg.llama_server_bin)), "lib")
+cuda_lib = "/usr/local/cuda-11.4/lib64"
+ld_parts = [p for p in (runtime_lib, cuda_lib, os.environ.get("LD_LIBRARY_PATH", "")) if p]
+os.environ["LD_LIBRARY_PATH"] = ":".join(ld_parts)
+
+if __name__ == "__main__":
+    raise SystemExit(main())

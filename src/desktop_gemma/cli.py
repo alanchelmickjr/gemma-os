@@ -1,0 +1,191 @@
+"""Unified CLI wrapper for Desktop Gemma (Socket Daemon, MCP Server, Memory & Frontier Dispatch)."""
+
+import argparse
+import json
+import sys
+from typing import List, Optional
+
+from .config import DesktopGemmaConfig
+from .mcp_server import DesktopGemmaMcpServer
+from .socket_bridge import BridgeClient, UnixSocketDaemon
+
+
+def _print_json(data: object) -> None:
+    sys.stdout.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    sys.stdout.flush()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="desktop-gemma",
+        description="Desktop Gemma: Cooperative Dual-Model Memory, UNIX Socket & MCP Bridge.",
+    )
+    parser.add_argument("--dotenv", help="Optional path to .env file", default=None)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_status = sub.add_parser("status", help="Inspect proprioception, active rules, open loops, and endpoints")
+    p_status.add_argument("--repo", default=None, help="Optional repository path")
+
+    p_frame = sub.add_parser("frame", help="Curate and return a pre-turn AttentionFrame")
+    p_frame.add_argument("query", help="Operator focus or question")
+    p_frame.add_argument("--repo", default=None, help="Optional repository path")
+    p_frame.add_argument("--exit-code", type=int, default=0, help="Last command exit code")
+    p_frame.add_argument("--offline-steward", action="store_true", help="Skip HTTP call to Steward E4B")
+
+    p_recall = sub.add_parser("recall", help="Recall ranked causal memories")
+    p_recall.add_argument("query", help="Search query")
+    p_recall.add_argument("--slots", type=int, default=6, help="Max recall slots")
+
+    p_store = sub.add_parser("store", help="Store a memory node in SalienceMemoryGraph")
+    p_store.add_argument("summary", help="Concise memory summary")
+    p_store.add_argument(
+        "--kind",
+        default="EPISODE",
+        choices=["EPISODE", "DECISION", "CORRECTION", "OPEN_LOOP", "CONCEPT"],
+    )
+    p_store.add_argument("--novelty", type=float, default=0.4)
+    p_store.add_argument("--consequence", type=float, default=0.0)
+    p_store.add_argument("--correction", type=float, default=0.0)
+    p_store.add_argument("--loop", type=float, default=0.0)
+    p_store.add_argument("--rule-touch", type=float, default=0.0)
+
+    p_rule = sub.add_parser("rule", help="Add or update a non-decaying standing rule")
+    p_rule.add_argument("rule_id", help="Rule identifier, e.g. R-001")
+    p_rule.add_argument("summary", help="Rule text")
+
+    p_sup = sub.add_parser("supersede", help="Cooperatively change a belief via SUPERSEDES edge")
+    p_sup.add_argument("old_node_id", help="Node ID being superseded")
+    p_sup.add_argument("new_summary", help="Updated truth/decision")
+    p_sup.add_argument("--why", required=True, help="Rationale for changing mind")
+
+    p_lin = sub.add_parser("lineage", help="Explain SUPERSEDES history of a node")
+    p_lin.add_argument("node_id", help="Node ID")
+
+    p_close = sub.add_parser("close-loop", help="Close an active OPEN_LOOP")
+    p_close.add_argument("loop_id", help="Open loop node ID")
+    p_close.add_argument("--resolution", default=None, help="Optional verification summary")
+
+    sub.add_parser("consolidate", help="Run idle consolidation (prune decayed noise + export LoRA JSONL)")
+
+    p_ask = sub.add_parser("ask", help="Consult local Gemma-4-26B-A4B Executive with live AttentionFrame")
+    p_ask.add_argument("question", help="Architectural or ML question")
+    p_ask.add_argument("--think", action="store_true", help="Enable native Gemma 4 reasoning trace")
+    p_ask.add_argument("--max-tokens", type=int, default=1024)
+
+    p_sub = sub.add_parser(
+        "dispatch-subagent",
+        help="Dispatch a gated SubagentWorkOrder from Desktop Gemma to Antigravity (agy) or Gemini CLI",
+    )
+    p_sub.add_argument("objective", help="Bounded objective for the frontier subagent")
+    p_sub.add_argument("--provider", choices=["agy", "gemini"], default=None)
+    p_sub.add_argument("--repo", default=None, help="Target repository root")
+    p_sub.add_argument("--branch", default="feat/subagent-work", help="Required feature branch")
+    p_sub.add_argument("--write", action="store_true", help="Grant WriteLease (default is read-only --mode plan)")
+    p_sub.add_argument("--allow-path", action="append", default=[], help="Allowed path prefix when --write is set")
+
+    sub.add_parser("daemon", help="Run persistent 0600 UNIX domain socket daemon on SSD")
+    sub.add_parser("mcp", help="Run Model Context Protocol (MCP) JSON-RPC 2.0 stdio server")
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = DesktopGemmaConfig.from_env(dotenv_path=args.dotenv)
+
+    if args.cmd == "daemon":
+        daemon = UnixSocketDaemon(cfg)
+        sys.stderr.write(f"Desktop Gemma UNIX socket daemon listening on {cfg.socket_path}\n")
+        sys.stderr.flush()
+        daemon.serve_forever()
+        return 0
+
+    if args.cmd == "mcp":
+        server = DesktopGemmaMcpServer(cfg)
+        server.serve_stdio()
+        return 0
+
+    client = BridgeClient(cfg)
+
+    if args.cmd == "status":
+        _print_json(client.call("status", {"repo_root": args.repo}))
+    elif args.cmd == "frame":
+        _print_json(
+            client.call(
+                "attention_frame",
+                {
+                    "query": args.query,
+                    "repo_root": args.repo,
+                    "last_exit_code": args.exit_code,
+                    "use_live_steward_if_up": not args.offline_steward,
+                },
+            )
+        )
+    elif args.cmd == "recall":
+        _print_json(client.call("recall", {"query": args.query, "max_slots": args.slots}))
+    elif args.cmd == "store":
+        _print_json(
+            client.call(
+                "store_memory",
+                {
+                    "kind": args.kind,
+                    "summary": args.summary,
+                    "prediction_error": args.novelty,
+                    "consequence": args.consequence,
+                    "user_correction": args.correction,
+                    "commitment_loop": args.loop,
+                    "rule_touch": args.rule_touch,
+                },
+            )
+        )
+    elif args.cmd == "rule":
+        _print_json(client.call("add_rule", {"rule_id": args.rule_id, "summary": args.summary}))
+    elif args.cmd == "supersede":
+        _print_json(
+            client.call(
+                "supersede_belief",
+                {
+                    "old_node_id": args.old_node_id,
+                    "new_summary": args.new_summary,
+                    "rationale": args.why,
+                },
+            )
+        )
+    elif args.cmd == "lineage":
+        _print_json(client.call("explain_lineage", {"node_id": args.node_id}))
+    elif args.cmd == "close-loop":
+        _print_json(
+            client.call("close_loop", {"loop_id": args.loop_id, "resolution_summary": args.resolution})
+        )
+    elif args.cmd == "consolidate":
+        _print_json(client.call("consolidate", {"export_jsonl": True}))
+    elif args.cmd == "ask":
+        _print_json(
+            client.call(
+                "consult_architect",
+                {
+                    "question": args.question,
+                    "enable_thinking": args.think,
+                    "max_tokens": args.max_tokens,
+                },
+            )
+        )
+    elif args.cmd == "dispatch-subagent":
+        _print_json(
+            client.call(
+                "dispatch_frontier_subagent",
+                {
+                    "objective": args.objective,
+                    "provider": args.provider,
+                    "repo_root": args.repo,
+                    "git_branch_required": args.branch,
+                    "write_granted": args.write,
+                    "allowed_paths": args.allow_path,
+                },
+            )
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

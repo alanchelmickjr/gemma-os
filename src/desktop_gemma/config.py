@@ -98,6 +98,14 @@ class DesktopGemmaConfig:
     subagent_require_work_order_contract: bool
     subagent_verify_diff_at_gate: bool
 
+    # Bidirectional UNIX socket & frontier subagent harness
+    socket_path: str
+    socket_request_timeout_seconds: float
+    frontier_default_provider: str
+    agy_cli_bin: str
+    gemini_cli_bin: str
+    subagent_timeout_seconds: float
+
     def validate(self) -> None:
         weight_sum = (
             self.salience_weight_prediction_error
@@ -118,6 +126,8 @@ class DesktopGemmaConfig:
             raise ValueError("BASE_DECAY_HALF_LIFE_HOURS must be positive")
         if self.attention_frame_max_recall_slots < 1 or self.attention_frame_max_rules < 1:
             raise ValueError("AttentionFrame slot limits must be >= 1")
+        if self.frontier_default_provider not in ("agy", "gemini"):
+            raise ValueError("FRONTIER_DEFAULT_PROVIDER must be 'agy' or 'gemini'")
 
     @classmethod
     def from_env(cls, dotenv_path: Optional[str] = None) -> "DesktopGemmaConfig":
@@ -207,6 +217,14 @@ class DesktopGemmaConfig:
                 get_str("SUBAGENT_REQUIRE_WORK_ORDER_CONTRACT", "true")
             ),
             subagent_verify_diff_at_gate=_parse_bool(get_str("SUBAGENT_VERIFY_DIFF_AT_GATE", "true")),
+            socket_path=get_str(
+                "DESKTOP_GEMMA_SOCKET_PATH", os.path.join(data_dir, "dg.sock")
+            ),
+            socket_request_timeout_seconds=float(get_str("SOCKET_REQUEST_TIMEOUT_SECONDS", "150")),
+            frontier_default_provider=get_str("FRONTIER_DEFAULT_PROVIDER", "agy"),
+            agy_cli_bin=get_str("AGY_CLI_BIN", "/home/robot/.local/bin/agy"),
+            gemini_cli_bin=get_str("GEMINI_CLI_BIN", "/usr/local/bin/gemini"),
+            subagent_timeout_seconds=float(get_str("SUBAGENT_TIMEOUT_SECONDS", "300")),
         )
         cfg.validate()
         return cfg

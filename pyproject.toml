@@ -14,5 +14,8 @@ authors = [
 ]
 dependencies = []
 
+[project.scripts]
+desktop-gemma = "desktop_gemma.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]

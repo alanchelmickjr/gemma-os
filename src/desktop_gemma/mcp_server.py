@@ -1,0 +1,317 @@
+"""Model Context Protocol (MCP) JSON-RPC 2.0 Stdio Server for Desktop Gemma.
+
+Exposes Desktop Gemma's AttentionFrame, SalienceMemoryGraph, belief-revision
+('changing its mind' via SUPERSEDES), and local 26B-A4B Executive consultation
+as native MCP tools to Antigravity (agy), Gemini CLI, Claude Code, and Codex.
+
+Supports both newline-delimited JSON-RPC (standard modern MCP stdio) and
+Content-Length framed JSON-RPC automatically on the same stream.
+"""
+
+import json
+import sys
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
+
+from .config import DesktopGemmaConfig
+from .socket_bridge import BridgeClient
+
+_SERVER_INFO = {
+    "name": "desktop-gemma",
+    "version": "0.1.0",
+}
+
+_MCP_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "gemma_status",
+        "description": (
+            "Inspect Desktop Gemma's live proprioceptive state (git branch, SSD/RAM free MiB, thermals), "
+            "active enforced rules, open commitment loops, and local Steward/Executive model availability."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_root": {"type": "string", "description": "Optional repository root path to probe."}
+            },
+        },
+    },
+    {
+        "name": "gemma_attention_frame",
+        "description": (
+            "Build and return a pre-turn cooperative AttentionFrame ('the current scene') combining "
+            "live proprioception, enforced rules, open loops, and salience-ranked causal graph recalls."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Current operator message or task focus."},
+                "repo_root": {"type": "string", "description": "Optional workspace path."},
+                "last_exit_code": {"type": "integer", "description": "Exit code of last command (0 if healthy)."},
+                "write_lease_active": {"type": "boolean", "description": "Whether a bounded WriteLease is active."},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "gemma_recall",
+        "description": (
+            "Query Desktop Gemma's salience-weighted temporal & causal graph with proprioceptive "
+            "state congruence and 1-hop spreading activation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search topic, symbol, error, or concept."},
+                "max_slots": {"type": "integer", "description": "Maximum memories to return."},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "gemma_store_memory",
+        "description": (
+            "Store a salient EPISODE, DECISION, CORRECTION, OPEN_LOOP, or CONCEPT in Desktop Gemma's "
+            "temporal graph. Unanchored subjective importance is clamped by Invariant I."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["EPISODE", "DECISION", "CORRECTION", "OPEN_LOOP", "CONCEPT"],
+                },
+                "summary": {"type": "string", "description": "Concise factual/causal summary."},
+                "prediction_error": {"type": "number", "description": "Novelty/surprise in [0, 1]."},
+                "consequence": {"type": "number", "description": "Fault/outcome severity in [0, 1]."},
+                "user_correction": {"type": "number", "description": "Operator correction signal in [0, 1]."},
+                "commitment_loop": {"type": "number", "description": "Open commitment weight in [0, 1]."},
+                "rule_touch": {"type": "number", "description": "Standing rule relevance in [0, 1]."},
+            },
+            "required": ["kind", "summary"],
+        },
+    },
+    {
+        "name": "gemma_add_rule",
+        "description": "Register or update an operator standing rule (locked at decay=0 until superseded).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "rule_id": {"type": "string", "description": "Short identifier such as R-003."},
+                "summary": {"type": "string", "description": "Clear, enforceable rule text."},
+            },
+            "required": ["rule_id", "summary"],
+        },
+    },
+    {
+        "name": "gemma_supersede_belief",
+        "description": (
+            "Cooperatively change Desktop Gemma's mind: insert an updated belief/decision, link a "
+            "SUPERSEDES edge to old_node_id, and retire the outdated node from active recall while keeping lineage."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "old_node_id": {"type": "string", "description": "Node ID being superseded."},
+                "new_summary": {"type": "string", "description": "Updated factual/architectural truth."},
+                "rationale": {"type": "string", "description": "Why the belief changed."},
+            },
+            "required": ["old_node_id", "new_summary", "rationale"],
+        },
+    },
+    {
+        "name": "gemma_explain_lineage",
+        "description": "Trace backward along SUPERSEDES edges to see how and why a belief evolved.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node_id": {"type": "string", "description": "Current or historical node ID."}
+            },
+            "required": ["node_id"],
+        },
+    },
+    {
+        "name": "gemma_close_loop",
+        "description": "Resolve an active OPEN_LOOP commitment and record optional verification summary.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "loop_id": {"type": "string", "description": "Node ID of the open loop."},
+                "resolution_summary": {"type": "string", "description": "How the loop was verified/closed."},
+            },
+            "required": ["loop_id"],
+        },
+    },
+    {
+        "name": "gemma_consolidate",
+        "description": (
+            "Run an idle memory consolidation cycle: prune decayed low-salience chatter and export "
+            "locked high-salience corrections to LoRA SFT JSONL on the SSD."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "export_jsonl": {"type": "boolean", "description": "Export unexported LoRA SFT tuples."}
+            },
+        },
+    },
+    {
+        "name": "gemma_consult_architect",
+        "description": (
+            "Consult local Desktop Gemma (Steward E4B + Executive 26B-A4B MoE on Volta CUDA0) with "
+            "automatic GPU bus arbitration and live AttentionFrame grounding."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "Code/ML architecture or debugging question."},
+                "enable_thinking": {"type": "boolean", "description": "Enable Gemma 4 native reasoning chain."},
+                "max_tokens": {"type": "integer", "description": "Maximum generation tokens."},
+            },
+            "required": ["question"],
+        },
+    },
+]
+
+_TOOL_TO_RPC_METHOD = {
+    "gemma_status": "status",
+    "gemma_attention_frame": "attention_frame",
+    "gemma_recall": "recall",
+    "gemma_store_memory": "store_memory",
+    "gemma_add_rule": "add_rule",
+    "gemma_supersede_belief": "supersede_belief",
+    "gemma_explain_lineage": "explain_lineage",
+    "gemma_close_loop": "close_loop",
+    "gemma_consolidate": "consolidate",
+    "gemma_consult_architect": "consult_architect",
+}
+
+
+def _read_mcp_message(instream: BinaryIO) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Reads one MCP JSON-RPC message; returns (msg_dict, framing_mode)."""
+    while True:
+        first_line = instream.readline()
+        if not first_line:
+            return None, "ndjson"
+        stripped = first_line.strip()
+        if not stripped:
+            continue
+
+        if stripped.lower().startswith(b"content-length:"):
+            length = int(stripped.split(b":", 1)[1].strip())
+            # Consume remaining headers up to blank line
+            while True:
+                hdr = instream.readline()
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+            body = instream.read(length)
+            return json.loads(body.decode("utf-8")), "content_length"
+
+        return json.loads(stripped.decode("utf-8")), "ndjson"
+
+
+def _write_mcp_message(outstream: BinaryIO, payload: Dict[str, Any], framing_mode: str) -> None:
+    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if framing_mode == "content_length":
+        header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
+        outstream.write(header + encoded)
+    else:
+        outstream.write(encoded + b"\n")
+    outstream.flush()
+
+
+class DesktopGemmaMcpServer:
+    """JSON-RPC 2.0 Model Context Protocol stdio server."""
+
+    def __init__(self, cfg: DesktopGemmaConfig, client: Optional[BridgeClient] = None) -> None:
+        self.cfg = cfg
+        self.client = client or BridgeClient(cfg)
+
+    def handle_jsonrpc(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        method = str(msg.get("method") or "")
+        msg_id = msg.get("id")
+        params = msg.get("params") or {}
+
+        # JSON-RPC notifications (no id) never expect a response
+        if "id" not in msg:
+            return None
+
+        if method == "initialize":
+            client_proto = str(params.get("protocolVersion") or "2024-11-05")
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "protocolVersion": client_proto,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": _SERVER_INFO,
+                },
+            }
+
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
+        if method == "tools/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {"tools": _MCP_TOOLS},
+            }
+
+        if method == "tools/call":
+            tool_name = str(params.get("name") or "")
+            tool_args = params.get("arguments") or {}
+            rpc_method = _TOOL_TO_RPC_METHOD.get(tool_name)
+            if not rpc_method:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": -32602, "message": f"Unknown tool '{tool_name}'"},
+                }
+            try:
+                result = self.client.call(rpc_method, tool_args)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [
+                            {"type": "text", "text": json.dumps(result, indent=2, sort_keys=True)}
+                        ],
+                        "isError": False,
+                    },
+                }
+            except Exception as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(
+                                    {"error": type(exc).__name__, "message": str(exc)}, indent=2
+                                ),
+                            }
+                        ],
+                        "isError": True,
+                    },
+                }
+
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+    def serve_stdio(
+        self,
+        instream: Optional[BinaryIO] = None,
+        outstream: Optional[BinaryIO] = None,
+    ) -> None:
+        inp = instream or sys.stdin.buffer
+        out = outstream or sys.stdout.buffer
+        while True:
+            msg, framing = _read_mcp_message(inp)
+            if msg is None:
+                break
+            resp = self.handle_jsonrpc(msg)
+            if resp is not None:
+                _write_mcp_message(out, resp, framing)

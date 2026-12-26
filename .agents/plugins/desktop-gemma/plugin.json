@@ -1,0 +1,5 @@
+{
+  "name": "desktop-gemma",
+  "version": "0.1.0",
+  "description": "Bidirectional MCP bridge to Desktop Gemma's local SalienceMemoryGraph, AttentionFrame bus, and Volta 26B-A4B Executive."
+}

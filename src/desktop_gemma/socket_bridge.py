@@ -1,0 +1,371 @@
+"""Unified UNIX Domain Socket Daemon & Transparent Resilient Client for Desktop Gemma.
+
+Allows multiple local frontends (MCP stdio server spawned by Antigravity/Gemini,
+interactive CLI sessions, and background scripts) to share a single stateful
+authority over a 0600 UNIX socket on the verified SSD, with transparent
+zero-daemon fallback via SQLite WAL + flock GPU arbitration when offline.
+"""
+
+import contextlib
+import dataclasses
+import errno
+import json
+import os
+import socket
+import socketserver
+import threading
+import urllib.request
+import uuid
+from typing import Any, Dict, List, Optional
+
+from .config import DesktopGemmaConfig
+from .coordinator import CooperativeCoordinator, SingleBusGpuArbiter
+from .frontier_subagent import ExecFn, FrontierSubagentRunner
+from .gates import StorageBoundaryGate, SubagentWorkOrder, WriteLease
+from .memory_graph import SalienceMemoryGraph
+from .salience import SalienceSignals
+
+
+def _probe_http_health(host: str, port: int, timeout_sec: float = 0.6) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=timeout_sec) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+class DesktopGemmaService:
+    """Core RPC handler shared by UnixSocketDaemon and zero-daemon fallback."""
+
+    def __init__(
+        self,
+        cfg: DesktopGemmaConfig,
+        graph: Optional[SalienceMemoryGraph] = None,
+        subagent_exec_fn: Optional[ExecFn] = None,
+    ) -> None:
+        self.cfg = cfg
+        self._owns_graph = graph is None
+        self.graph = graph or SalienceMemoryGraph(cfg)
+        self.arbiter = SingleBusGpuArbiter(cfg)
+        self.coordinator = CooperativeCoordinator(cfg, self.graph, arbiter=self.arbiter)
+        self.subagent_runner = FrontierSubagentRunner(
+            cfg, self.graph, exec_fn=subagent_exec_fn
+        )
+        self._lock = threading.RLock()
+
+    def close(self) -> None:
+        if self._owns_graph:
+            self.graph.close()
+
+    def handle(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        p = params or {}
+        with self._lock:
+            if method == "status":
+                snap = self.graph.sensor.capture(
+                    repo_root=p.get("repo_root") or os.path.join(self.cfg.storage_root, "desktop-gemma")
+                )
+                return {
+                    "db_path": self.graph.db_path,
+                    "socket_path": self.cfg.socket_path,
+                    "mode": "ARCHITECT_READ_ONLY" if self.cfg.architect_read_only_default else "STANDARD",
+                    "steward_online": _probe_http_health(self.cfg.steward_host, self.cfg.steward_port),
+                    "executive_online": _probe_http_health(self.cfg.executive_host, self.cfg.executive_port),
+                    "active_rules": self.graph.list_active_rules(),
+                    "open_loops": self.graph.list_open_loops(),
+                    "proprioception": dataclasses.asdict(snap),
+                }
+
+            if method == "attention_frame":
+                query = str(p.get("query") or p.get("user_message") or "")
+                if not query.strip():
+                    raise ValueError("'query' is required for attention_frame")
+                return self.coordinator.curate_pre_turn_frame(
+                    query,
+                    repo_root=p.get("repo_root"),
+                    last_exit_code=int(p.get("last_exit_code", 0)),
+                    active_symbols=p.get("active_symbols"),
+                    write_lease_active=bool(p.get("write_lease_active", False)),
+                    use_live_steward_if_up=bool(p.get("use_live_steward_if_up", True)),
+                )
+
+            if method == "recall":
+                query = str(p.get("query") or "")
+                recalls = self.graph.recall(
+                    query,
+                    max_slots=int(p["max_slots"]) if "max_slots" in p else None,
+                )
+                return {"recalls": [dataclasses.asdict(r) for r in recalls]}
+
+            if method == "store_memory":
+                kind = str(p.get("kind", "EPISODE")).upper()
+                summary = str(p.get("summary") or "")
+                if not summary.strip():
+                    raise ValueError("'summary' cannot be empty")
+                signals = SalienceSignals(
+                    prediction_error=float(p.get("prediction_error", 0.35)),
+                    consequence=float(p.get("consequence", 0.0)),
+                    user_correction=float(p.get("user_correction", 0.0)),
+                    commitment_loop=float(p.get("commitment_loop", 1.0 if kind == "OPEN_LOOP" else 0.0)),
+                    rule_touch=float(p.get("rule_touch", 0.0)),
+                )
+                raw_edges = p.get("edges") or []
+                edges = [
+                    (str(e["relation"]), str(e["target_node_id"]), float(e.get("weight", 1.0)), e.get("rationale"))
+                    for e in raw_edges
+                ]
+                nid = self.graph.ingest_node(
+                    kind=kind,
+                    summary=summary,
+                    signals=signals,
+                    detail=p.get("detail"),
+                    edges=edges,
+                    node_id=p.get("node_id"),
+                )
+                return {"node_id": nid, "kind": kind}
+
+            if method == "add_rule":
+                rule_id = str(p["rule_id"])
+                summary = str(p["summary"])
+                nid = self.graph.add_rule(rule_id, summary)
+                return {"rule_id": nid}
+
+            if method == "supersede_belief":
+                new_id = self.graph.supersede_node(
+                    old_node_id=str(p["old_node_id"]),
+                    new_summary=str(p["new_summary"]),
+                    rationale=str(p["rationale"]),
+                    kind=p.get("kind"),
+                )
+                return {"new_node_id": new_id, "superseded_node_id": str(p["old_node_id"])}
+
+            if method == "explain_lineage":
+                return {"lineage": self.graph.explain_belief_lineage(str(p["node_id"]))}
+
+            if method == "close_loop":
+                self.graph.close_open_loop(
+                    str(p["loop_id"]),
+                    resolution_summary=p.get("resolution_summary"),
+                )
+                return {"closed_loop_id": str(p["loop_id"])}
+
+            if method == "consolidate":
+                return self.graph.run_consolidation_cycle(
+                    export_jsonl=bool(p.get("export_jsonl", True))
+                )
+
+            if method == "consult_architect":
+                question = str(p["question"])
+                return self.coordinator.run_executive_turn(
+                    question,
+                    enable_thinking=bool(p.get("enable_thinking", False)),
+                    max_tokens=int(p.get("max_tokens", 1024)),
+                    temperature=float(p.get("temperature", 0.2)),
+                )
+
+            if method == "dispatch_frontier_subagent":
+                frame = self.graph.get_latest_attention_frame()
+                frame_id = str(p.get("issued_by_frame_id") or (frame["frame_id"] if frame else ""))
+                if not frame_id:
+                    built = self.coordinator.curate_pre_turn_frame(
+                        str(p["objective"]), use_live_steward_if_up=False
+                    )
+                    frame_id = built["frame_id"]
+
+                repo_root = str(p.get("repo_root") or os.path.join(self.cfg.storage_root, "desktop-gemma"))
+                allowed_paths: List[str] = list(p.get("allowed_paths") or [])
+                write_granted = bool(p.get("write_granted", False))
+                lease = WriteLease(
+                    lease_id=f"lease_{uuid.uuid4().hex[:8]}",
+                    repo_root=repo_root,
+                    allowed_paths=allowed_paths,
+                    forbidden_paths=list(p.get("forbidden_paths") or ["/tmp", ".env"]),
+                    granted=write_granted,
+                )
+                active_rules = [
+                    f"{r['rule_id']}: {r['summary']}" for r in self.graph.list_active_rules()
+                ]
+                order = SubagentWorkOrder(
+                    work_order_id=str(p.get("work_order_id") or f"wo_{uuid.uuid4().hex[:10]}"),
+                    issued_by_frame_id=frame_id,
+                    objective=str(p["objective"]),
+                    git_branch_required=str(p.get("git_branch_required", "feat/subagent-work")),
+                    repo_root=repo_root,
+                    write_lease=lease,
+                    enforced_rules=list(p.get("enforced_rules") or active_rules),
+                    required_commands=list(p.get("required_commands") or []),
+                )
+                return self.subagent_runner.dispatch(
+                    order,
+                    provider=p.get("provider"),
+                )
+
+            raise ValueError(f"Unknown Desktop Gemma RPC method '{method}'")
+
+
+_UNIX_PATH_SAFE_LEN = 100
+
+
+@contextlib.contextmanager
+def _short_unix_socket_addr(full_socket_path: str):
+    """Yields an AF_UNIX bind/connect path guaranteed to fit Linux's 108-byte sun_path limit.
+
+    Uses thread-safe /proc/self/fd/<dir_fd>/<basename> indirection when deep SSD
+    UUID mount paths exceed 100 bytes—never mutating process-wide cwd.
+    """
+    abs_path = os.path.abspath(full_socket_path)
+    if len(abs_path.encode("utf-8")) <= _UNIX_PATH_SAFE_LEN or not os.path.isdir("/proc/self/fd"):
+        yield abs_path
+        return
+    parent = os.path.dirname(abs_path)
+    base = os.path.basename(abs_path)
+    os.makedirs(parent, exist_ok=True)
+    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        yield f"/proc/self/fd/{dir_fd}/{base}"
+    finally:
+        os.close(dir_fd)
+
+
+class _ThreadedUnixStreamServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+class UnixSocketDaemon:
+    """Persistent 0600 UNIX domain socket daemon hosted on the verified SSD."""
+
+    def __init__(self, cfg: DesktopGemmaConfig, service: Optional[DesktopGemmaService] = None) -> None:
+        self.cfg = cfg
+        self.storage_gate = StorageBoundaryGate(cfg)
+        self.socket_path = os.path.abspath(cfg.socket_path)
+        self.storage_gate.assert_allowed_storage_path(self.socket_path, purpose="bind UNIX socket")
+        self.service = service or DesktopGemmaService(cfg)
+        self._server: Optional[_ThreadedUnixStreamServer] = None
+
+    def start_in_background(self) -> threading.Thread:
+        self._prepare_socket_file()
+        svc = self.service
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                raw_line = self.rfile.readline()
+                if not raw_line:
+                    return
+                req_id = None
+                try:
+                    req = json.loads(raw_line.decode("utf-8"))
+                    req_id = req.get("id")
+                    result = svc.handle(str(req["method"]), req.get("params") or {})
+                    resp = {"id": req_id, "ok": True, "result": result}
+                except Exception as exc:
+                    resp = {
+                        "id": req_id,
+                        "ok": False,
+                        "error": {"type": type(exc).__name__, "message": str(exc)},
+                    }
+                self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+                self.wfile.flush()
+
+        with _short_unix_socket_addr(self.socket_path) as bind_addr:
+            self._server = _ThreadedUnixStreamServer(bind_addr, Handler)
+        os.chmod(self.socket_path, 0o600)
+        t = threading.Thread(target=self._server.serve_forever, daemon=True)
+        t.start()
+        return t
+
+    def serve_forever(self) -> None:
+        self.start_in_background()
+        assert self._server is not None
+        try:
+            threading.Event().wait()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.shutdown()
+
+    def _prepare_socket_file(self) -> None:
+        os.makedirs(os.path.dirname(self.socket_path), exist_ok=True)
+        if os.path.exists(self.socket_path):
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.settimeout(0.5)
+                with _short_unix_socket_addr(self.socket_path) as conn_addr:
+                    probe.connect(conn_addr)
+                probe.close()
+                raise RuntimeError(f"Another Desktop Gemma daemon is already listening on {self.socket_path}")
+            except socket.error as err:
+                probe.close()
+                if err.errno in (errno.ECONNREFUSED, errno.ENOENT):
+                    try:
+                        os.unlink(self.socket_path)
+                    except OSError:
+                        pass
+                else:
+                    raise
+
+    def shutdown(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if os.path.exists(self.socket_path):
+            try:
+                os.unlink(self.socket_path)
+            except OSError:
+                pass
+        self.service.close()
+
+
+class BridgeClient:
+    """Communicates over the UNIX socket when live, with seamless direct fallback."""
+
+    def __init__(
+        self,
+        cfg: DesktopGemmaConfig,
+        allow_direct_fallback: bool = True,
+        subagent_exec_fn: Optional[ExecFn] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.allow_direct_fallback = allow_direct_fallback
+        self.subagent_exec_fn = subagent_exec_fn
+
+    def call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        req_id = f"rpc_{uuid.uuid4().hex[:8]}"
+        if os.path.exists(self.cfg.socket_path):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(self.cfg.socket_request_timeout_seconds)
+                with _short_unix_socket_addr(self.cfg.socket_path) as conn_addr:
+                    sock.connect(conn_addr)
+                payload = json.dumps({"id": req_id, "method": method, "params": params or {}}) + "\n"
+                sock.sendall(payload.encode("utf-8"))
+                buf = bytearray()
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if b"\n" in chunk:
+                        break
+                resp = json.loads(buf.decode("utf-8").splitlines()[0])
+                if not resp.get("ok"):
+                    err = resp.get("error") or {}
+                    raise RuntimeError(f"{err.get('type', 'RpcError')}: {err.get('message', 'Unknown error')}")
+                result = dict(resp["result"])
+                result["_transport"] = "unix_socket"
+                return result
+            except socket.error:
+                if not self.allow_direct_fallback:
+                    raise
+            finally:
+                sock.close()
+
+        if not self.allow_direct_fallback:
+            raise FileNotFoundError(f"UNIX socket not listening at {self.cfg.socket_path}")
+
+        svc = DesktopGemmaService(self.cfg, subagent_exec_fn=self.subagent_exec_fn)
+        try:
+            res = dict(svc.handle(method, params))
+            res["_transport"] = "direct_sqlite_wal"
+            return res
+        finally:
+            svc.close()
