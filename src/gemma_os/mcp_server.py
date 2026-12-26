@@ -286,6 +286,21 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "gemma_symbol_outline",
+        "description": (
+            "Extract a compact architectural symbol & idiom outline for Python (.py), TypeScript/JavaScript "
+            "(.ts/.tsx/.js/package.json), Rust (.rs/Cargo.toml), or an entire directory."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File or directory path."},
+                "max_files": {"type": "integer", "description": "Max files when outlining a directory (default: 12)."},
+            },
+            "required": ["path"],
+        },
+    },
+    {
         "name": "gemma_net_fetch",
         "description": "Fetch any LAN (192.168.*/10.*/100.*/localhost) or Internet HTTP/HTTPS URL with HTML-to-text extraction and secret scrubbing.",
         "inputSchema": {
@@ -445,6 +460,7 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_vault_exec_sudo": "vault_exec_sudo",
     "gemma_sandbox_exec": "sandbox_exec",
     "gemma_repo_read": "repo_read",
+    "gemma_symbol_outline": "symbol_outline",
     "gemma_net_fetch": "net_fetch",
     "gemma_web_search": "web_search",
     "gemma_spine_board": "spine_board",

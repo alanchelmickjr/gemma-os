@@ -159,6 +159,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sb.add_argument("command", help="Shell command string to execute inside bwrap")
     p_sb.add_argument("--cwd", default=None, help="Working directory inside sandbox (default: /workspace)")
 
+    p_so = sub.add_parser("symbol-outline", help="Extract structural Python, JS/TS, or Rust outline for a file or directory")
+    p_so.add_argument("path", help="Target file or directory path")
+    p_so.add_argument("--max-files", type=int, default=12, help="Max files when outlining a directory")
+
     p_nf = sub.add_parser("net-fetch", help="Fetch a LAN or Internet HTTP/HTTPS URL via GemmaOS network harness")
     p_nf.add_argument("url", help="Target http:// or https:// URL")
     p_nf.add_argument("--method", default="GET", choices=["GET", "POST", "HEAD"])
@@ -357,6 +361,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         _print_json(client.call("vault_exec_sudo", {"key_name": args.key, "argv": argv_clean}))
     elif args.cmd == "sandbox-exec":
         _print_json(client.call("sandbox_exec", {"command": args.command, "cwd": args.cwd}))
+    elif args.cmd == "symbol-outline":
+        _print_json(client.call("symbol_outline", {"path": args.path, "max_files": args.max_files}))
     elif args.cmd == "net-fetch":
         _print_json(client.call("net_fetch", {"url": args.url, "method": args.method}))
     elif args.cmd == "web-search":

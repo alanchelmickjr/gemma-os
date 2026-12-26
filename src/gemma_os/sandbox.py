@@ -716,6 +716,7 @@ class GemmaToolHarness:
     SUPPORTED_TOOLS = (
         "sandbox_exec",
         "repo_read",
+        "symbol_outline",
         "code_search",
         "git_inspect",
         "net_fetch",
@@ -779,6 +780,17 @@ class GemmaToolHarness:
                     start_line=int(a.get("start_line", 1)),
                     end_line=int(a.get("end_line", 160)),
                 )
+            if name == "symbol_outline":
+                from .code_intel import extract_symbol_outline
+
+                target = str(a.get("path") or "/home/robot/gemma-os/src").strip()
+                res = extract_symbol_outline(
+                    target,
+                    assert_readable_fn=self.repo_reader._assert_readable,
+                    max_files=int(a.get("max_files", 12)),
+                )
+                append_sandbox_audit_log(self.cfg, f"symbol_outline path={target} ok={res.get('ok')}")
+                return res
             if name == "code_search":
                 pattern = str(a.get("pattern") or "").strip()
                 if not pattern:

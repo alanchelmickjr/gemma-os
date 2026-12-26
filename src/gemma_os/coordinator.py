@@ -56,6 +56,7 @@ _EXECUTIVE_TOOLS_PROMPT = (
     "When you need live facts or want to manage tasks/repos, emit ONLY ONE `<tool_call>` block and stop:\n"
     '  <tool_call>{"tool": "sandbox_exec", "args": {"command": "git status -sb", "cwd": "/home/robot/gemma-os"}}</tool_call>\n'
     '  <tool_call>{"tool": "repo_read", "args": {"path": "/home/robot/gemma-os/README.md", "start_line": 1, "end_line": 80}}</tool_call>\n'
+    '  <tool_call>{"tool": "symbol_outline", "args": {"path": "/home/robot/gemma-os/src/gemma_os/coordinator.py"}}</tool_call>\n'
     '  <tool_call>{"tool": "code_search", "args": {"pattern": "ProjectJobSpine", "path": "/home/robot/gemma-os/src"}}</tool_call>\n'
     '  <tool_call>{"tool": "git_inspect", "args": {"repo_path": "/home/robot/gemma-os", "action": "log"}}</tool_call>\n'
     '  <tool_call>{"tool": "project_list", "args": {"rescan": false}}</tool_call>\n'

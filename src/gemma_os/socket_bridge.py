@@ -240,6 +240,7 @@ class GemmaOSService:
         if method in (
             "sandbox_exec",
             "repo_read",
+            "symbol_outline",
             "code_search",
             "git_inspect",
             "net_fetch",
