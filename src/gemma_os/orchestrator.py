@@ -1,0 +1,364 @@
+"""Independent Master Orchestrator & Long-Term Background Consolidation Worker.
+
+Implements Sections 1 and 2 of docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md:
+- Supervises Steward (E4B), Executive (26B-A4B), and UnixSocketDaemon (0600 gos.sock).
+- Auto-restarts crashed model servers on healthcheck ticks.
+- Runs LongTermConsolidationWorker during quiet windows under SingleBusGpuArbiter:
+  prunes decayed noise, runs Volta CUDA0 PyTorch AdamW replay, and emits versioned
+  LoRA crystallization manifests when consolidated lessons reach threshold.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from typing import Any, Dict, IO, List, Optional, Tuple
+
+from .config import GemmaOSConfig
+from .gates import StorageBoundaryGate
+from .socket_bridge import GemmaOSService, UnixSocketDaemon
+
+
+def _http_healthy(host: str, port: int, timeout_sec: float = 1.0) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=timeout_sec) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+class _ActivityTrackingService(GemmaOSService):
+    """Wraps GemmaOSService to record monotonic timestamps of operator/MCP activity."""
+
+    def __init__(self, cfg: GemmaOSConfig) -> None:
+        super().__init__(cfg)
+        self.last_activity_monotonic = time.monotonic()
+
+    def handle(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if method not in ("status", "training_status"):
+            self.last_activity_monotonic = time.monotonic()
+        return super().handle(method, params)
+
+
+class LongTermConsolidationWorker:
+    """Executes forgetting, Volta CUDA0 replay, and LoRA manifest emission in quiet windows."""
+
+    def __init__(self, cfg: GemmaOSConfig, service: _ActivityTrackingService) -> None:
+        self.cfg = cfg
+        self.service = service
+        self.storage_gate = StorageBoundaryGate(cfg)
+        self.cycles_run = 0
+        self.last_summary: Dict[str, Any] = {}
+
+    def maybe_consolidate(self, *, force: bool = False) -> Optional[Dict[str, Any]]:
+        idle_sec = time.monotonic() - self.service.last_activity_monotonic
+        if not force and idle_sec < self.cfg.idle_consolidation_quiet_seconds:
+            return None
+
+        with self.service.arbiter.acquire_gpu_phase("PHASE_IDLE_CONSOLIDATION"):
+            consol = self.service.graph.run_consolidation_cycle(export_jsonl=True)
+            t_status = self.service.graph.plasticity.get_status()
+            replay_res: Dict[str, Any] = {"replayed_triplets": 0, "backend": "none"}
+            if t_status["pending_cuda_triplets"] > 0:
+                replay_res = self.service.graph.plasticity.run_cuda_replay_batch()
+
+            manifest_path = self._maybe_emit_lora_manifest()
+
+        self.cycles_run += 1
+        self.last_summary = {
+            "cycle": self.cycles_run,
+            "timestamp_epoch": time.time(),
+            "idle_seconds": round(idle_sec, 2),
+            "pruned_nodes": consol["pruned_nodes"],
+            "exported_lora_records": consol["exported_lora_records"],
+            "cuda_replay": replay_res,
+            "lora_manifest": manifest_path,
+        }
+        return self.last_summary
+
+    def _maybe_emit_lora_manifest(self) -> Optional[str]:
+        jsonl_path = os.path.join(self.cfg.lora_dataset_export_dir, "consolidated_lessons.jsonl")
+        if not os.path.isfile(jsonl_path):
+            return None
+        with open(jsonl_path, "r", encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip()]
+        if len(lines) < self.cfg.lora_crystallize_threshold:
+            return None
+
+        adapters_dir = os.path.join(self.cfg.data_dir, "adapters")
+        self.storage_gate.assert_allowed_storage_path(adapters_dir, purpose="write LoRA manifest")
+        os.makedirs(adapters_dir, exist_ok=True)
+        batch_version = len(lines) // self.cfg.lora_crystallize_threshold
+        manifest_file = os.path.join(adapters_dir, f"lora_manifest_v{batch_version}.json")
+        if os.path.isfile(manifest_file):
+            return None
+
+        manifest = {
+            "manifest_version": batch_version,
+            "created_at_epoch": time.time(),
+            "lesson_count": len(lines),
+            "dataset_jsonl": jsonl_path,
+            "target_steward_model": self.cfg.steward_model_gguf,
+            "active_scale": self.cfg.lora_active_scale,
+            "precision_rule": "FP16_ONLY_ON_VOLTA_SM72",
+        }
+        with open(manifest_file, "w", encoding="utf-8") as mfh:
+            json.dump(manifest, mfh, indent=2, sort_keys=True)
+        return manifest_file
+
+
+class MasterOrchestrator:
+    """Independent 24/7 GemmaOS supervisor managing models, UNIX socket, and consolidation."""
+
+    def __init__(self, cfg: GemmaOSConfig, *, spawn_models: bool = True) -> None:
+        self.cfg = cfg
+        self.spawn_models = spawn_models
+        self.storage_gate = StorageBoundaryGate(cfg)
+        os.makedirs(cfg.data_dir, exist_ok=True)
+        os.makedirs(cfg.log_dir, exist_ok=True)
+        os.makedirs(cfg.tmp_dir, exist_ok=True)
+        self.storage_gate.assert_allowed_storage_path(cfg.data_dir, purpose="orchestrator data dir")
+
+        self.pid_file = os.path.join(cfg.data_dir, "orchestrator.pid")
+        self.state_file = os.path.join(cfg.data_dir, "orchestrator_state.json")
+
+        self.service = _ActivityTrackingService(cfg)
+        self.socket_daemon = UnixSocketDaemon(cfg, service=self.service)
+        self.consolidator = LongTermConsolidationWorker(cfg, self.service)
+
+        self._stop_event = threading.Event()
+        self._children: Dict[str, Tuple[subprocess.Popen, IO[str]]] = {}
+        self._restarts: Dict[str, int] = {"steward": 0, "executive": 0}
+
+    def _build_runtime_env(self) -> Dict[str, str]:
+        runtime_lib = os.path.join(os.path.dirname(os.path.dirname(self.cfg.llama_server_bin)), "lib")
+        env = dict(os.environ)
+        env["TMPDIR"] = self.cfg.tmp_dir
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        ld_parts = [runtime_lib, "/usr/local/cuda-11.4/lib64", env.get("LD_LIBRARY_PATH", "")]
+        env["LD_LIBRARY_PATH"] = ":".join(p for p in ld_parts if p)
+        return env
+
+    def _spawn_llama_child(self, role: str) -> None:
+        if role == "steward":
+            model = self.cfg.steward_model_gguf
+            host = self.cfg.steward_host
+            port = self.cfg.steward_port
+            ctx = self.cfg.steward_ctx_tokens
+            ngl = self.cfg.steward_gpu_layers
+            kv = self.cfg.steward_kv_cache_type
+        else:
+            model = self.cfg.executive_model_gguf
+            host = self.cfg.executive_host
+            port = self.cfg.executive_port
+            ctx = self.cfg.executive_ctx_tokens
+            ngl = self.cfg.executive_gpu_layers
+            kv = self.cfg.executive_kv_cache_type
+
+        if _http_healthy(host, port):
+            return
+
+        log_path = os.path.join(self.cfg.log_dir, f"{role}_server.log")
+        self.storage_gate.assert_allowed_storage_path(log_path, purpose=f"{role} server log")
+        lf = open(log_path, "a", encoding="utf-8")
+        cmd = [
+            self.cfg.llama_server_bin,
+            "-m",
+            model,
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "-ngl",
+            str(ngl),
+            "-fa",
+            "on",
+            "-ctk",
+            kv,
+            "-ctv",
+            kv,
+            "-c",
+            str(ctx),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            env=self._build_runtime_env(),
+        )
+        self._children[role] = (proc, lf)
+
+    def _check_and_heal_children(self) -> None:
+        if not self.spawn_models:
+            return
+        for role in ("steward", "executive"):
+            entry = self._children.get(role)
+            if entry is None:
+                self._spawn_llama_child(role)
+                continue
+            proc, lf = entry
+            if proc.poll() is not None:
+                lf.close()
+                self._children.pop(role, None)
+                self._restarts[role] += 1
+                self._spawn_llama_child(role)
+
+    def write_state_snapshot(self) -> Dict[str, Any]:
+        state = {
+            "orchestrator_pid": os.getpid(),
+            "updated_at_epoch": time.time(),
+            "socket_path": self.cfg.socket_path,
+            "spawn_models": self.spawn_models,
+            "steward_healthy": _http_healthy(self.cfg.steward_host, self.cfg.steward_port),
+            "executive_healthy": _http_healthy(self.cfg.executive_host, self.cfg.executive_port),
+            "child_pids": {k: v[0].pid for k, v in self._children.items() if v[0].poll() is None},
+            "restarts": dict(self._restarts),
+            "consolidation_cycles": self.consolidator.cycles_run,
+            "last_consolidation": self.consolidator.last_summary,
+        }
+        tmp_state = self.state_file + ".tmp"
+        with open(tmp_state, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2, sort_keys=True)
+        os.replace(tmp_state, self.state_file)
+        return state
+
+    def start(self) -> None:
+        with open(self.pid_file, "w", encoding="utf-8") as pfh:
+            pfh.write(f"{os.getpid()}\n")
+        self.socket_daemon.start_in_background()
+        if self.spawn_models:
+            self._spawn_llama_child("steward")
+            self._spawn_llama_child("executive")
+        self.write_state_snapshot()
+
+    def run_forever(self) -> None:
+        def _handle_sig(_signum: int, _frame: Any) -> None:
+            self._stop_event.set()
+
+        signal.signal(signal.SIGTERM, _handle_sig)
+        signal.signal(signal.SIGINT, _handle_sig)
+
+        self.start()
+        next_health = time.monotonic() + self.cfg.healthcheck_interval_seconds
+        next_consol = time.monotonic() + self.cfg.consolidation_check_interval_seconds
+        poll_quantum = min(
+            1.0,
+            self.cfg.healthcheck_interval_seconds,
+            self.cfg.consolidation_check_interval_seconds,
+        )
+        try:
+            while not self._stop_event.wait(timeout=poll_quantum):
+                now_m = time.monotonic()
+                if now_m >= next_health:
+                    self._check_and_heal_children()
+                    self.write_state_snapshot()
+                    next_health = now_m + self.cfg.healthcheck_interval_seconds
+                if now_m >= next_consol:
+                    self.consolidator.maybe_consolidate()
+                    self.write_state_snapshot()
+                    next_consol = now_m + self.cfg.consolidation_check_interval_seconds
+        finally:
+            self.shutdown()
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        for _, (proc, lf) in list(self._children.items()):
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            lf.close()
+        self._children.clear()
+        self.socket_daemon.shutdown()
+        for fpath in (self.pid_file, self.state_file):
+            if os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
+
+
+def inspect_orchestrator_status(cfg: GemmaOSConfig) -> Dict[str, Any]:
+    pid_file = os.path.join(cfg.data_dir, "orchestrator.pid")
+    state_file = os.path.join(cfg.data_dir, "orchestrator_state.json")
+    pid: Optional[int] = None
+    running = False
+    if os.path.isfile(pid_file):
+        try:
+            with open(pid_file, "r", encoding="utf-8") as fh:
+                pid = int(fh.read().strip())
+            os.kill(pid, 0)
+            running = True
+        except (OSError, ValueError):
+            running = False
+
+    state_data: Dict[str, Any] = {}
+    if os.path.isfile(state_file):
+        try:
+            with open(state_file, "r", encoding="utf-8") as sfh:
+                state_data = json.load(sfh)
+        except (OSError, json.JSONDecodeError):
+            state_data = {}
+
+    return {
+        "running": running,
+        "pid": pid,
+        "steward_healthy": _http_healthy(cfg.steward_host, cfg.steward_port),
+        "executive_healthy": _http_healthy(cfg.executive_host, cfg.executive_port),
+        "socket_exists": os.path.exists(cfg.socket_path),
+        "state": state_data,
+    }
+
+
+def stop_orchestrator(cfg: GemmaOSConfig) -> Dict[str, Any]:
+    info = inspect_orchestrator_status(cfg)
+    pid = info.get("pid")
+    if not info["running"] or not pid:
+        return {"stopped": False, "reason": "Orchestrator not running"}
+    os.kill(int(pid), signal.SIGTERM)
+    deadline = time.monotonic() + cfg.healthcheck_interval_seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(int(pid), 0)
+            time.sleep(0.2)
+        except OSError:
+            return {"stopped": True, "pid": pid}
+    return {"stopped": False, "pid": pid, "reason": "Timeout waiting for SIGTERM"}
+
+
+def launch_detached_orchestrator(cfg: GemmaOSConfig, *, no_models: bool = False) -> Dict[str, Any]:
+    status = inspect_orchestrator_status(cfg)
+    if status["running"]:
+        return {"started": False, "already_running": True, "pid": status["pid"]}
+
+    gate = StorageBoundaryGate(cfg)
+    os.makedirs(cfg.log_dir, exist_ok=True)
+    master_log = os.path.join(cfg.log_dir, "master_orchestrator.log")
+    gate.assert_allowed_storage_path(master_log, purpose="master orchestrator log")
+
+    cmd: List[str] = [sys.executable, "-B", "-m", "gemma_os.cli", "up", "--foreground"]
+    if no_models:
+        cmd.append("--no-models")
+
+    env = dict(os.environ)
+    env["TMPDIR"] = cfg.tmp_dir
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    src_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    env["PYTHONPATH"] = f"{src_dir}:{env.get('PYTHONPATH', '')}".rstrip(":")
+
+    with open(master_log, "a", encoding="utf-8") as lf:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+    return {"started": True, "pid": proc.pid, "log_file": master_log}
