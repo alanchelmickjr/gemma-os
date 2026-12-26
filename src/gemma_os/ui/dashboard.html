@@ -3,25 +3,22 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>GemmaOS // Aether-Volta Mk.IV Space-Edge Steampunk Command Deck</title>
+<title>GemmaOS // Aether-Volta Mk.IV Steampunk Command Deck</title>
 <style>
   :root {
     --void-deep: #06080c;
-    --hull-dark: #0d121a;
-    --panel-bg: #121923;
-    --panel-elev: #17202d;
+    --panel-bg: #111822;
     --brass-bright: #f2cf7e;
     --brass-mid: #c89b3c;
     --brass-dark: #755318;
-    --copper: #c86d44;
     --nixie-amber: #ffae42;
     --nixie-glow: rgba(255, 174, 66, 0.45);
     --plasma-cyan: #38e8ff;
-    --plasma-glow: rgba(56, 232, 255, 0.38);
+    --plasma-glow: rgba(56, 232, 255, 0.35);
     --verdigris: #2ee5a8;
     --crimson: #ff5252;
     --parchment: #e9dfc8;
-    --muted: #93a1b5;
+    --muted: #8fa0b5;
     --font-serif: "Cinzel", "Palatino Linotype", "Book Antiqua", Georgia, serif;
     --font-mono: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
   }
@@ -33,488 +30,391 @@
   }
 
   body {
-    min-height: 100vh;
     background-color: var(--void-deep);
     background-image:
-      radial-gradient(circle at 15% 12%, rgba(56, 232, 255, 0.08) 0%, transparent 36%),
-      radial-gradient(circle at 84% 18%, rgba(200, 155, 60, 0.11) 0%, transparent 40%),
-      radial-gradient(1px 1px at 120px 80px, rgba(255,255,255,0.45), transparent),
-      radial-gradient(1px 1px at 340px 210px, rgba(255,220,160,0.4), transparent),
-      radial-gradient(1.5px 1.5px at 680px 110px, rgba(56,232,255,0.45), transparent),
-      radial-gradient(1px 1px at 960px 290px, rgba(255,255,255,0.35), transparent),
-      linear-gradient(180deg, #06080c 0%, #0b1017 50%, #070a0f 100%);
+      radial-gradient(circle at 14% 10%, rgba(56, 232, 255, 0.08) 0%, transparent 35%),
+      radial-gradient(circle at 86% 15%, rgba(200, 155, 60, 0.11) 0%, transparent 38%),
+      linear-gradient(180deg, #06080c 0%, #0b1017 55%, #070a0f 100%);
     color: var(--parchment);
     font-family: var(--font-mono);
-    font-size: 13px;
-    line-height: 1.45;
-    overflow-x: hidden;
+    font-size: 12px;
+    line-height: 1.38;
   }
 
-  /* Subtle Orbital Brass Coordinate Grid */
   body::before {
     content: "";
     position: fixed;
     inset: 0;
     pointer-events: none;
     background-image:
-      linear-gradient(rgba(200, 155, 60, 0.045) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(200, 155, 60, 0.045) 1px, transparent 1px);
-    background-size: 48px 48px;
+      linear-gradient(rgba(200, 155, 60, 0.04) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(200, 155, 60, 0.04) 1px, transparent 1px);
+    background-size: 40px 40px;
     z-index: 0;
   }
 
+  /* Zero-Scroll 100vh Cockpit on Half-Screen / Desktop (>= 820px) */
   .deck-wrapper {
     position: relative;
     z-index: 1;
-    max-width: 1760px;
+    width: 100%;
+    max-width: 1820px;
     margin: 0 auto;
-    padding: 14px 18px 22px;
+    padding: 6px 8px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 6px;
   }
 
-  /* Riveted Brass Panel Frame */
-  .brass-panel {
-    position: relative;
-    background: linear-gradient(165deg, rgba(23, 32, 45, 0.94) 0%, rgba(13, 18, 26, 0.97) 100%);
-    border: 1.5px solid var(--brass-mid);
-    border-radius: 10px;
-    box-shadow:
-      inset 0 0 0 1px rgba(242, 207, 126, 0.16),
-      inset 0 12px 28px rgba(0, 0, 0, 0.55),
-      0 8px 24px rgba(0, 0, 0, 0.65);
-    padding: 14px;
+  @media (min-width: 820px) {
+    html, body {
+      height: 100vh;
+      overflow: hidden;
+    }
+    .deck-wrapper {
+      height: 100vh;
+      max-height: 100vh;
+      overflow: hidden;
+    }
   }
 
-  .brass-panel::before,
-  .brass-panel::after {
-    content: "";
-    position: absolute;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: radial-gradient(circle at 35% 35%, var(--brass-bright), var(--brass-dark));
-    border: 1px solid #3a2708;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.8);
-    pointer-events: none;
-  }
-  .brass-panel::before { top: 6px; left: 6px; box-shadow: calc(100% - 20px) 0 0 0 transparent; }
-  .brass-panel::after { top: 6px; right: 6px; }
-
-  .panel-plaque {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    border-bottom: 1px solid rgba(200, 155, 60, 0.35);
-    padding-bottom: 8px;
-    margin-bottom: 12px;
-    gap: 8px;
-  }
-
-  .plaque-title {
-    font-family: var(--font-serif);
-    font-size: 13px;
-    font-weight: 700;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    color: var(--brass-bright);
-    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .plaque-sub {
-    font-size: 11px;
-    color: var(--muted);
-    letter-spacing: 0.05em;
-  }
-
-  /* Top Masthead */
+  /* Slim Half-Height Masthead */
   .masthead {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
-    padding: 12px 18px;
-    background:
-      linear-gradient(90deg, rgba(16, 22, 31, 0.98) 0%, rgba(26, 33, 46, 0.95) 50%, rgba(16, 22, 31, 0.98) 100%);
-    border: 2px solid var(--brass-mid);
-    border-radius: 12px;
-    box-shadow:
-      inset 0 0 0 1px rgba(242, 207, 126, 0.25),
-      0 10px 30px rgba(0, 0, 0, 0.7);
+    gap: 8px;
+    padding: 4px 10px;
+    min-height: 34px;
+    flex-shrink: 0;
+    background: linear-gradient(90deg, rgba(15, 21, 30, 0.98), rgba(24, 32, 45, 0.96), rgba(15, 21, 30, 0.98));
+    border: 1.5px solid var(--brass-mid);
+    border-radius: 8px;
+    box-shadow: inset 0 0 0 1px rgba(242, 207, 126, 0.18), 0 4px 14px rgba(0, 0, 0, 0.6);
   }
 
   .brand-cluster {
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 7px;
+    min-width: 0;
   }
 
   .gear-emblem {
-    width: 48px;
-    height: 48px;
+    width: 22px;
+    height: 22px;
     flex-shrink: 0;
   }
 
   .spin-slow {
     transform-origin: 50% 50%;
-    animation: gearRotate 26s linear infinite;
+    animation: gearRotate 24s linear infinite;
   }
   .spin-reverse {
     transform-origin: 50% 50%;
-    animation: gearRotateRev 16s linear infinite;
+    animation: gearRotateRev 14s linear infinite;
   }
+  @keyframes gearRotate { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  @keyframes gearRotateRev { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
 
-  @keyframes gearRotate {
-    from { transform: rotate(0deg); }
-    to { transform: rotate(360deg); }
-  }
-  @keyframes gearRotateRev {
-    from { transform: rotate(360deg); }
-    to { transform: rotate(0deg); }
-  }
-
-  .brand-titles h1 {
+  .brand-title {
     font-family: var(--font-serif);
-    font-size: 19px;
-    letter-spacing: 0.14em;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
     text-transform: uppercase;
-    background: linear-gradient(180deg, #fff1c2 0%, #e1b252 55%, #9c6f1e 100%);
+    white-space: nowrap;
+    background: linear-gradient(180deg, #fff1c2 0%, #e1b252 60%, #9c6f1e 100%);
     -webkit-background-clip: text;
     -webkit-text-fill-color: transparent;
-    filter: drop-shadow(0 2px 4px rgba(0,0,0,0.8));
   }
 
-  .brand-titles .subtitle {
-    font-size: 11px;
+  .brand-host {
+    font-size: 10px;
     color: var(--plasma-cyan);
-    letter-spacing: 0.09em;
-    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .pilot-strip {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
-    gap: 10px;
+    gap: 5px;
+    flex-wrap: wrap;
   }
 
   .pilot-lamp {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    padding: 5px 10px;
-    background: rgba(7, 10, 15, 0.82);
-    border: 1px solid rgba(200, 155, 60, 0.42);
+    gap: 5px;
+    padding: 2px 7px;
+    background: rgba(7, 10, 15, 0.88);
+    border: 1px solid rgba(200, 155, 60, 0.4);
     border-radius: 999px;
-    font-size: 11px;
-    letter-spacing: 0.04em;
+    font-size: 9.8px;
+    white-space: nowrap;
   }
 
   .lamp-jewel {
-    width: 9px;
-    height: 9px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     background: #5c6675;
-    box-shadow: inset 0 1px 2px rgba(255,255,255,0.4);
-    transition: all 0.3s ease;
   }
-  .lamp-jewel.online {
-    background: var(--verdigris);
-    box-shadow: 0 0 10px var(--verdigris), inset 0 1px 2px #fff;
-  }
-  .lamp-jewel.amber {
-    background: var(--nixie-amber);
-    box-shadow: 0 0 10px var(--nixie-amber), inset 0 1px 2px #fff;
-  }
-  .lamp-jewel.cyan {
-    background: var(--plasma-cyan);
-    box-shadow: 0 0 10px var(--plasma-cyan), inset 0 1px 2px #fff;
-  }
+  .lamp-jewel.online { background: var(--verdigris); box-shadow: 0 0 7px var(--verdigris); }
+  .lamp-jewel.amber { background: var(--nixie-amber); box-shadow: 0 0 7px var(--nixie-amber); }
+  .lamp-jewel.cyan { background: var(--plasma-cyan); box-shadow: 0 0 7px var(--plasma-cyan); }
 
   .bridge-controls {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 5px;
+    flex-wrap: wrap;
   }
 
   .brass-btn {
     cursor: pointer;
     font-family: var(--font-serif);
-    font-size: 11px;
+    font-size: 9.8px;
     font-weight: 700;
-    letter-spacing: 0.09em;
+    letter-spacing: 0.07em;
     text-transform: uppercase;
     color: #1b1204;
-    background: linear-gradient(180deg, #f5d68a 0%, #c89b3c 55%, #8c641c 100%);
+    background: linear-gradient(180deg, #f5d68a 0%, #c89b3c 58%, #8c641c 100%);
     border: 1px solid #fbe5ad;
-    border-radius: 6px;
-    padding: 6px 11px;
-    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.5);
-    transition: transform 0.12s ease, filter 0.15s ease;
+    border-radius: 5px;
+    padding: 3px 8px;
+    white-space: nowrap;
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.5);
   }
   .brass-btn:hover { filter: brightness(1.1); }
-  .brass-btn:active { transform: translateY(1px); }
-
   .brass-btn.ghost {
     color: var(--brass-bright);
-    background: linear-gradient(180deg, rgba(40, 50, 66, 0.9) 0%, rgba(18, 25, 36, 0.95) 100%);
+    background: linear-gradient(180deg, rgba(36, 46, 62, 0.92), rgba(16, 22, 32, 0.96));
     border: 1px solid var(--brass-mid);
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
   }
   .brass-btn.ghost.active {
-    color: #061318;
-    background: linear-gradient(180deg, #74f2ff 0%, #24b8d1 100%);
+    color: #051318;
+    background: linear-gradient(180deg, #74f2ff, #24b8d1);
     border-color: #b7f9ff;
-    box-shadow: 0 0 12px var(--plasma-glow);
   }
 
-  /* 3-Column Command Deck Grid */
-  .command-grid {
+  @media (max-width: 819px) {
+    .masthead {
+      flex-direction: column;
+      align-items: flex-start;
+      padding: 7px 10px;
+      gap: 6px;
+    }
+  }
+
+  /* Riveted Brass Panel */
+  .brass-panel {
+    position: relative;
+    background: linear-gradient(165deg, rgba(21, 30, 42, 0.95) 0%, rgba(12, 17, 25, 0.98) 100%);
+    border: 1.2px solid var(--brass-mid);
+    border-radius: 8px;
+    box-shadow:
+      inset 0 0 0 1px rgba(242, 207, 126, 0.13),
+      inset 0 8px 20px rgba(0, 0, 0, 0.5),
+      0 4px 14px rgba(0, 0, 0, 0.55);
+    padding: 8px;
+  }
+
+  /* HALF-SIZE 6-DIAL TOP INSTRUMENT BINNACLE */
+  .gauge-binnacle {
     display: grid;
-    grid-template-columns: 390px minmax(440px, 1fr) 430px;
-    gap: 14px;
-    align-items: start;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 6px;
+    flex-shrink: 0;
   }
 
-  @media (max-width: 1380px) {
-    .command-grid {
-      grid-template-columns: 1fr 1fr;
-    }
-    .chat-column {
-      grid-column: 1 / -1;
-      order: -1;
+  @media (max-width: 819px) {
+    .gauge-binnacle {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
     }
   }
-  @media (max-width: 860px) {
-    .command-grid {
-      grid-template-columns: 1fr;
+  @media (max-width: 420px) {
+    .gauge-binnacle {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
-  }
-
-  .column-stack {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
-
-  /* 2x2 Analog Gauge Cluster */
-  .dial-grid {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 10px;
   }
 
   .dial-card {
-    background: radial-gradient(circle at 50% 42%, #1b2534 0%, #0c1118 85%);
-    border: 1px solid rgba(200, 155, 60, 0.45);
-    border-radius: 9px;
-    padding: 8px 8px 10px;
+    background: radial-gradient(circle at 50% 45%, #1a2433 0%, #0b1017 88%);
+    border: 1px solid rgba(200, 155, 60, 0.48);
+    border-radius: 7px;
+    padding: 4px 5px 5px;
     display: flex;
     flex-direction: column;
     align-items: center;
-    box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.75);
+    box-shadow: inset 0 2px 7px rgba(0, 0, 0, 0.75);
   }
 
   .dial-label {
     font-family: var(--font-serif);
-    font-size: 10.5px;
-    letter-spacing: 0.1em;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
     color: var(--brass-bright);
     text-transform: uppercase;
-    margin-bottom: 2px;
-    text-align: center;
+    white-space: nowrap;
   }
 
+  /* Half-size SVG Chronometer (78 x 58 px instead of 152 x 122 px) */
   .dial-svg {
-    width: 152px;
-    height: 122px;
+    width: 78px;
+    height: 58px;
     overflow: visible;
   }
 
   .dial-needle {
-    transition: transform 0.65s cubic-bezier(0.22, 1.15, 0.36, 1);
+    transition: transform 0.55s cubic-bezier(0.22, 1.12, 0.36, 1);
     transform-origin: 80px 76px;
   }
 
   .dial-arc-active {
-    transition: stroke-dashoffset 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: stroke-dashoffset 0.55s cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  .nixie-box {
-    background: #07090d;
-    border: 1px solid rgba(200, 155, 60, 0.5);
-    border-radius: 5px;
-    padding: 2px 8px;
-    font-family: var(--font-mono);
-    font-size: 13px;
+  .dial-readout-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: center;
+    gap: 5px;
+    margin-top: -2px;
+    width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .nixie-mini {
+    font-size: 11px;
     font-weight: 700;
     color: var(--nixie-amber);
-    text-shadow: 0 0 9px var(--nixie-glow);
-    letter-spacing: 0.05em;
-    margin-top: -4px;
+    text-shadow: 0 0 7px var(--nixie-glow);
   }
 
   .dial-submeta {
-    margin-top: 4px;
-    font-size: 10.5px;
+    font-size: 9.2px;
     color: var(--muted);
-    text-align: center;
-  }
-
-  /* Sight-Glass Tube Meters */
-  .tube-list {
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-    margin-top: 10px;
-  }
-
-  .tube-row {
-    display: grid;
-    grid-template-columns: 132px 1fr 44px;
-    align-items: center;
-    gap: 8px;
-    font-size: 11px;
-  }
-
-  .tube-track {
-    height: 9px;
-    background: #070a0f;
-    border: 1px solid rgba(200, 155, 60, 0.42);
-    border-radius: 999px;
     overflow: hidden;
-    box-shadow: inset 0 1px 4px rgba(0,0,0,0.9);
+    text-overflow: ellipsis;
   }
 
-  .tube-fill {
-    height: 100%;
-    border-radius: 999px;
-    transition: width 0.5s ease;
-    background: linear-gradient(90deg, var(--brass-dark), var(--nixie-amber));
-    box-shadow: 0 0 8px var(--nixie-glow);
-  }
-  .tube-fill.cyan {
-    background: linear-gradient(90deg, #0f6880, var(--plasma-cyan));
-    box-shadow: 0 0 8px var(--plasma-glow);
-  }
-  .tube-fill.emerald {
-    background: linear-gradient(90deg, #0e6b4f, var(--verdigris));
-    box-shadow: 0 0 8px rgba(46, 229, 168, 0.4);
-  }
-
-  /* Nixie Stat Grid */
-  .nixie-stat-grid {
+  /* MAIN 2-COLUMN SPLIT WORKSPACE (Fills remaining 100vh without outer scroll) */
+  .workspace-split {
+    flex: 1;
+    min-height: 0;
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 8px;
-    margin-top: 10px;
+    grid-template-columns: minmax(0, 1.24fr) minmax(275px, 0.96fr);
+    gap: 6px;
   }
 
-  .nixie-tile {
-    background: rgba(6, 9, 14, 0.88);
-    border: 1px solid rgba(200, 155, 60, 0.35);
-    border-radius: 7px;
-    padding: 6px 8px;
-    text-align: center;
+  @media (max-width: 819px) {
+    .workspace-split {
+      grid-template-columns: 1fr;
+    }
   }
 
-  .nixie-tile .val {
-    font-size: 15px;
+  .panel-plaque {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid rgba(200, 155, 60, 0.32);
+    padding-bottom: 5px;
+    margin-bottom: 6px;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .plaque-title {
+    font-family: var(--font-serif);
+    font-size: 11px;
     font-weight: 700;
-    color: var(--nixie-amber);
-    text-shadow: 0 0 10px var(--nixie-glow);
-  }
-  .nixie-tile .val.cyan {
-    color: var(--plasma-cyan);
-    text-shadow: 0 0 10px var(--plasma-glow);
-  }
-  .nixie-tile .lbl {
-    font-size: 9.5px;
+    letter-spacing: 0.1em;
     text-transform: uppercase;
-    letter-spacing: 0.07em;
-    color: var(--muted);
-    margin-top: 2px;
+    color: var(--brass-bright);
+    white-space: nowrap;
   }
 
-  /* Centerpiece Teletype Chat Console */
+  /* LEFT WORKSPACE: CHAT TELETYPE CONSOLE */
   .chat-panel {
     display: flex;
     flex-direction: column;
-    height: 785px;
+    height: 100%;
+    min-height: 0;
+  }
+
+  @media (max-width: 819px) {
+    .chat-panel {
+      height: 430px;
+    }
   }
 
   .powerconf-ring-badge {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    padding: 3px 10px;
+    gap: 5px;
+    padding: 1px 8px;
     border-radius: 999px;
-    border: 1px solid rgba(56, 232, 255, 0.45);
+    border: 1px solid rgba(56, 232, 255, 0.42);
     background: rgba(8, 17, 26, 0.9);
-    font-size: 10.5px;
+    font-size: 9.5px;
     color: var(--plasma-cyan);
   }
 
   .ring-halo {
-    width: 11px;
-    height: 11px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
     border: 2px solid var(--plasma-cyan);
-    box-shadow: 0 0 8px var(--plasma-cyan);
+    box-shadow: 0 0 6px var(--plasma-cyan);
   }
   .ring-halo.thinking {
     border-color: var(--nixie-amber);
-    box-shadow: 0 0 10px var(--nixie-amber);
-    animation: pulseHalo 0.8s ease-in-out infinite alternate;
+    box-shadow: 0 0 8px var(--nixie-amber);
+    animation: pulseHalo 0.75s ease-in-out infinite alternate;
   }
-  @keyframes pulseHalo {
-    from { transform: scale(0.85); opacity: 0.65; }
-    to { transform: scale(1.2); opacity: 1; }
-  }
+  @keyframes pulseHalo { from { transform: scale(0.85); opacity: 0.65; } to { transform: scale(1.2); opacity: 1; } }
 
   .plasticity-banner {
     display: none;
     align-items: center;
     justify-content: space-between;
-    padding: 7px 12px;
-    margin-bottom: 10px;
-    border-radius: 7px;
+    padding: 4px 8px;
+    margin-bottom: 5px;
+    border-radius: 5px;
     background: linear-gradient(90deg, rgba(200, 109, 68, 0.25), rgba(255, 174, 66, 0.22));
     border: 1px solid var(--nixie-amber);
     color: #ffe3b3;
-    font-size: 11.5px;
+    font-size: 10.5px;
+    flex-shrink: 0;
   }
-  .plasticity-banner.visible {
-    display: flex;
-  }
+  .plasticity-banner.visible { display: flex; }
 
   .teletype-log {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
-    padding: 10px;
-    background:
-      radial-gradient(circle at 50% 0%, rgba(200, 155, 60, 0.05), transparent 60%),
-      #080c12;
-    border: 1px solid rgba(200, 155, 60, 0.38);
-    border-radius: 8px;
+    padding: 8px;
+    background: #070b10;
+    border: 1px solid rgba(200, 155, 60, 0.34);
+    border-radius: 6px;
     display: flex;
     flex-direction: column;
-    gap: 11px;
-    box-shadow: inset 0 4px 18px rgba(0, 0, 0, 0.85);
+    gap: 8px;
+    box-shadow: inset 0 3px 12px rgba(0, 0, 0, 0.85);
   }
 
   .msg-card {
-    padding: 10px 12px;
-    border-radius: 8px;
-    border: 1px solid rgba(200, 155, 60, 0.32);
+    padding: 7px 9px;
+    border-radius: 6px;
+    border: 1px solid rgba(200, 155, 60, 0.3);
     background: rgba(18, 25, 36, 0.92);
-    max-width: 92%;
+    max-width: 94%;
   }
   .msg-card.operator {
     align-self: flex-end;
@@ -524,91 +424,67 @@
   .msg-card.gemma {
     align-self: flex-start;
     background: linear-gradient(155deg, rgba(14, 27, 38, 0.95), rgba(10, 17, 25, 0.97));
-    border-color: rgba(56, 232, 255, 0.42);
+    border-color: rgba(56, 232, 255, 0.4);
   }
 
   .msg-header {
     display: flex;
-    align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    font-size: 10px;
-    letter-spacing: 0.08em;
+    gap: 8px;
+    font-size: 9.2px;
+    letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--brass-bright);
-    margin-bottom: 5px;
-    border-bottom: 1px dashed rgba(200, 155, 60, 0.22);
-    padding-bottom: 3px;
+    margin-bottom: 3px;
+    border-bottom: 1px dashed rgba(200, 155, 60, 0.2);
+    padding-bottom: 2px;
   }
-  .msg-card.gemma .msg-header {
-    color: var(--plasma-cyan);
-  }
+  .msg-card.gemma .msg-header { color: var(--plasma-cyan); }
 
   .msg-body {
     white-space: pre-wrap;
     word-break: break-word;
-    color: var(--parchment);
-    font-size: 12.8px;
-    line-height: 1.52;
+    font-size: 11.8px;
+    line-height: 1.45;
   }
 
   .quick-telegraph-bar {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 9px;
+    gap: 4px;
+    margin-top: 5px;
+    flex-shrink: 0;
   }
 
   .chip-btn {
     cursor: pointer;
-    background: rgba(14, 20, 29, 0.9);
-    border: 1px solid rgba(200, 155, 60, 0.4);
+    background: rgba(14, 20, 29, 0.92);
+    border: 1px solid rgba(200, 155, 60, 0.38);
     color: var(--brass-bright);
-    border-radius: 5px;
-    padding: 3px 8px;
+    border-radius: 4px;
+    padding: 2px 6px;
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: 9.8px;
   }
-  .chip-btn:hover {
+  .chip-btn:hover, .chip-btn.active {
     border-color: var(--plasma-cyan);
     color: var(--plasma-cyan);
+    background: rgba(16, 36, 48, 0.95);
   }
 
   .composer-row {
     display: flex;
-    gap: 8px;
-    margin-top: 9px;
+    gap: 6px;
+    margin-top: 5px;
+    flex-shrink: 0;
   }
 
   .teletype-input {
     flex: 1;
     resize: none;
-    height: 54px;
+    height: 38px;
     background: #070a0f;
-    border: 1.5px solid var(--brass-mid);
-    border-radius: 7px;
-    color: var(--parchment);
-    font-family: var(--font-mono);
-    font-size: 13px;
-    padding: 9px 11px;
-    outline: none;
-  }
-  .teletype-input:focus {
-    border-color: var(--plasma-cyan);
-    box-shadow: 0 0 10px rgba(56, 232, 255, 0.25);
-  }
-
-  /* Memory & Retrieval Cards */
-  .probe-bar {
-    display: flex;
-    gap: 6px;
-    margin-bottom: 9px;
-  }
-
-  .brass-field {
-    flex: 1;
-    background: #070a0f;
-    border: 1px solid rgba(200, 155, 60, 0.5);
+    border: 1.2px solid var(--brass-mid);
     border-radius: 6px;
     color: var(--parchment);
     font-family: var(--font-mono);
@@ -616,321 +492,382 @@
     padding: 6px 9px;
     outline: none;
   }
-  .brass-field:focus {
+  .teletype-input:focus {
     border-color: var(--plasma-cyan);
   }
 
-  .memory-scroll {
-    max-height: 225px;
+  /* RIGHT WORKSPACE: UPPER (MEMORIES / VAULT) + LOWER (LIVE LOGS) */
+  .right-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .sub-deck {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  @media (max-width: 819px) {
+    .sub-deck {
+      min-height: 240px;
+      max-height: 320px;
+    }
+  }
+
+  .tab-pills {
+    display: flex;
+    gap: 4px;
+  }
+
+  .tab-pane {
+    display: none;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+  }
+  .tab-pane.active {
+    display: flex;
+  }
+
+  .mini-stats-strip {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+    margin-bottom: 5px;
+    flex-shrink: 0;
+  }
+
+  .mini-stat {
+    background: rgba(6, 9, 14, 0.9);
+    border: 1px solid rgba(200, 155, 60, 0.3);
+    border-radius: 5px;
+    padding: 3px 4px;
+    text-align: center;
+  }
+  .mini-stat .v {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--nixie-amber);
+  }
+  .mini-stat .v.cyan { color: var(--plasma-cyan); }
+  .mini-stat .l {
+    font-size: 8.5px;
+    color: var(--muted);
+    text-transform: uppercase;
+  }
+
+  .probe-bar {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 5px;
+    flex-shrink: 0;
+  }
+
+  .brass-field {
+    flex: 1;
+    min-width: 0;
+    background: #070a0f;
+    border: 1px solid rgba(200, 155, 60, 0.45);
+    border-radius: 5px;
+    color: var(--parchment);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 4px 7px;
+    outline: none;
+  }
+  .brass-field:focus { border-color: var(--plasma-cyan); }
+
+  .scroll-pane {
+    flex: 1;
+    min-height: 0;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 5px;
     padding-right: 2px;
   }
 
   .mem-item {
-    background: rgba(8, 12, 18, 0.9);
-    border: 1px solid rgba(200, 155, 60, 0.32);
+    background: rgba(7, 11, 16, 0.92);
+    border: 1px solid rgba(200, 155, 60, 0.28);
     border-left: 3px solid var(--brass-mid);
-    border-radius: 6px;
-    padding: 7px 9px;
-    font-size: 11.5px;
+    border-radius: 5px;
+    padding: 5px 7px;
+    font-size: 10.8px;
   }
-  .mem-item.locked {
-    border-left-color: var(--verdigris);
-  }
-  .mem-item.vault-ptr {
-    border-left-color: var(--nixie-amber);
-  }
+  .mem-item.locked { border-left-color: var(--verdigris); }
+  .mem-item.vault-ptr { border-left-color: var(--nixie-amber); }
 
   .mem-meta {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    font-size: 10px;
+    font-size: 9.3px;
     color: var(--muted);
-    margin-bottom: 3px;
+    margin-bottom: 2px;
+    gap: 4px;
   }
 
   .badge {
     display: inline-block;
-    padding: 1px 6px;
-    border-radius: 4px;
-    font-size: 9.5px;
+    padding: 0 5px;
+    border-radius: 3px;
+    font-size: 8.8px;
     font-weight: 700;
-    letter-spacing: 0.05em;
     background: rgba(200, 155, 60, 0.18);
     color: var(--brass-bright);
-    border: 1px solid rgba(200, 155, 60, 0.4);
+    border: 1px solid rgba(200, 155, 60, 0.38);
+    white-space: nowrap;
   }
   .badge.cyan {
-    background: rgba(56, 232, 255, 0.14);
+    background: rgba(56, 232, 255, 0.13);
     color: var(--plasma-cyan);
-    border-color: rgba(56, 232, 255, 0.4);
+    border-color: rgba(56, 232, 255, 0.38);
   }
   .badge.emerald {
-    background: rgba(46, 229, 168, 0.14);
+    background: rgba(46, 229, 168, 0.13);
     color: var(--verdigris);
-    border-color: rgba(46, 229, 168, 0.4);
+    border-color: rgba(46, 229, 168, 0.38);
   }
 
-  /* Vault Lockbox */
-  .vault-keys-list {
-    display: flex;
-    flex-direction: column;
+  /* Priority Tube Rows inside Priorities/Vault */
+  .tube-row {
+    display: grid;
+    grid-template-columns: 118px 1fr 28px;
+    align-items: center;
     gap: 6px;
-    margin: 8px 0;
-    max-height: 120px;
+    font-size: 10px;
+    margin-bottom: 4px;
+  }
+  .tube-track {
+    height: 7px;
+    background: #070a0f;
+    border: 1px solid rgba(200, 155, 60, 0.4);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .tube-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.45s ease;
+    background: linear-gradient(90deg, var(--brass-dark), var(--nixie-amber));
+  }
+  .tube-fill.cyan { background: linear-gradient(90deg, #0f6880, var(--plasma-cyan)); }
+  .tube-fill.emerald { background: linear-gradient(90deg, #0e6b4f, var(--verdigris)); }
+
+  /* Live System & Model Logs Terminal Box */
+  .logs-terminal {
+    flex: 1;
+    min-height: 0;
     overflow-y: auto;
+    background: #05080c;
+    border: 1px solid rgba(200, 155, 60, 0.34);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-family: var(--font-mono);
+    font-size: 10.2px;
+    line-height: 1.4;
+    color: #c8d6e6;
+    white-space: pre-wrap;
+    word-break: break-all;
+    box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.9);
   }
 
-  .vault-seal-drawer {
-    margin-top: 8px;
-    padding-top: 8px;
-    border-top: 1px dashed rgba(200, 155, 60, 0.35);
-    display: none;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .vault-seal-drawer.open {
-    display: flex;
-  }
-
-  .toast-line {
-    font-size: 11px;
-    color: var(--verdigris);
-    min-height: 16px;
-  }
+  .log-line { margin-bottom: 2px; }
+  .log-orch { color: var(--nixie-amber); }
+  .log-steward { color: var(--verdigris); }
+  .log-exec { color: var(--plasma-cyan); }
 </style>
 </head>
 <body>
 <div class="deck-wrapper">
 
-  <!-- TOP BRIDGE MASTHEAD -->
+  <!-- SLIM HALF-HEIGHT MASTHEAD (Single bar on >=820px, stacks cleanly on mobile) -->
   <header class="masthead">
     <div class="brand-cluster">
-      <!-- Animated SVG Planetary Brass Astrolabe Gear -->
       <svg class="gear-emblem" viewBox="0 0 64 64" aria-hidden="true">
-        <defs>
-          <linearGradient id="brassGrad" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stop-color="#f6da92"/>
-            <stop offset="50%" stop-color="#c89b3c"/>
-            <stop offset="100%" stop-color="#6e4d13"/>
-          </linearGradient>
-        </defs>
         <g class="spin-slow">
-          <circle cx="32" cy="32" r="24" fill="none" stroke="url(#brassGrad)" stroke-width="4" stroke-dasharray="6 4"/>
-          <circle cx="32" cy="32" r="18" fill="none" stroke="url(#brassGrad)" stroke-width="2"/>
-          <line x1="32" y1="6" x2="32" y2="58" stroke="#c89b3c" stroke-width="1.4"/>
-          <line x1="6" y1="32" x2="58" y2="32" stroke="#c89b3c" stroke-width="1.4"/>
+          <circle cx="32" cy="32" r="24" fill="none" stroke="#c89b3c" stroke-width="5" stroke-dasharray="7 4"/>
+          <circle cx="32" cy="32" r="17" fill="none" stroke="#f2cf7e" stroke-width="2"/>
         </g>
         <g class="spin-reverse">
-          <circle cx="32" cy="32" r="10" fill="#0c131c" stroke="#38e8ff" stroke-width="2" stroke-dasharray="5 3"/>
+          <circle cx="32" cy="32" r="9" fill="#0c131c" stroke="#38e8ff" stroke-width="2.5" stroke-dasharray="5 3"/>
         </g>
-        <circle cx="32" cy="32" r="4" fill="#ffae42"/>
+        <circle cx="32" cy="32" r="3.5" fill="#ffae42"/>
       </svg>
-      <div class="brand-titles">
-        <h1>GemmaOS // Aether-Volta Mk.IV</h1>
-        <div class="subtitle" id="platformSubtitle">Jetson AGX Xavier (sm_72 Volta) &bull; Cooperative Dual-Gemma-4 Bridge</div>
-      </div>
+      <span class="brand-title">GemmaOS // Aether-Volta Mk.IV</span>
+      <span class="brand-host" id="platformSubtitle">Volta sm_72 Engine Room</span>
     </div>
 
     <div class="pilot-strip">
-      <div class="pilot-lamp" title="Navigator &amp; Rule-Steward (Gemma-4-E4B-it)">
-        <span class="lamp-jewel" id="lampSteward"></span>
-        <span>STEWARD E4B <strong id="lblStewardPort">:8091</strong></span>
+      <div class="pilot-lamp" title="Navigator &amp; Rule-Steward (Gemma-4-E4B-it :8091)">
+        <span class="lamp-jewel" id="lampSteward"></span><span>E4B:8091</span>
       </div>
-      <div class="pilot-lamp" title="Executive ML &amp; Code Brain (Gemma-4-26B-A4B-it MoE)">
-        <span class="lamp-jewel" id="lampExec"></span>
-        <span>EXECUTIVE 26B-A4B <strong id="lblExecPort">:8090</strong></span>
+      <div class="pilot-lamp" title="Executive ML &amp; Code Brain (Gemma-4-26B-A4B-it :8090)">
+        <span class="lamp-jewel" id="lampExec"></span><span>26B:8090</span>
       </div>
-      <div class="pilot-lamp" title="Anker PowerConf Hardware-AEC &amp; USB HID LEDs">
-        <span class="lamp-jewel" id="lampPowerConf"></span>
-        <span id="lblPowerConf">POWERCONF AEC</span>
+      <div class="pilot-lamp" title="Anker PowerConf Full-Duplex AEC &amp; HID LEDs">
+        <span class="lamp-jewel" id="lampPowerConf"></span><span id="lblPowerConf">AEC+LED</span>
       </div>
-      <div class="pilot-lamp" title="AES-256-GCM SSD Secret Vault">
-        <span class="lamp-jewel online" id="lampVault"></span>
-        <span id="lblVaultLamp">VAULT AES-256-GCM</span>
+      <div class="pilot-lamp" title="AES-256-GCM Encrypted SSD Vault">
+        <span class="lamp-jewel online" id="lampVault"></span><span id="lblVaultLamp">VAULT 0600</span>
       </div>
     </div>
 
     <div class="bridge-controls">
-      <button class="brass-btn ghost" id="btnThinking" onclick="toggleThinking()">THINKING: OFF</button>
+      <button class="brass-btn ghost" id="btnThinking" onclick="toggleThinking()">THINK: OFF</button>
       <button class="brass-btn ghost" onclick="triggerOrchestrator('consolidate')">CONSOLIDATE</button>
-      <button class="brass-btn ghost" onclick="triggerOrchestrator('cuda_replay')">CUDA0 REPLAY</button>
-      <button class="brass-btn" id="btnIgnite" onclick="triggerOrchestrator('up')">IGNITE ENGINES</button>
+      <button class="brass-btn ghost" onclick="triggerOrchestrator('cuda_replay')">REPLAY</button>
+      <button class="brass-btn" id="btnIgnite" onclick="triggerOrchestrator('up')">ENGINES</button>
     </div>
   </header>
 
-  <!-- MAIN 3-WING COMMAND DECK -->
-  <main class="command-grid">
+  <!-- HALF-SIZE 6-DIAL TOP INSTRUMENT BINNACLE (Volta sm_72 Engine Room + Memory & Retrievals) -->
+  <section class="gauge-binnacle" aria-label="Volta sm_72 Engine Room and Memory Gauges">
+    <div class="dial-card">
+      <div class="dial-label">Volta GPU</div>
+      <svg class="dial-svg" viewBox="0 0 160 118" id="svgGpu"></svg>
+      <div class="dial-readout-row">
+        <span class="nixie-mini" id="valGpu">0.0%</span>
+        <span class="dial-submeta" id="subGpu">--&deg;C</span>
+      </div>
+    </div>
 
-    <!-- LEFT WING: VOLTA SM_72 HARDWARE ENGINE ROOM -->
-    <section class="column-stack">
-      <div class="brass-panel">
-        <div class="panel-plaque">
-          <div class="plaque-title">&#9881; Volta sm_72 Engine Room</div>
-          <div class="plaque-sub" id="lblHostClock">LIVE SYSFS</div>
-        </div>
+    <div class="dial-card">
+      <div class="dial-label">Carmel CPU</div>
+      <svg class="dial-svg" viewBox="0 0 160 118" id="svgCpu"></svg>
+      <div class="dial-readout-row">
+        <span class="nixie-mini" id="valCpu">0.0%</span>
+        <span class="dial-submeta" id="subCpu">--&deg;C</span>
+      </div>
+    </div>
 
-        <div class="dial-grid">
-          <!-- Gauge 1: Volta GPU Load -->
-          <div class="dial-card">
-            <div class="dial-label">Volta GPU Load</div>
-            <svg class="dial-svg" viewBox="0 0 160 126" id="svgGpu"></svg>
-            <div class="nixie-box" id="valGpu">0.0%</div>
-            <div class="dial-submeta" id="subGpu">Die: --.-&deg;C &bull; CUDA0</div>
-          </div>
+    <div class="dial-card">
+      <div class="dial-label">64G Unified</div>
+      <svg class="dial-svg" viewBox="0 0 160 118" id="svgRam"></svg>
+      <div class="dial-readout-row">
+        <span class="nixie-mini" id="valRam">0%</span>
+        <span class="dial-submeta" id="subRam">--/--G</span>
+      </div>
+    </div>
 
-          <!-- Gauge 2: Carmel 8-Core CPU -->
-          <div class="dial-card">
-            <div class="dial-label">Carmel 8-Core CPU</div>
-            <svg class="dial-svg" viewBox="0 0 160 126" id="svgCpu"></svg>
-            <div class="nixie-box" id="valCpu">0.0%</div>
-            <div class="dial-submeta" id="subCpu">CPU: --.-&deg;C &bull; Board: --.-&deg;C</div>
-          </div>
+    <div class="dial-card">
+      <div class="dial-label">NVMe / SSD</div>
+      <svg class="dial-svg" viewBox="0 0 160 118" id="svgSsd"></svg>
+      <div class="dial-readout-row">
+        <span class="nixie-mini" id="valSsd">0%</span>
+        <span class="dial-submeta" id="subSsd">--G Free</span>
+      </div>
+    </div>
 
-          <!-- Gauge 3: 64 GB Unified RAM -->
-          <div class="dial-card">
-            <div class="dial-label">Unified LPDDR4x</div>
-            <svg class="dial-svg" viewBox="0 0 160 126" id="svgRam"></svg>
-            <div class="nixie-box" id="valRam">0.0%</div>
-            <div class="dial-submeta" id="subRam">-- / -- GiB</div>
-          </div>
+    <div class="dial-card">
+      <div class="dial-label">Salience</div>
+      <svg class="dial-svg" viewBox="0 0 160 118" id="svgSalience"></svg>
+      <div class="dial-readout-row">
+        <span class="nixie-mini" id="valSalience">0.00</span>
+        <span class="dial-submeta" id="subSalience">0 Act</span>
+      </div>
+    </div>
 
-          <!-- Gauge 4: Verified SSD Hull -->
-          <div class="dial-card">
-            <div class="dial-label">Verified NVMe/SSD</div>
-            <svg class="dial-svg" viewBox="0 0 160 126" id="svgSsd"></svg>
-            <div class="nixie-box" id="valSsd">0.0%</div>
-            <div class="dial-submeta" id="subSsd">-- GiB Free</div>
-          </div>
-        </div>
+    <div class="dial-card">
+      <div class="dial-label">Retrievals</div>
+      <svg class="dial-svg" viewBox="0 0 160 118" id="svgRetrieval"></svg>
+      <div class="dial-readout-row">
+        <span class="nixie-mini" id="valRetrieval">0 Hits</span>
+        <span class="dial-submeta" id="subRetrieval">0 Fr</span>
+      </div>
+    </div>
+  </section>
 
-        <!-- Thermal & Storage Sight-Glasses -->
-        <div class="tube-list">
-          <div class="tube-row">
-            <span>GPU Thermal Headroom</span>
-            <div class="tube-track"><div class="tube-fill cyan" id="barGpuTemp" style="width:0%"></div></div>
-            <span id="txtGpuTemp">--&deg;C</span>
-          </div>
-          <div class="tube-row">
-            <span>Unified RAM Headroom</span>
-            <div class="tube-track"><div class="tube-fill emerald" id="barRamFree" style="width:0%"></div></div>
-            <span id="txtRamFree">--G</span>
-          </div>
-          <div class="tube-row">
-            <span>SSD Scratch Capacity</span>
-            <div class="tube-track"><div class="tube-fill" id="barSsdFree" style="width:0%"></div></div>
-            <span id="txtSsdFree">--G</span>
-          </div>
+  <!-- ZERO-SCROLL 2-COLUMN SPLIT WORKSPACE -->
+  <main class="workspace-split">
+
+    <!-- LEFT: AETHER-TELETYPE ARCHITECT CONSOLE -->
+    <section class="brass-panel chat-panel">
+      <div class="panel-plaque">
+        <div class="plaque-title">&#9998; Aether-Teletype Architect Console</div>
+        <div class="powerconf-ring-badge">
+          <span class="ring-halo" id="chatRingHalo"></span>
+          <span id="chatStateLabel">LISTENING</span>
         </div>
       </div>
 
-      <!-- AETHERIC CRYPTO-VAULT BRASS LOCKBOX -->
-      <div class="brass-panel">
-        <div class="panel-plaque">
-          <div class="plaque-title">&#128274; Aetheric Crypto-Vault</div>
-          <span class="badge emerald" id="badgeVaultMode">AES-256-GCM 0600</span>
-        </div>
-        <div class="plaque-sub" style="margin-bottom:6px;">
-          Sensitive memories &amp; passwords stay encrypted on SSD; GemmaOS recalls only immortal <code>VAULT_REF:*</code> capability pointers.
-        </div>
+      <div class="plasticity-banner" id="plasticityBanner">
+        <span id="plasticityBannerText">&#9889; REAL-TIME PLASTICITY APPLIED</span>
+        <button class="chip-btn" onclick="document.getElementById('plasticityBanner').classList.remove('visible')">&times;</button>
+      </div>
 
-        <div class="vault-keys-list" id="vaultKeysList"></div>
-
-        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:6px;">
-          <button class="brass-btn ghost" onclick="toggleVaultDrawer()">+ SEAL SENSITIVE MEMORY / PASSWORD</button>
-          <span class="toast-line" id="vaultToast"></span>
-        </div>
-
-        <div class="vault-seal-drawer" id="vaultDrawer">
-          <input class="brass-field" id="inVaultKey" placeholder="Capability key (e.g. github_pat or lab_ssh_pass)" autocomplete="off" />
-          <input class="brass-field" id="inVaultSecret" type="password" placeholder="Secret / password (encrypted via EVP_aes_256_gcm)" autocomplete="new-password" />
-          <input class="brass-field" id="inVaultDesc" placeholder="Purpose note stored on CRITICAL_LOCKED VAULT_REF pointer" autocomplete="off" />
-          <button class="brass-btn" onclick="sealVaultSecret()">SEAL INTO 0600 SSD VAULT</button>
+      <div class="teletype-log" id="chatLog">
+        <div class="msg-card gemma">
+          <div class="msg-header">
+            <span>GEMMA-OS // DUAL-CORE ARCHITECT</span>
+            <span>READ-ONLY GATE</span>
+          </div>
+          <div class="msg-body">Aether-Volta Mk.IV ready. Pre-turn AttentionFrames curate in &lt;2ms; conversational corrections ("No, use X instead...") revise beliefs &amp; train recall weights in &lt;5ms; passwords stay sealed in the 0600 AES-256-GCM Vault.</div>
         </div>
       </div>
-    </section>
 
-    <!-- CENTER BULKHEAD: AETHER-TELETYPE CONVERSATIONAL CONSOLE -->
-    <section class="column-stack chat-column">
-      <div class="brass-panel chat-panel">
-        <div class="panel-plaque">
-          <div class="plaque-title">&#9998; Aether-Teletype Architect Console</div>
-          <div class="powerconf-ring-badge">
-            <span class="ring-halo" id="chatRingHalo"></span>
-            <span id="chatStateLabel">LISTENING // READY</span>
-          </div>
-        </div>
+      <div class="quick-telegraph-bar">
+        <button class="chip-btn" onclick="sendQuickCommand('/status')">/status</button>
+        <button class="chip-btn" onclick="sendQuickCommand('/vault list')">/vault</button>
+        <button class="chip-btn" onclick="sendQuickCommand('/rules')">/rules</button>
+        <button class="chip-btn" onclick="sendQuickCommand('/loops')">/loops</button>
+        <button class="chip-btn" onclick="sendQuickCommand('/train')">/train</button>
+        <button class="chip-btn" onclick="sendQuickCommand('/frame current scene')">/frame</button>
+      </div>
 
-        <div class="plasticity-banner" id="plasticityBanner">
-          <span id="plasticityBannerText">&#9889; REAL-TIME PLASTICITY APPLIED</span>
-          <button class="chip-btn" onclick="document.getElementById('plasticityBanner').classList.remove('visible')">DISMISS</button>
-        </div>
-
-        <div class="teletype-log" id="chatLog">
-          <div class="msg-card gemma">
-            <div class="msg-header">
-              <span>GEMMA-OS // COOPERATIVE NAVIGATOR + EXECUTIVE</span>
-              <span>ARCHITECT MODE (READ-ONLY GATE)</span>
-            </div>
-            <div class="msg-body">Welcome aboard the Aether-Volta Mk.IV Command Deck.
-&bull; Every turn curates a &lt;2ms proprioceptive AttentionFrame from SalienceMemoryGraph.
-&bull; Natural corrections ("No, use FP16 instead of BF16...") revise beliefs via SUPERSEDES edges and train recall weights in &lt;5ms.
-&bull; Sensitive passwords are guarded by the AES-256-GCM Vault Gate and never stored in plaintext memory.</div>
-          </div>
-        </div>
-
-        <div class="quick-telegraph-bar">
-          <button class="chip-btn" onclick="sendQuickCommand('/status')">/status</button>
-          <button class="chip-btn" onclick="sendQuickCommand('/vault list')">/vault list</button>
-          <button class="chip-btn" onclick="sendQuickCommand('/rules')">/rules</button>
-          <button class="chip-btn" onclick="sendQuickCommand('/loops')">/loops</button>
-          <button class="chip-btn" onclick="sendQuickCommand('/train')">/train</button>
-          <button class="chip-btn" onclick="sendQuickCommand('/frame current architecture')">/frame</button>
-        </div>
-
-        <div class="composer-row">
-          <textarea
-            id="chatInput"
-            class="teletype-input"
-            placeholder="Transmit architectural query, code review, or real-time correction ('No, use X instead...') — Enter to send"
-          ></textarea>
-          <button class="brass-btn" id="btnTransmit" onclick="sendChatTurn()" style="padding: 0 18px;">TRANSMIT</button>
-        </div>
+      <div class="composer-row">
+        <textarea
+          id="chatInput"
+          class="teletype-input"
+          placeholder="Ask or correct GemmaOS ('No, use X instead...') — Enter to transmit"
+        ></textarea>
+        <button class="brass-btn" id="btnTransmit" onclick="sendChatTurn()" style="padding:0 13px;">SEND</button>
       </div>
     </section>
 
-    <!-- RIGHT WING: SALIENCE MEMORY, RETRIEVALS & PLASTICITY -->
-    <section class="column-stack">
-      <div class="brass-panel">
+    <!-- RIGHT: CHRONO-SCOPE / AETHERIC CRYPTO-VAULT (TOP) + LIVE SYSTEM & MODEL LOGS (BOTTOM) -->
+    <section class="right-stack">
+
+      <!-- UPPER DECK: TABBED MEMORIES / PRIORITIES / AETHERIC CRYPTO-VAULT -->
+      <div class="brass-panel sub-deck">
         <div class="panel-plaque">
-          <div class="plaque-title">&#10022; Memory &amp; Retrieval Dials</div>
-          <div class="plaque-sub" id="lblDbSize">SQLite WAL: -- KiB</div>
+          <div class="tab-pills">
+            <button class="chip-btn active" id="tabBtnMem" onclick="switchRightTab('mem')">CHRONO-RECALL</button>
+            <button class="chip-btn" id="tabBtnPrio" onclick="switchRightTab('prio')">TIERS &amp; STATS</button>
+            <button class="chip-btn" id="tabBtnVault" onclick="switchRightTab('vault')">&#128274; Aetheric Crypto-Vault</button>
+          </div>
+          <span class="badge cyan" id="lblDbSize">-- KiB</span>
         </div>
 
-        <div class="dial-grid">
-          <!-- Gauge 5: Mean Retained Salience Manometer -->
-          <div class="dial-card">
-            <div class="dial-label">Salience Pressure</div>
-            <svg class="dial-svg" viewBox="0 0 160 126" id="svgSalience"></svg>
-            <div class="nixie-box" id="valSalience">0.00</div>
-            <div class="dial-submeta" id="subSalience">-- Active &bull; -- Immortal</div>
+        <!-- TAB 1: CHRONO-SCOPE RECALL PROBE & ACTIVE MEMORIES -->
+        <div class="tab-pane active" id="paneMem">
+          <div class="probe-bar">
+            <input
+              class="brass-field"
+              id="inRecallQuery"
+              placeholder="Probe causal graph recall..."
+              onkeydown="if(event.key==='Enter'){runRecallProbe();}"
+            />
+            <button class="brass-btn" onclick="runRecallProbe()">PROBE</button>
+            <button class="brass-btn ghost" onclick="clearRecallProbe()">TOP</button>
           </div>
-
-          <!-- Gauge 6: Retrieval Resonance & Plasticity Galvanometer -->
-          <div class="dial-card">
-            <div class="dial-label">Retrieval Resonance</div>
-            <svg class="dial-svg" viewBox="0 0 160 126" id="svgRetrieval"></svg>
-            <div class="nixie-box" id="valRetrieval">0 Hits</div>
-            <div class="dial-submeta" id="subRetrieval">-- Frames &bull; -- Edges</div>
-          </div>
+          <div class="scroll-pane" id="memoryList"></div>
         </div>
 
-        <!-- 4-Tier Memory Priority Distribution Bars -->
-        <div class="tube-list">
+        <!-- TAB 2: 4-TIER PRIORITIES & PLASTICITY COUNTERS -->
+        <div class="tab-pane" id="panePrio">
+          <div class="mini-stats-strip">
+            <div class="mini-stat"><div class="v cyan" id="statT1Steps">0</div><div class="l">T1 Steps</div></div>
+            <div class="mini-stat"><div class="v" id="statEmaLoss">0.00</div><div class="l">EMA Loss</div></div>
+            <div class="mini-stat"><div class="v" id="statRules">0</div><div class="l">Rules</div></div>
+            <div class="mini-stat"><div class="v cyan" id="statSuperseded">0</div><div class="l">Supersedes</div></div>
+          </div>
           <div class="tube-row">
             <span>CRITICAL_LOCKED</span>
             <div class="tube-track"><div class="tube-fill emerald" id="barPrioCrit" style="width:0%"></div></div>
@@ -942,74 +879,57 @@
             <span id="txtPrioHigh">0</span>
           </div>
           <div class="tube-row">
-            <span>EPISODIC_STANDARD</span>
+            <span>EPISODIC_STD</span>
             <div class="tube-track"><div class="tube-fill" id="barPrioStd" style="width:0%"></div></div>
             <span id="txtPrioStd">0</span>
           </div>
           <div class="tube-row">
             <span>EPHEMERAL_NOISE</span>
-            <div class="tube-track"><div class="tube-fill" id="barPrioNoise" style="width:0%; opacity:0.6;"></div></div>
+            <div class="tube-track"><div class="tube-fill" id="barPrioNoise" style="width:0%"></div></div>
             <span id="txtPrioNoise">0</span>
           </div>
+          <div style="font-size:10px;color:var(--muted);margin-top:auto;">
+            Volta sm_72 Engine Room &bull; Loops: <strong id="statLoops">0</strong> &bull; Pruned: <strong id="statPruned">0</strong>
+          </div>
         </div>
 
-        <!-- Plasticity & Graph Counters -->
-        <div class="nixie-stat-grid">
-          <div class="nixie-tile">
-            <div class="val cyan" id="statT1Steps">0</div>
-            <div class="lbl">T1 Plasticity Steps</div>
+        <!-- TAB 3: AETHERIC CRYPTO-VAULT (AES-256-GCM) -->
+        <div class="tab-pane" id="paneVault">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;flex-shrink:0;">
+            <span class="badge emerald" id="badgeVaultMode">AES-256-GCM 0600</span>
+            <span style="font-size:10px;color:var(--verdigris);" id="vaultToast"></span>
           </div>
-          <div class="nixie-tile">
-            <div class="val" id="statEmaLoss">0.000</div>
-            <div class="lbl">Contrastive EMA</div>
-          </div>
-          <div class="nixie-tile">
-            <div class="val" id="statSuperseded">0</div>
-            <div class="lbl">SUPERSEDES</div>
-          </div>
-          <div class="nixie-tile">
-            <div class="val emerald" id="statRules">0</div>
-            <div class="lbl">Standing Rules</div>
-          </div>
-          <div class="nixie-tile">
-            <div class="val cyan" id="statLoops">0</div>
-            <div class="lbl">Open Loops</div>
-          </div>
-          <div class="nixie-tile">
-            <div class="val" id="statPruned">0</div>
-            <div class="lbl">Noise Pruned</div>
+          <div class="scroll-pane" id="vaultKeysList" style="margin-bottom:5px;"></div>
+          <div style="display:flex;gap:4px;flex-shrink:0;">
+            <input class="brass-field" id="inVaultKey" placeholder="Key (e.g. lab_pass)" autocomplete="off" />
+            <input class="brass-field" id="inVaultSecret" type="password" placeholder="Secret / password" autocomplete="new-password" />
+            <input class="brass-field" id="inVaultDesc" placeholder="Purpose" autocomplete="off" />
+            <button class="brass-btn" onclick="sealVaultSecret()">SEAL</button>
           </div>
         </div>
       </div>
 
-      <!-- INTERACTIVE CHRONO-SCOPE RETRIEVAL PROBE -->
-      <div class="brass-panel">
+      <!-- LOWER DECK: LIVE CHRONO-LOGS (ORCHESTRATOR / STEWARD :8091 / EXECUTIVE :8090) -->
+      <div class="brass-panel sub-deck">
         <div class="panel-plaque">
-          <div class="plaque-title">&#8982; Chrono-Scope Recall Probe</div>
-          <span class="badge cyan" id="badgeRecallMode">TOP SALIENCE</span>
+          <div class="plaque-title">&#9776; Live Chrono-Logs</div>
+          <div class="tab-pills">
+            <button class="chip-btn active" id="logBtn_all" onclick="setLogSource('all')">ALL</button>
+            <button class="chip-btn" id="logBtn_orchestrator" onclick="setLogSource('orchestrator')">ORCH</button>
+            <button class="chip-btn" id="logBtn_steward" onclick="setLogSource('steward')">E4B</button>
+            <button class="chip-btn" id="logBtn_executive" onclick="setLogSource('executive')">26B</button>
+          </div>
         </div>
-
-        <div class="probe-bar">
-          <input
-            class="brass-field"
-            id="inRecallQuery"
-            placeholder="Probe causal graph recall (e.g. sudo capability, Volta FP16)..."
-            onkeydown="if(event.key==='Enter'){runRecallProbe();}"
-          />
-          <button class="brass-btn" onclick="runRecallProbe()">PROBE</button>
-          <button class="brass-btn ghost" onclick="clearRecallProbe()" title="Return to live top memories">LIVE</button>
-        </div>
-
-        <div class="memory-scroll" id="memoryList"></div>
+        <div class="logs-terminal" id="logsTerminal">Connecting to SSD log streams...</div>
       </div>
+
     </section>
 
   </main>
 </div>
 
 <script>
-  // Build 240-degree Steampunk Analog SVG Dial (-120 deg to +120 deg)
-  const DIAL_ARC_LEN = 230.38; // 2 * pi * 55 * (240 / 360)
+  const DIAL_ARC_LEN = 230.38;
   const DIALS = {};
 
   function polar(cx, cy, r, degFromTop) {
@@ -1019,35 +939,33 @@
 
   function initDial(svgId, accentColor) {
     const svg = document.getElementById(svgId);
-    const cx = 80, cy = 76, r = 55;
+    const cx = 80, cy = 74, r = 55;
     const [sx, sy] = polar(cx, cy, r, -120);
     const [ex, ey] = polar(cx, cy, r, 120);
     const arcPath = `M ${sx.toFixed(2)} ${sy.toFixed(2)} A ${r} ${r} 0 1 1 ${ex.toFixed(2)} ${ey.toFixed(2)}`;
 
-    let ticksHtml = "";
-    for (let i = 0; i <= 20; i++) {
-      const angle = -120 + (i * 12);
-      const isMajor = (i % 5 === 0);
-      const [x1, y1] = polar(cx, cy, isMajor ? 43 : 47, angle);
+    let ticks = "";
+    for (let i = 0; i <= 16; i++) {
+      const angle = -120 + (i * 15);
+      const isMajor = (i % 4 === 0);
+      const [x1, y1] = polar(cx, cy, isMajor ? 42 : 46, angle);
       const [x2, y2] = polar(cx, cy, 52, angle);
-      const stroke = i >= 17 ? "#ff5252" : (isMajor ? "#f2cf7e" : "rgba(200,155,60,0.45)");
-      const sw = isMajor ? 1.8 : 1.0;
-      ticksHtml += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${stroke}" stroke-width="${sw}"/>`;
+      const stroke = i >= 14 ? "#ff5252" : (isMajor ? "#f2cf7e" : "rgba(200,155,60,0.45)");
+      ticks += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${stroke}" stroke-width="${isMajor ? 2.2 : 1.2}"/>`;
     }
 
     svg.innerHTML = `
-      <circle cx="${cx}" cy="${cy}" r="63" fill="#090d14" stroke="#c89b3c" stroke-width="2.2"/>
-      <circle cx="${cx}" cy="${cy}" r="59" fill="none" stroke="rgba(242,207,126,0.22)" stroke-width="1"/>
-      <path d="${arcPath}" fill="none" stroke="#1b2432" stroke-width="6" stroke-linecap="round"/>
+      <circle cx="${cx}" cy="${cy}" r="62" fill="#080c13" stroke="#c89b3c" stroke-width="2.6"/>
+      <path d="${arcPath}" fill="none" stroke="#1b2432" stroke-width="7" stroke-linecap="round"/>
       <path id="${svgId}_arc" class="dial-arc-active" d="${arcPath}" fill="none" stroke="${accentColor}"
-            stroke-width="5.5" stroke-linecap="round"
+            stroke-width="6.5" stroke-linecap="round"
             stroke-dasharray="${DIAL_ARC_LEN}" stroke-dashoffset="${DIAL_ARC_LEN}"/>
-      ${ticksHtml}
-      <g id="${svgId}_needle" class="dial-needle" style="transform: rotate(-120deg);">
-        <polygon points="${cx - 2.6},${cy + 8} ${cx + 2.6},${cy + 8} ${cx},${cy - 49}" fill="#ffae42" stroke="#573605" stroke-width="0.7"/>
+      ${ticks}
+      <g id="${svgId}_needle" class="dial-needle" style="transform: rotate(-120deg); transform-origin: ${cx}px ${cy}px;">
+        <polygon points="${cx - 3},${cy + 8} ${cx + 3},${cy + 8} ${cx},${cy - 49}" fill="#ffae42" stroke="#4a2e04" stroke-width="0.9"/>
       </g>
-      <circle cx="${cx}" cy="${cy}" r="7.5" fill="#c89b3c" stroke="#3a2708" stroke-width="1.5"/>
-      <circle cx="${cx}" cy="${cy}" r="3" fill="#f7deb0"/>
+      <circle cx="${cx}" cy="${cy}" r="8" fill="#c89b3c" stroke="#3a2708" stroke-width="1.5"/>
+      <circle cx="${cx}" cy="${cy}" r="3.2" fill="#f7deb0"/>
     `;
     DIALS[svgId] = {
       needle: document.getElementById(`${svgId}_needle`),
@@ -1059,21 +977,18 @@
     const d = DIALS[svgId];
     if (!d) return;
     const clamped = Math.max(0, Math.min(1, Number(ratio) || 0));
-    const deg = -120 + (clamped * 240);
-    const offset = DIAL_ARC_LEN * (1 - clamped);
-    d.needle.style.transform = `rotate(${deg.toFixed(1)}deg)`;
-    d.arc.style.strokeDashoffset = offset.toFixed(2);
+    d.needle.style.transform = `rotate(${(-120 + clamped * 240).toFixed(1)}deg)`;
+    d.arc.style.strokeDashoffset = (DIAL_ARC_LEN * (1 - clamped)).toFixed(2);
   }
 
-  ["svgGpu", "svgCpu", "svgRam", "svgSsd"].forEach((id, idx) => {
-    initDial(id, idx < 2 ? "#38e8ff" : "#ffae42");
-  });
+  ["svgGpu", "svgCpu", "svgRam", "svgSsd"].forEach((id, idx) => initDial(id, idx < 2 ? "#38e8ff" : "#ffae42"));
   initDial("svgSalience", "#2ee5a8");
   initDial("svgRetrieval", "#38e8ff");
 
   let enableThinking = false;
   let pollTimer = null;
   let customRecallItems = null;
+  let activeLogSource = "all";
 
   function escHtml(str) {
     return String(str ?? "")
@@ -1083,10 +998,48 @@
       .replace(/"/g, "&quot;");
   }
 
+  function switchRightTab(tab) {
+    ["mem", "prio", "vault"].forEach(k => {
+      document.getElementById(`pane${k.charAt(0).toUpperCase() + k.slice(1)}`).classList.toggle("active", k === tab);
+      document.getElementById(`tabBtn${k.charAt(0).toUpperCase() + k.slice(1)}`).classList.toggle("active", k === tab);
+    });
+  }
+
+  function setLogSource(src) {
+    activeLogSource = src;
+    ["all", "orchestrator", "steward", "executive"].forEach(k => {
+      document.getElementById(`logBtn_${k}`).classList.toggle("active", k === src);
+    });
+    refreshLogs();
+  }
+
+  async function refreshLogs() {
+    try {
+      const resp = await fetch(`/api/logs?source=${encodeURIComponent(activeLogSource)}&lines=60`, { cache: "no-store" });
+      const data = await resp.json();
+      if (!data.ok) return;
+      const box = document.getElementById("logsTerminal");
+      const nearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 36;
+      const lines = (data.logs && data.logs.lines) || [];
+      if (!lines.length) {
+        box.innerHTML = `<span style="color:var(--muted);">No log entries yet in ${escHtml(data.logs.log_dir)} (${escHtml(activeLogSource)}).</span>`;
+        return;
+      }
+      box.innerHTML = lines.map(ln => {
+        let cls = "log-line";
+        if (ln.includes("[ORCH]") || ln.includes("[DASH]")) cls += " log-orch";
+        else if (ln.includes("[STEWARD]")) cls += " log-steward";
+        else if (ln.includes("[EXEC]")) cls += " log-exec";
+        return `<div class="${cls}">${escHtml(ln)}</div>`;
+      }).join("");
+      if (nearBottom) box.scrollTop = box.scrollHeight;
+    } catch (_e) {}
+  }
+
   function renderMemoryCards(items, isProbe) {
     const container = document.getElementById("memoryList");
-    if (!items || items.length === 0) {
-      container.innerHTML = `<div class="plaque-sub" style="padding:10px;">No matching memory nodes in graph.</div>`;
+    if (!items || !items.length) {
+      container.innerHTML = `<div style="color:var(--muted);padding:6px;">No matching memory nodes.</div>`;
       return;
     }
     container.innerHTML = items.map(m => {
@@ -1096,43 +1049,39 @@
       const cls = isVault ? "mem-item vault-ptr" : (isLocked ? "mem-item locked" : "mem-item");
       const sal = Number(m.retained_salience ?? m.score ?? 0).toFixed(2);
       const badgeCls = isVault ? "badge" : (isLocked ? "badge emerald" : "badge cyan");
-      const tag = isProbe ? `SCORE ${Number(m.score ?? sal).toFixed(2)}` : `SAL ${sal}`;
-      const hits = (m.recall_count !== undefined) ? ` &bull; ${m.recall_count} hits` : "";
-      const edges = (m.linked_edges && m.linked_edges.length)
-        ? `<div style="margin-top:4px;font-size:10px;color:#38e8ff;">&#8627; ${escHtml(m.linked_edges.join(" | "))}</div>`
-        : "";
+      const tag = isProbe ? `SCR ${Number(m.score ?? sal).toFixed(2)}` : `SAL ${sal}`;
+      const hits = (m.recall_count !== undefined) ? ` &bull; ${m.recall_count}h` : "";
       return `
         <div class="${cls}">
           <div class="mem-meta">
-            <span><strong>${escHtml(m.kind || "NODE")}</strong> &bull; <code>${escHtml(nid)}</code>${hits}</span>
+            <span><strong>${escHtml(m.kind || "NODE")}</strong> <code>${escHtml(nid)}</code>${hits}</span>
             <span class="${badgeCls}">${escHtml(tag)}</span>
           </div>
           <div>${escHtml(m.summary || "")}</div>
-          ${edges}
         </div>
       `;
     }).join("");
   }
 
   function renderVaultKeys(vault) {
-    const badge = document.getElementById("badgeVaultMode");
-    const lamp = document.getElementById("lampVault");
-    badge.textContent = vault.sealed ? `SEALED ${vault.vault_mode} / KEY ${vault.key_mode}` : "UNINITIALIZED";
-    lamp.className = "lamp-jewel " + (vault.sealed ? "online" : "amber");
+    document.getElementById("badgeVaultMode").textContent =
+      vault.sealed ? `SEALED ${vault.vault_mode} / KEY ${vault.key_mode}` : "UNINITIALIZED";
+    document.getElementById("lampVault").className = "lamp-jewel " + (vault.sealed ? "online" : "amber");
+    document.getElementById("lblVaultLamp").textContent = `VAULT (${vault.key_count || 0})`;
 
     const list = document.getElementById("vaultKeysList");
     const keys = vault.vault_keys || [];
     if (!keys.length) {
-      list.innerHTML = `<div class="plaque-sub">Vault empty — click below to seal credentials.</div>`;
+      list.innerHTML = `<div style="color:var(--muted);font-size:10.5px;">Vault empty — seal passwords below.</div>`;
       return;
     }
     list.innerHTML = keys.map(k => `
       <div class="mem-item vault-ptr">
         <div class="mem-meta">
-          <span><code>${escHtml(k.vault_ref)}</code></span>
-          <span class="badge emerald">CRITICAL_LOCKED</span>
+          <code>${escHtml(k.vault_ref)}</code>
+          <span class="badge emerald">LOCKED</span>
         </div>
-        <div style="font-size:11px;color:#c9d3e0;">${escHtml(k.description || "Encrypted capability in SSD vault")}</div>
+        <div style="font-size:10.2px;color:#c9d3e0;">${escHtml(k.description || "Encrypted SSD capability")}</div>
       </div>
     `).join("");
   }
@@ -1148,74 +1097,47 @@
       const ret = t.retrievals;
       const eng = t.engines;
 
-      document.getElementById("platformSubtitle").textContent =
-        `${hw.hostname} // ${hw.platform} // Read-Only Architect Gate`;
-      document.getElementById("lblHostClock").textContent =
-        new Date(t.timestamp_epoch * 1000).toLocaleTimeString();
+      document.getElementById("platformSubtitle").textContent = `${hw.hostname} \u2022 sm_72`;
 
-      // Pilot Lamps
       document.getElementById("lampSteward").className = "lamp-jewel " + (eng.steward_healthy ? "online" : "amber");
       document.getElementById("lampExec").className = "lamp-jewel " + (eng.executive_healthy ? "online" : "amber");
       const pcOk = hw.powerconf && hw.powerconf.alsa_present;
       document.getElementById("lampPowerConf").className = "lamp-jewel " + (pcOk ? "cyan" : "");
-      document.getElementById("lblPowerConf").textContent = pcOk
-        ? `POWERCONF ${hw.powerconf.hid_writable ? "AEC+LED" : "AEC"}`
-        : "POWERCONF STANDBY";
+      document.getElementById("lblPowerConf").textContent = pcOk ? "AEC+LED" : "AUDIO OFF";
 
       const btnIgnite = document.getElementById("btnIgnite");
-      if (eng.steward_healthy && eng.executive_healthy) {
-        btnIgnite.textContent = "ENGINES ONLINE";
-      } else if (eng.orchestrator_running) {
-        btnIgnite.textContent = "WARMING CUDA0...";
-      } else {
-        btnIgnite.textContent = "IGNITE ENGINES";
-      }
+      btnIgnite.textContent = (eng.steward_healthy && eng.executive_healthy)
+        ? "ONLINE"
+        : (eng.orchestrator_running ? "WARMING..." : "IGNITE");
 
-      // Hardware Dials
+      // 6 Half-Size Gauges
       setDialRatio("svgGpu", hw.gpu_pct / 100.0);
       document.getElementById("valGpu").textContent = `${hw.gpu_pct.toFixed(1)}%`;
-      document.getElementById("subGpu").textContent = `Die: ${hw.gpu_temp_c.toFixed(1)}\u00B0C \u2022 sm_72`;
+      document.getElementById("subGpu").textContent = `${hw.gpu_temp_c.toFixed(0)}\u00B0C`;
 
       setDialRatio("svgCpu", hw.cpu_pct / 100.0);
       document.getElementById("valCpu").textContent = `${hw.cpu_pct.toFixed(1)}%`;
-      document.getElementById("subCpu").textContent = `CPU ${hw.cpu_temp_c.toFixed(1)}\u00B0C \u2022 Brd ${hw.board_temp_c.toFixed(1)}\u00B0C`;
+      document.getElementById("subCpu").textContent = `${hw.cpu_temp_c.toFixed(0)}\u00B0C`;
 
       setDialRatio("svgRam", hw.ram.pct / 100.0);
-      document.getElementById("valRam").textContent = `${hw.ram.pct.toFixed(1)}%`;
-      document.getElementById("subRam").textContent = `${hw.ram.used_gib} / ${hw.ram.total_gib} GiB`;
+      document.getElementById("valRam").textContent = `${hw.ram.pct.toFixed(0)}%`;
+      document.getElementById("subRam").textContent = `${hw.ram.used_gib.toFixed(0)}/${hw.ram.total_gib.toFixed(0)}G`;
 
       setDialRatio("svgSsd", hw.ssd.pct / 100.0);
-      document.getElementById("valSsd").textContent = `${hw.ssd.pct.toFixed(1)}%`;
-      document.getElementById("subSsd").textContent = `${hw.ssd.free_gib} GiB Free`;
+      document.getElementById("valSsd").textContent = `${hw.ssd.pct.toFixed(0)}%`;
+      document.getElementById("subSsd").textContent = `${hw.ssd.free_gib.toFixed(0)}G Free`;
 
-      // Hardware Tubes
-      const gpuTempPct = Math.min(100, Math.max(0, (hw.gpu_temp_c / 85.0) * 100));
-      document.getElementById("barGpuTemp").style.width = `${gpuTempPct.toFixed(0)}%`;
-      document.getElementById("txtGpuTemp").textContent = `${hw.gpu_temp_c.toFixed(0)}\u00B0C`;
-
-      const ramFreePct = hw.ram.total_gib > 0 ? (hw.ram.avail_gib / hw.ram.total_gib) * 100 : 0;
-      document.getElementById("barRamFree").style.width = `${ramFreePct.toFixed(0)}%`;
-      document.getElementById("txtRamFree").textContent = `${hw.ram.avail_gib.toFixed(0)}G`;
-
-      const ssdFreePct = hw.ssd.total_gib > 0 ? (hw.ssd.free_gib / hw.ssd.total_gib) * 100 : 0;
-      document.getElementById("barSsdFree").style.width = `${ssdFreePct.toFixed(0)}%`;
-      document.getElementById("txtSsdFree").textContent = `${hw.ssd.free_gib.toFixed(0)}G`;
-
-      // Memory & Retrieval Dials
-      document.getElementById("lblDbSize").textContent = `SQLite WAL: ${mem.db_size_kib} KiB`;
       setDialRatio("svgSalience", mem.mean_retained_salience);
-      document.getElementById("valSalience").textContent = mem.mean_retained_salience.toFixed(3);
-      document.getElementById("subSalience").textContent =
-        `${mem.active_total} Active \u2022 ${mem.locked_immortal_nodes} Immortal`;
+      document.getElementById("valSalience").textContent = mem.mean_retained_salience.toFixed(2);
+      document.getElementById("subSalience").textContent = `${mem.active_total} Act`;
 
-      // Retrieval Resonance scales smoothly on log10(1 + hits + frames)
       const resonance = Math.min(1.0, Math.log10(1 + ret.total_recall_hits + ret.frames_published) / 2.6);
       setDialRatio("svgRetrieval", resonance);
       document.getElementById("valRetrieval").textContent = `${ret.total_recall_hits} Hits`;
-      document.getElementById("subRetrieval").textContent =
-        `${ret.frames_published} Frames \u2022 ${mem.total_edges} Edges`;
+      document.getElementById("subRetrieval").textContent = `${ret.frames_published} Fr`;
 
-      // Priority Bars
+      document.getElementById("lblDbSize").textContent = `${mem.db_size_kib} KiB`;
+
       const denom = Math.max(1, mem.active_total);
       const p = mem.priority_counts || {};
       const setPrio = (barId, txtId, cnt) => {
@@ -1228,11 +1150,10 @@
       setPrio("barPrioStd", "txtPrioStd", p.EPISODIC_STANDARD);
       setPrio("barPrioNoise", "txtPrioNoise", p.EPHEMERAL_NOISE);
 
-      // Plasticity & Graph Tiles
       const pl = ret.plasticity || {};
       const sc = mem.status_counts || {};
       document.getElementById("statT1Steps").textContent = String(pl.step_count ?? 0);
-      document.getElementById("statEmaLoss").textContent = Number(pl.ema_loss ?? 0).toFixed(3);
+      document.getElementById("statEmaLoss").textContent = Number(pl.ema_loss ?? 0).toFixed(2);
       document.getElementById("statSuperseded").textContent = String((mem.edge_counts || {}).SUPERSEDES ?? sc.SUPERSEDED ?? 0);
       document.getElementById("statRules").textContent = String((mem.active_rules || []).length);
       document.getElementById("statLoops").textContent = String((mem.open_loops || []).length);
@@ -1244,18 +1165,19 @@
       }
 
       if (!pollTimer && t.poll_interval_ms) {
-        pollTimer = setInterval(refreshTelemetry, Math.max(1000, t.poll_interval_ms));
+        pollTimer = setInterval(() => {
+          refreshTelemetry();
+          refreshLogs();
+        }, Math.max(1200, t.poll_interval_ms));
       }
-    } catch (_err) {
-      // Keep UI calm during brief restarts
-    }
+    } catch (_err) {}
   }
 
   function appendChatMessage(role, headerRight, text) {
     const log = document.getElementById("chatLog");
     const div = document.createElement("div");
     div.className = `msg-card ${role}`;
-    const title = role === "operator" ? "OPERATOR // COMMAND BRIDGE" : "GEMMA-OS // DUAL-CORE ARCHITECT";
+    const title = role === "operator" ? "OPERATOR" : "GEMMA-OS";
     div.innerHTML = `
       <div class="msg-header">
         <span>${title}</span>
@@ -1270,13 +1192,8 @@
   function setChatState(mode) {
     const halo = document.getElementById("chatRingHalo");
     const lbl = document.getElementById("chatStateLabel");
-    if (mode === "THINKING") {
-      halo.className = "ring-halo thinking";
-      lbl.textContent = "THINKING // CURATING FRAME & REASONING";
-    } else {
-      halo.className = "ring-halo";
-      lbl.textContent = "LISTENING // READY";
-    }
+    halo.className = mode === "THINKING" ? "ring-halo thinking" : "ring-halo";
+    lbl.textContent = mode === "THINKING" ? "THINKING..." : "LISTENING";
   }
 
   async function sendChatTurn(overrideText) {
@@ -1305,30 +1222,26 @@
 
         if (r.trained_realtime) {
           const banner = document.getElementById("plasticityBanner");
-          const btxt = document.getElementById("plasticityBannerText");
-          btxt.textContent = r.superseded_node_id
-            ? `\u26A1 REAL-TIME PLASTICITY: Superseded ${r.superseded_node_id} \u2192 ${r.correction_node_id} (<5ms T1 metric updated)`
-            : `\u26A1 REAL-TIME PLASTICITY: Stored locked operator correction ${r.correction_node_id}`;
+          document.getElementById("plasticityBannerText").textContent = r.superseded_node_id
+            ? `\u26A1 PLASTICITY: Superseded ${r.superseded_node_id} \u2192 ${r.correction_node_id}`
+            : `\u26A1 PLASTICITY: Locked correction ${r.correction_node_id}`;
           banner.classList.add("visible");
         }
 
-        const metaTag = r.is_command
-          ? "SLASH COMMAND"
-          : `${r.frame_id || "FRAME"} \u2022 ${r.recalled_count ?? 0} RECALLS`;
-        appendChatMessage("gemma", metaTag, r.reply || "(empty response)");
+        const metaTag = r.is_command ? "CMD" : `${r.frame_id || "FRAME"} \u2022 ${r.recalled_count ?? 0} REC`;
+        appendChatMessage("gemma", metaTag, r.reply || "(empty)");
       }
     } catch (err) {
-      appendChatMessage("gemma", "BRIDGE ERROR", String(err));
+      appendChatMessage("gemma", "ERROR", String(err));
     } finally {
       setChatState("LISTENING");
       document.getElementById("btnTransmit").disabled = false;
       refreshTelemetry();
+      refreshLogs();
     }
   }
 
-  function sendQuickCommand(cmd) {
-    sendChatTurn(cmd);
-  }
+  function sendQuickCommand(cmd) { sendChatTurn(cmd); }
 
   function toggleThinking() {
     enableThinking = !enableThinking;
@@ -1337,7 +1250,7 @@
 
   function updateThinkingButton() {
     const btn = document.getElementById("btnThinking");
-    btn.textContent = `THINKING: ${enableThinking ? "ON" : "OFF"}`;
+    btn.textContent = `THINK: ${enableThinking ? "ON" : "OFF"}`;
     btn.classList.toggle("active", enableThinking);
   }
 
@@ -1353,21 +1266,16 @@
     const data = await resp.json();
     if (data.ok) {
       customRecallItems = data.result.recalls || [];
-      document.getElementById("badgeRecallMode").textContent = `PROBE: "${q.slice(0, 18)}"`;
       renderMemoryCards(customRecallItems, true);
       refreshTelemetry();
+      refreshLogs();
     }
   }
 
   function clearRecallProbe() {
     customRecallItems = null;
     document.getElementById("inRecallQuery").value = "";
-    document.getElementById("badgeRecallMode").textContent = "TOP SALIENCE";
     refreshTelemetry();
-  }
-
-  function toggleVaultDrawer() {
-    document.getElementById("vaultDrawer").classList.toggle("open");
   }
 
   async function sealVaultSecret() {
@@ -1392,8 +1300,8 @@
       toast.textContent = `Sealed ${data.result.vault_ref}`;
       document.getElementById("inVaultKey").value = "";
       document.getElementById("inVaultDesc").value = "";
-      document.getElementById("vaultDrawer").classList.remove("open");
       refreshTelemetry();
+      refreshLogs();
     } else {
       toast.style.color = "#ff5252";
       toast.textContent = data.error || "Seal failed";
@@ -1408,8 +1316,9 @@
     });
     const data = await resp.json();
     const summary = data.ok ? JSON.stringify(data.result, null, 2) : `Error: ${data.error}`;
-    appendChatMessage("gemma", `ENGINE ACTION // ${action.toUpperCase()}`, summary);
+    appendChatMessage("gemma", `ENGINE // ${action.toUpperCase()}`, summary);
     refreshTelemetry();
+    refreshLogs();
   }
 
   document.getElementById("chatInput").addEventListener("keydown", (ev) => {
@@ -1420,6 +1329,7 @@
   });
 
   refreshTelemetry();
+  refreshLogs();
 </script>
 </body>
 </html>
