@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import GemmaOSConfig
 from .socket_bridge import BridgeClient
+from .vault import scrub_potential_secrets
 
 _CORRECTION_PREFIXES = (
     "no,",
@@ -71,6 +72,24 @@ class ConversationalSession:
         if cmd == "/train":
             return False, json.dumps(self.client.call("training_status"), indent=2, sort_keys=True)
 
+        if cmd == "/vault":
+            vparts = raw_cmd.strip().split(maxsplit=4)
+            if len(vparts) == 1 or vparts[1].lower() == "list":
+                return False, json.dumps(self.client.call("vault_list"), indent=2, sort_keys=True)
+            if vparts[1].lower() == "set" and len(vparts) >= 4:
+                key_name = vparts[2]
+                secret_val = vparts[3]
+                desc = vparts[4] if len(vparts) >= 5 else ""
+                res = self.client.call(
+                    "vault_set",
+                    {"key_name": key_name, "secret_value": secret_val, "description": desc},
+                )
+                return (
+                    False,
+                    f"Sealed '{res['key_name']}' in AES-256-GCM vault ({res['vault_mode_octal']}) -> {res['pointer_node_id']}",
+                )
+            return False, "Usage: /vault [list] | /vault set <key_name> <secret> [description]"
+
         if cmd == "/consolidate":
             consol = self.client.call("consolidate", {"export_jsonl": True})
             replay = self.client.call("train_cuda_replay", {"epochs": 12})
@@ -118,19 +137,23 @@ class ConversationalSession:
 
         return (
             False,
-            "Commands: /status | /frame [q] | /rules | /rule <ID> <text> | /loops | "
-            "/loop <text> | /close <ID> [why] | /think [on|off] | /train | /consolidate | /quit",
+            "Commands: /status | /frame [q] | /vault [list|set] | /rules | /rule <ID> <text> | "
+            "/loops | /loop <text> | /close <ID> [why] | /think [on|off] | /train | /consolidate | /quit",
         )
 
     def process_turn(self, user_text: str) -> Dict[str, Any]:
-        """Processes one conversational turn with automatic real-time correction plasticity."""
-        cleaned = user_text.strip()
-        if not cleaned:
-            return {"reply": "", "trained_realtime": False}
+        """Processes one conversational turn with secret scrubbing and real-time correction plasticity."""
+        raw_stripped = user_text.strip()
+        if not raw_stripped:
+            return {"reply": "", "trained_realtime": False, "secret_redacted": False}
+
+        cleaned = scrub_potential_secrets(raw_stripped)
+        secret_redacted = cleaned != raw_stripped
 
         trained_realtime = False
         superseded_id: Optional[str] = None
         new_correction_id: Optional[str] = None
+        executive_offline = False
 
         # Zero-flag real-time learning when operator corrects prior turn!
         if is_conversational_correction(cleaned):
@@ -169,7 +192,7 @@ class ConversationalSession:
             str(item["node_id"]) for item in frame.get("causal_recalls", [])
         ]
 
-        # Compose bounded dialogue context + current user turn
+        # Compose bounded dialogue context + scrubbed current user turn
         dialogue_lines: List[str] = []
         for prev_u, prev_a in self.history[-self.cfg.chat_history_max_turns :]:
             dialogue_lines.append(f"Operator: {prev_u}\nGemmaOS: {prev_a}")
@@ -182,15 +205,32 @@ class ConversationalSession:
         if self.reply_fn is not None:
             reply_text = self.reply_fn(composed_prompt, frame)
         else:
-            exec_res = self.client.call(
-                "consult_architect",
-                {
-                    "question": composed_prompt,
-                    "enable_thinking": self.enable_thinking,
-                    "max_tokens": 1024,
-                },
+            try:
+                exec_res = self.client.call(
+                    "consult_architect",
+                    {
+                        "question": composed_prompt,
+                        "enable_thinking": self.enable_thinking,
+                        "max_tokens": 1024,
+                    },
+                )
+                reply_text = str(exec_res.get("content") or "").strip()
+            except Exception as exc:
+                executive_offline = True
+                recalls = frame.get("causal_recalls", [])
+                top_summaries = "; ".join(str(r.get("summary", ""))[:90] for r in recalls[:3]) or "none"
+                reply_text = (
+                    f"[Executive 26B-A4B engine on {self.cfg.executive_host}:{self.cfg.executive_port} is on standby ({exc}). "
+                    f"AttentionFrame {frame.get('frame_id')} curated with {len(recalls)} recall(s): {top_summaries}. "
+                    "Engage 'IGNITE ENGINES' or run `gemma-os up` to wake CUDA0 inference.]"
+                )
+
+        if secret_redacted:
+            reply_text = (
+                "[VAULT GATE: Inline credential redacted before prompt/history. "
+                "Use the Aetheric Crypto-Vault Lockbox or `/vault set <name> <secret>` to seal passwords safely.]\n\n"
+                + reply_text
             )
-            reply_text = str(exec_res.get("content") or "").strip()
 
         self.history.append((cleaned, reply_text))
         if len(self.history) > self.cfg.chat_history_max_turns:
@@ -199,9 +239,12 @@ class ConversationalSession:
         return {
             "reply": reply_text,
             "frame_id": frame.get("frame_id"),
+            "recalled_count": len(self.last_recalled_node_ids),
             "trained_realtime": trained_realtime,
             "superseded_node_id": superseded_id,
             "correction_node_id": new_correction_id,
+            "secret_redacted": secret_redacted,
+            "executive_offline": executive_offline,
         }
 
 
