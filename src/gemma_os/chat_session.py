@@ -159,9 +159,26 @@ class ConversationalSession:
             frame = self.client.call("attention_frame", {"query": focus})
             return False, json.dumps(frame, indent=2, sort_keys=True)
 
+        if cmd == "/inbox":
+            res = self.client.call("work_order_list", {"include_approved": False})
+            return False, json.dumps(res, indent=2, sort_keys=True)
+
+        if cmd == "/spine":
+            board = self.client.call("spine_board", {"rescan": False})
+            return False, json.dumps(
+                {
+                    "counts_by_state": board.get("counts_by_state"),
+                    "active_focus": board.get("active_focus"),
+                    "queued_for_agy": board.get("queued_for_agy"),
+                    "pending_supervision": board.get("pending_supervision"),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+
         return (
             False,
-            "Commands: /status | /frame [q] | /sandbox [on|off] | /exec <cmd> | /web <query> | "
+            "Commands: /status | /spine | /inbox | /frame [q] | /sandbox [on|off] | /exec <cmd> | /web <query> | "
             "/vault [list|set] | /rules | /rule <ID> <text> | /loops | /loop <text> | /close <ID> [why] | "
             "/think [on|off] | /train | /consolidate | /quit",
         )

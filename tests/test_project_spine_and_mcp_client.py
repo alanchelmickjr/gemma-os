@@ -317,6 +317,27 @@ class ProjectSpineAndMcpClientTest(unittest.TestCase):
             self.assertIn("CLAIMED", log_txt)
             self.assertIn("SUBMITTED", log_txt)
             self.assertIn("APPROVED", log_txt)
+
+            # 5. Verify rule_add, memory_store, and loop_close tools on GemmaToolHarness
+            r_res = svc.handle(
+                "rule_add",
+                {"rule_id": "R-ELEGANCE", "summary": "Elegance = simplicity = genius"},
+            )
+            self.assertTrue(r_res["ok"], f"rule_add failed: {r_res}")
+            self.assertEqual(r_res["rule_id"], "R-ELEGANCE")
+
+            m_res = svc.handle(
+                "memory_store",
+                {"kind": "OPEN_LOOP", "priority": "OPERATIONAL_HIGH", "summary": "Verify loop closure tool"},
+            )
+            self.assertTrue(m_res["ok"], f"memory_store failed: {m_res}")
+            loop_nid = m_res["node_id"]
+
+            c_res = svc.handle(
+                "loop_close",
+                {"loop_id": loop_nid, "resolution_summary": "Verified end-to-end"},
+            )
+            self.assertTrue(c_res["ok"], f"loop_close failed: {c_res}")
         finally:
             svc.close()
 

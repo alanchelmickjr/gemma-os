@@ -121,8 +121,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--think", action="store_true", help="Enable Gemma 4 native thinking trace")
 
     p_voice = sub.add_parser("voice", help="Anker PowerConf hardware-AEC full-duplex voice assistant with <50ms barge-in")
-    p_voice.add_argument("--probe", action="store_true", help="Verify PowerConf PulseAudio endpoints, SenseVoice, Silero VAD, and Kokoro TTS, then exit")
+    p_voice.add_argument("--probe", action="store_true", help="Verify PowerConf PulseAudio endpoints, Moonshine/Parakeet ASR, microWakeWord, Silero VAD, and Kokoro TTS, then exit")
     p_voice.add_argument("--managed", action="store_true", help="Run as managed background voice daemon publishing voice_state.json IPC")
+
+    p_spine = sub.add_parser("spine", help="Inspect relational Project/Repo registry and AI PM Job Spine")
+    p_spine.add_argument("--project", default=None, help="Filter by project_id")
+    p_spine.add_argument("--rescan", action="store_true", help="Rescan workspace git repositories")
+
+    p_inbox = sub.add_parser("inbox", help="Read manual-read AGY@HERDR Work-Order queue assigned by Gemma-Prime")
+    p_inbox.add_argument("--all", action="store_true", help="Include approved Work Orders")
+
+    p_claim = sub.add_parser("claim", help="Claim a queued Work Order as AGY@HERDR (-> IN_PROGRESS)")
+    p_claim.add_argument("work_order_id", help="WO-XXX or TSK-XXX")
+    p_claim.add_argument("--by", default="AGY@HERDR", help="Claiming worker handle")
+    p_claim.add_argument("--note", default=None, help="Optional progress note")
+
+    p_submit = sub.add_parser("submit", help="Submit completed AGY@HERDR Work Order (-> VERIFYING for Gemma-Prime supervision)")
+    p_submit.add_argument("work_order_id", help="WO-XXX or TSK-XXX")
+    p_submit.add_argument("--summary", required=True, help="Verification & implementation summary")
+    p_submit.add_argument("--commit", default=None, help="Git commit SHA (auto-probed if omitted)")
 
     p_dash = sub.add_parser("dashboard", help="Launch Space-Edge Steampunk Command Deck & Telemetry Dashboard HTTP server")
     p_dash.add_argument("--host", default=None, help="Bind host (default from DASHBOARD_HOST)")
@@ -319,6 +336,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         _print_json(client.call("net_fetch", {"url": args.url, "method": args.method}))
     elif args.cmd == "web-search":
         _print_json(client.call("web_search", {"query": args.query, "max_results": args.max_results}))
+    elif args.cmd == "spine":
+        _print_json(client.call("spine_board", {"project_id": args.project, "rescan": args.rescan}))
+    elif args.cmd == "inbox":
+        _print_json(client.call("work_order_list", {"include_approved": args.all}))
+    elif args.cmd == "claim":
+        _print_json(
+            client.call(
+                "work_order_claim",
+                {"work_order_id": args.work_order_id, "claimed_by": args.by, "note": args.note},
+            )
+        )
+    elif args.cmd == "submit":
+        _print_json(
+            client.call(
+                "work_order_submit",
+                {"work_order_id": args.work_order_id, "summary": args.summary, "commit_sha": args.commit},
+            )
+        )
     return 0
 
 

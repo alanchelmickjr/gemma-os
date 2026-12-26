@@ -250,6 +250,8 @@ class GemmaOSService:
             "work_order_list",
             "work_order_review",
             "rule_add",
+            "loop_close",
+            "memory_store",
             "speak_aloud",
             "mcp_list",
             "mcp_call",
@@ -458,8 +460,11 @@ class UnixSocketDaemon:
                         "ok": False,
                         "error": {"type": type(exc).__name__, "message": str(exc)},
                     }
-                self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
-                self.wfile.flush()
+                try:
+                    self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
         with _short_unix_socket_addr(self.socket_path) as bind_addr:
             self._server = _ThreadedUnixStreamServer(bind_addr, Handler)

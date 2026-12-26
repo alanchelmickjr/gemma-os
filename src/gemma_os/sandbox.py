@@ -728,6 +728,8 @@ class GemmaToolHarness:
         "work_order_list",
         "work_order_review",
         "rule_add",
+        "loop_close",
+        "memory_store",
         "speak_aloud",
         "mcp_list",
         "mcp_call",
@@ -916,9 +918,43 @@ class GemmaToolHarness:
                     raw_rid = f"R-{slug}"
                 elif not raw_rid.startswith("R-"):
                     raw_rid = f"R-{raw_rid}"
-                nid = self.memory_graph.upsert_rule(raw_rid, summary)
+                nid = self.memory_graph.add_rule(raw_rid, summary)
                 append_sandbox_audit_log(self.cfg, f"rule_add {raw_rid} ({nid}): {summary[:80]}")
                 return {"ok": True, "rule_id": raw_rid, "node_id": nid, "summary": summary}
+            if name == "loop_close":
+                if self.memory_graph is None:
+                    return {"ok": False, "error": "SalienceMemoryGraph not attached"}
+                loop_id = str(a.get("loop_id") or "").strip()
+                if not loop_id:
+                    raise ValueError("'loop_id' is required for loop_close")
+                res_sum = str(a.get("resolution_summary") or "Resolved by operator/Gemma-Prime").strip()
+                self.memory_graph.close_open_loop(loop_id, resolution_summary=res_sum)
+                append_sandbox_audit_log(self.cfg, f"loop_close {loop_id}: {res_sum[:80]}")
+                return {"ok": True, "closed_loop_id": loop_id, "resolution_summary": res_sum}
+            if name == "memory_store":
+                from .salience import SalienceSignals
+
+                if self.memory_graph is None:
+                    return {"ok": False, "error": "SalienceMemoryGraph not attached"}
+                summary = str(a.get("summary") or "").strip()
+                if not summary:
+                    raise ValueError("'summary' is required for memory_store")
+                kind = str(a.get("kind") or "CONCEPT").strip().upper()
+                prio = str(a.get("priority") or "OPERATIONAL_HIGH").strip().upper()
+                nid = self.memory_graph.ingest_node(
+                    kind=kind,
+                    summary=summary,
+                    priority=prio,
+                    signals=SalienceSignals(
+                        prediction_error=0.80,
+                        consequence=0.85,
+                        user_correction=0.85 if kind == "CORRECTION" else 0.50,
+                        commitment_loop=0.95 if kind == "OPEN_LOOP" else 0.60,
+                        rule_touch=0.70,
+                    ),
+                )
+                append_sandbox_audit_log(self.cfg, f"memory_store {nid} ({kind}/{prio}): {summary[:80]}")
+                return {"ok": True, "node_id": nid, "kind": kind, "priority": prio}
             if name == "speak_aloud":
                 from .duplex_audio import VoiceDaemonManager
 

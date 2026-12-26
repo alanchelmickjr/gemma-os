@@ -66,6 +66,8 @@ _EXECUTIVE_TOOLS_PROMPT = (
     '  <tool_call>{"tool": "work_order_list", "args": {"include_approved": false}}</tool_call>\n'
     '  <tool_call>{"tool": "work_order_review", "args": {"work_order_id": "WO-001", "decision": "APPROVE", "notes": "Diff & tests verified"}}</tool_call>\n'
     '  <tool_call>{"tool": "rule_add", "args": {"rule_id": "R-NO-HARDCODED-TIME", "summary": "Never hardcode time in code"}}</tool_call>\n'
+    '  <tool_call>{"tool": "loop_close", "args": {"loop_id": "mem_...", "resolution_summary": "Completed by operator"}}</tool_call>\n'
+    '  <tool_call>{"tool": "memory_store", "args": {"kind": "CONCEPT", "priority": "CRITICAL_LOCKED", "summary": "..."}}</tool_call>\n'
     '  <tool_call>{"tool": "speak_aloud", "args": {"text": "Brief spoken summary for the speakerphone"}}</tool_call>\n'
     '  <tool_call>{"tool": "mcp_list", "args": {}}</tool_call>\n'
     '  <tool_call>{"tool": "mcp_call", "args": {"server": "name", "tool": "tool_name", "arguments": {}}}</tool_call>\n'
@@ -436,37 +438,40 @@ class CooperativeCoordinator:
 
         stored_node_id = pre_ingested_node_id
         if should_store and mem_summary:
-            if pre_ingested_node_id is None:
-                # Store newly culled Steward memory node
-                signals = SalienceSignals(
-                    prediction_error=pred_err,
-                    consequence=conseq,
-                    user_correction=u_corr,
-                    commitment_loop=c_loop,
-                    rule_touch=r_touch,
-                )
-                stored_node_id = self.graph.ingest_node(
-                    kind=kind,
-                    summary=mem_summary,
-                    signals=signals,
-                    priority=priority,
-                )
-                _append_steward_audit_log(
-                    self.cfg,
-                    f"Culled turn #{turn_id} -> stored {kind} ({priority}) {stored_node_id}: {mem_summary[:140]}",
-                )
-            elif parsed and parsed.get("memory_summary"):
-                # Refine pre-ingested raw user snippet with Steward's crisp summary
-                with self.graph._lock:
-                    self.graph._conn.execute(
-                        "UPDATE memory_nodes SET summary = ?, updated_at_epoch = ? WHERE node_id = ?",
-                        (scrub_potential_secrets(mem_summary), time.time(), pre_ingested_node_id),
+            try:
+                if pre_ingested_node_id is None:
+                    # Store newly culled Steward memory node
+                    signals = SalienceSignals(
+                        prediction_error=pred_err,
+                        consequence=conseq,
+                        user_correction=u_corr,
+                        commitment_loop=c_loop,
+                        rule_touch=r_touch,
                     )
-                    self.graph._conn.commit()
-                _append_steward_audit_log(
-                    self.cfg,
-                    f"Refined pre-ingested {kind} {pre_ingested_node_id} from turn #{turn_id}: {mem_summary[:140]}",
-                )
+                    stored_node_id = self.graph.ingest_node(
+                        kind=kind,
+                        summary=mem_summary,
+                        signals=signals,
+                        priority=priority,
+                    )
+                    _append_steward_audit_log(
+                        self.cfg,
+                        f"Culled turn #{turn_id} -> stored {kind} ({priority}) {stored_node_id}: {mem_summary[:140]}",
+                    )
+                elif parsed and parsed.get("memory_summary"):
+                    # Refine pre-ingested raw user snippet with Steward's crisp summary
+                    with self.graph._lock:
+                        self.graph._conn.execute(
+                            "UPDATE memory_nodes SET summary = ?, updated_at_epoch = ? WHERE node_id = ?",
+                            (scrub_potential_secrets(mem_summary), time.time(), pre_ingested_node_id),
+                        )
+                        self.graph._conn.commit()
+                    _append_steward_audit_log(
+                        self.cfg,
+                        f"Refined pre-ingested {kind} {pre_ingested_node_id} from turn #{turn_id}: {mem_summary[:140]}",
+                    )
+            except Exception:
+                pass
 
         sal_est = round(
             min(
