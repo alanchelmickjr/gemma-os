@@ -16,6 +16,8 @@ Environment=PYTHONPATH=/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/gemma-o
 Environment=TMPDIR=/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/dexter-work-20260912/tmp
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/bin/python3 -B -m gemma_os.cli up --foreground
+AmbientCapabilities=CAP_SYS_NICE
+LimitNICE=-15
 TimeoutStopSec=25
 KillMode=control-group
 Restart=on-failure

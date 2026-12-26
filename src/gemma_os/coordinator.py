@@ -63,6 +63,7 @@ _EXECUTIVE_TOOLS_PROMPT = (
     '  <tool_call>{"tool": "task_create", "args": {"title": "...", "project_id": "proj_gemma_os", "priority": "P1_HIGH", "state": "READY"}}</tool_call>\n'
     '  <tool_call>{"tool": "task_update", "args": {"task_id": "TSK-001", "state": "DONE", "note": "Verified"}}</tool_call>\n'
     '  <tool_call>{"tool": "rule_add", "args": {"rule_id": "R-NO-HARDCODED-TIME", "summary": "Never hardcode time in code"}}</tool_call>\n'
+    '  <tool_call>{"tool": "speak_aloud", "args": {"text": "Brief spoken summary for the speakerphone"}}</tool_call>\n'
     '  <tool_call>{"tool": "mcp_list", "args": {}}</tool_call>\n'
     '  <tool_call>{"tool": "mcp_call", "args": {"server": "name", "tool": "tool_name", "arguments": {}}}</tool_call>\n'
     '  <tool_call>{"tool": "net_fetch", "args": {"url": "https://example.com", "method": "GET"}}</tool_call>\n'

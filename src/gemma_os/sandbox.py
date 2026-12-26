@@ -725,6 +725,7 @@ class GemmaToolHarness:
         "task_create",
         "task_update",
         "rule_add",
+        "speak_aloud",
         "mcp_list",
         "mcp_call",
     )
@@ -872,6 +873,15 @@ class GemmaToolHarness:
                 nid = self.memory_graph.upsert_rule(raw_rid, summary)
                 append_sandbox_audit_log(self.cfg, f"rule_add {raw_rid} ({nid}): {summary[:80]}")
                 return {"ok": True, "rule_id": raw_rid, "node_id": nid, "summary": summary}
+            if name == "speak_aloud":
+                from .duplex_audio import VoiceDaemonManager
+
+                spoken_txt = str(a.get("text") or "").strip()
+                if not spoken_txt:
+                    raise ValueError("'text' is required for speak_aloud")
+                queued = VoiceDaemonManager(self.cfg).speak_text(spoken_txt)
+                append_sandbox_audit_log(self.cfg, f"speak_aloud queued={queued}: {spoken_txt[:80]}")
+                return {"ok": queued, "queued": queued, "characters": len(spoken_txt)}
             if name == "mcp_list":
                 if self.mcp_client is None:
                     return {"ok": False, "error": "OutboundMcpClientHub not attached"}

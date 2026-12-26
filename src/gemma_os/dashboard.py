@@ -387,9 +387,27 @@ class DashboardStateController:
             turn["enable_sandbox_tools"] = self.session.enable_sandbox_tools
             t_cnt = len(turn.get("tool_calls") or [])
             low_txt = text.lower()
-            if turn.get("reply") and any(
-                kw in low_txt
-                for kw in ("verbally", "speak aloud", "say out loud", "read me ", "read it aloud", "out loud")
+            already_spoke_via_tool = any(
+                tc.get("tool") == "speak_aloud" and tc.get("ok")
+                for tc in (turn.get("tool_calls") or [])
+            )
+            if (
+                turn.get("reply")
+                and not already_spoke_via_tool
+                and any(
+                    kw in low_txt
+                    for kw in (
+                        "verbally",
+                        "verbal",
+                        "aloud",
+                        "out loud",
+                        "read me",
+                        "read it",
+                        "read the",
+                        "read this",
+                        "speak to me",
+                    )
+                )
             ):
                 if self.voice_mgr.speak_text(str(turn["reply"])):
                     turn["spoken_aloud"] = True

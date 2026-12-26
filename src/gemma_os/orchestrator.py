@@ -201,11 +201,18 @@ class MasterOrchestrator:
                     self.cfg.llm_cpu_range,
                 ]
             )
+        def _child_preexec() -> None:
+            try:
+                os.nice(4)
+            except OSError:
+                pass
+
         proc = subprocess.Popen(
             cmd,
             stdout=lf,
             stderr=subprocess.STDOUT,
             env=self._build_runtime_env(),
+            preexec_fn=_child_preexec if os.name == "posix" else None,
         )
         with self._child_lock:
             self._children[role] = (proc, lf)

@@ -878,6 +878,12 @@ class AlwaysOpenPowerConfEars:
 
         if cfg.cpu_pinning_enabled:
             apply_thread_or_process_affinity(cfg.voice_asr_cpu_cores, pid_or_tid=0)
+        try:
+            cur_nice = os.nice(0)
+            if cur_nice > -12:
+                os.nice(-12 - cur_nice)
+        except OSError:
+            pass
 
         self.recognizer, self.active_asr_backend = _build_offline_recognizer(cfg)
         self.wakeword_engine = HybridAcousticWakeWordEngine(cfg)
