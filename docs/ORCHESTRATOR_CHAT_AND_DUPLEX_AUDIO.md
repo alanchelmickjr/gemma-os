@@ -20,7 +20,9 @@ flowchart TB
 ```
 
 * **Crash Recovery & Health Monitoring:** Polls `/health` every `HEALTHCHECK_INTERVAL_SECONDS`; automatically restarts either `llama-server` child if it exits unexpectedly while preserving PID/state metadata under `${GEMMA_OS_DATA_DIR}/orchestrator_state.json`.
-* **Graceful Teardown (`gemma-os down`):** Sends `SIGTERM`, waits cleanly for child model servers and the UNIX socket to flush SQLite WAL checkpoints, and removes PID/socket files.
+* **MAXN & USB-UAS Sequential Model Staging:** On Jetson AGX Xavier MAXN, loading both `5 GB` (`E4B`) and `16.8 GB` (`26B-A4B`) GGUF weights simultaneously over USB SuperSpeed UAS (`tegra-xusb`) can saturate the 32-tag UAS queue (`uas_eh_abort_handler`). `MasterOrchestrator` therefore brings the Steampunk Command Deck (`:8095`) online in `<0.2s`, loads `Steward-E4B (:8091)` **first**, waits for `:8091/health == 200 OK`, and only then loads `Executive-26B-A4B (:8090)` followed by automatic Anker PowerConf voice resume (`WAKE: GEMMA-PRIME`).
+* **Boot-Time Persistence (`/etc/fstab` + `deploy/gemma-os.service`):** Installed via `scripts/install_boot_service.py` (using `VAULT_REF:host_sudo_password`): mounts verified SSD `UUID=c60f3495-69e9-4df7-aac4-0e1fc33e873f` at boot (`nofail,x-systemd.device-timeout=20s`) before starting `gemma-os.service` (`After=network-online.target sound.target user@1001.service`).
+* **Graceful Teardown (`gemma-os down`):** Sends `SIGTERM` (preserving `voice_enabled` autostart preference across reboots) with a 20s barrier + `SIGKILL` escalation so two `26B` instances can never overlap.
 
 ---
 

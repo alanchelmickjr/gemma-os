@@ -131,6 +131,8 @@ class MasterOrchestrator:
         self.consolidator = LongTermConsolidationWorker(cfg, self.service)
 
         self._stop_event = threading.Event()
+        self._child_lock = threading.Lock()
+        self._executive_boot_released = False
         self._children: Dict[str, Tuple[subprocess.Popen, IO[str]]] = {}
         self._restarts: Dict[str, int] = {"steward": 0, "executive": 0}
 
@@ -190,7 +192,8 @@ class MasterOrchestrator:
             stderr=subprocess.STDOUT,
             env=self._build_runtime_env(),
         )
-        self._children[role] = (proc, lf)
+        with self._child_lock:
+            self._children[role] = (proc, lf)
         self._log(f"Spawned {role} llama-server pid={proc.pid} on {host}:{port}")
 
     @staticmethod
@@ -202,8 +205,10 @@ class MasterOrchestrator:
     def _check_and_heal_children(self) -> None:
         if not self.spawn_models:
             return
-        for role in ("steward", "executive"):
-            entry = self._children.get(role)
+        roles = ("steward", "executive") if self._executive_boot_released else ("steward",)
+        for role in roles:
+            with self._child_lock:
+                entry = self._children.get(role)
             if entry is None:
                 self._spawn_llama_child(role)
                 continue
@@ -211,12 +216,15 @@ class MasterOrchestrator:
             if proc.poll() is not None:
                 rc = proc.returncode
                 lf.close()
-                self._children.pop(role, None)
+                with self._child_lock:
+                    self._children.pop(role, None)
                 self._restarts[role] += 1
                 self._log(f"Child {role} exited (rc={rc}); auto-restarting (#{self._restarts[role]})")
                 self._spawn_llama_child(role)
 
     def write_state_snapshot(self) -> Dict[str, Any]:
+        with self._child_lock:
+            live_pids = {k: v[0].pid for k, v in self._children.items() if v[0].poll() is None}
         state = {
             "orchestrator_pid": os.getpid(),
             "updated_at_epoch": time.time(),
@@ -224,7 +232,7 @@ class MasterOrchestrator:
             "spawn_models": self.spawn_models,
             "steward_healthy": _http_healthy(self.cfg.steward_host, self.cfg.steward_port),
             "executive_healthy": _http_healthy(self.cfg.executive_host, self.cfg.executive_port),
-            "child_pids": {k: v[0].pid for k, v in self._children.items() if v[0].poll() is None},
+            "child_pids": live_pids,
             "restarts": dict(self._restarts),
             "consolidation_cycles": self.consolidator.cycles_run,
             "last_consolidation": self.consolidator.last_summary,
@@ -235,14 +243,50 @@ class MasterOrchestrator:
         os.replace(tmp_state, self.state_file)
         return state
 
+    def _staged_model_and_voice_boot(self) -> None:
+        """Loads Steward E4B first, then Executive 26B sequentially to prevent MAXN/USB-UAS tag storms."""
+        t_deadline = time.monotonic() + 45.0
+        while not self._stop_event.is_set() and time.monotonic() < t_deadline:
+            if _http_healthy(self.cfg.steward_host, self.cfg.steward_port):
+                break
+            time.sleep(0.5)
+
+        if self._stop_event.is_set():
+            return
+
+        self._executive_boot_released = True
+        self._spawn_llama_child("executive")
+        self.write_state_snapshot()
+
+        e_deadline = time.monotonic() + 90.0
+        while not self._stop_event.is_set() and time.monotonic() < e_deadline:
+            if _http_healthy(self.cfg.executive_host, self.cfg.executive_port):
+                break
+            time.sleep(0.75)
+
+        if self._stop_event.is_set():
+            return
+
+        self.write_state_snapshot()
+        try:
+            from .duplex_audio import VoiceDaemonManager
+
+            vmgr = VoiceDaemonManager(self.cfg)
+            if vmgr.should_autostart():
+                v_st = vmgr.start()
+                self._log(
+                    f"Auto-resumed PowerConf full-duplex voice (pid={v_st.get('pid')} | "
+                    f"wakeword='{v_st.get('wakeword_phrase')}' [{v_st.get('wakeword_enabled')}])"
+                )
+        except Exception as exc:
+            self._log(f"Voice auto-resume skipped: {exc}")
+
     def start(self) -> None:
         with open(self.pid_file, "w", encoding="utf-8") as pfh:
             pfh.write(f"{os.getpid()}\n")
         self.socket_daemon.start_in_background()
         self._log(f"MasterOrchestrator pid={os.getpid()} online | socket={self.cfg.socket_path}")
         if self.spawn_models:
-            self._spawn_llama_child("steward")
-            self._spawn_llama_child("executive")
             if self.cfg.dashboard_enabled and not _http_healthy(self.cfg.dashboard_host, self.cfg.dashboard_port):
                 try:
                     from .dashboard import GemmaOSDashboardServer
@@ -253,6 +297,9 @@ class MasterOrchestrator:
                 except OSError as exc:
                     self._log(f"Dashboard bind skipped: {exc}")
                     self._dashboard = None
+            # Stage 1: Load Steward-E4B first; Stage 2 (background thread): Executive-26B + PowerConf Voice
+            self._spawn_llama_child("steward")
+            threading.Thread(target=self._staged_model_and_voice_boot, daemon=True).start()
         self.write_state_snapshot()
 
     def run_forever(self) -> None:
@@ -302,7 +349,7 @@ class MasterOrchestrator:
         try:
             from .duplex_audio import VoiceDaemonManager
 
-            VoiceDaemonManager(self.cfg).stop()
+            VoiceDaemonManager(self.cfg).stop(preserve_autostart=True)
         except Exception:
             pass
         dash = getattr(self, "_dashboard", None)
@@ -312,7 +359,10 @@ class MasterOrchestrator:
             except Exception:
                 pass
             self._dashboard = None
-        for _, (proc, lf) in list(self._children.items()):
+        with self._child_lock:
+            children_items = list(self._children.items())
+            self._children.clear()
+        for _, (proc, lf) in children_items:
             if proc.poll() is None:
                 proc.terminate()
                 try:
@@ -320,7 +370,6 @@ class MasterOrchestrator:
                 except subprocess.TimeoutExpired:
                     proc.kill()
             lf.close()
-        self._children.clear()
         self.socket_daemon.shutdown()
         for fpath in (self.pid_file, self.state_file):
             if os.path.exists(fpath):
@@ -367,15 +416,43 @@ def stop_orchestrator(cfg: GemmaOSConfig) -> Dict[str, Any]:
     pid = info.get("pid")
     if not info["running"] or not pid:
         return {"stopped": False, "reason": "Orchestrator not running"}
+    child_pids = list((info.get("state") or {}).get("child_pids", {}).values())
     os.kill(int(pid), signal.SIGTERM)
-    deadline = time.monotonic() + cfg.healthcheck_interval_seconds
+    deadline = time.monotonic() + max(20.0, cfg.healthcheck_interval_seconds)
     while time.monotonic() < deadline:
         try:
             os.kill(int(pid), 0)
             time.sleep(0.2)
         except OSError:
             return {"stopped": True, "pid": pid}
-    return {"stopped": False, "pid": pid, "reason": "Timeout waiting for SIGTERM"}
+
+    # Escalate to SIGKILL so two 26B CUDA0 / USB-UAS model instances can NEVER overlap on MAXN!
+    for cpid in child_pids:
+        try:
+            os.kill(int(cpid), signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        os.kill(int(pid), signal.SIGKILL)
+    except OSError:
+        pass
+    kill_deadline = time.monotonic() + 3.0
+    while time.monotonic() < kill_deadline:
+        try:
+            os.kill(int(pid), 0)
+            time.sleep(0.1)
+        except OSError:
+            break
+    for fpath in (
+        os.path.join(cfg.data_dir, "orchestrator.pid"),
+        os.path.join(cfg.data_dir, "orchestrator_state.json"),
+    ):
+        if os.path.exists(fpath):
+            try:
+                os.remove(fpath)
+            except OSError:
+                pass
+    return {"stopped": True, "pid": pid, "escalated_sigkill": True}
 
 
 def launch_detached_orchestrator(cfg: GemmaOSConfig, *, no_models: bool = False) -> Dict[str, Any]:

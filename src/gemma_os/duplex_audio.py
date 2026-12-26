@@ -1086,6 +1086,13 @@ class VoiceDaemonManager:
             "updated_at_epoch": float(st.get("updated_at_epoch", 0.0)),
         }
 
+    def should_autostart(self) -> bool:
+        """Returns True if PowerConf is attached and voice was left enabled across reboot/restart."""
+        if discover_alsa_card_by_name(self.cfg.powerconf_card_name) is None:
+            return False
+        ctrl = _read_json_if_exists(self.control_file)
+        return bool(ctrl.get("voice_enabled", True))
+
     def start(self) -> Dict[str, Any]:
         existing = self._read_live_pid()
         if existing is not None:
@@ -1100,6 +1107,7 @@ class VoiceDaemonManager:
         prev_ctrl = _read_json_if_exists(self.control_file)
         wake_on = bool(prev_ctrl.get("wakeword_enabled", self.cfg.voice_wakeword_enabled))
         ctrl = {
+            "voice_enabled": True,
             "muted": False,
             "shush_seq": 0,
             "wakeword_enabled": wake_on,
@@ -1142,10 +1150,11 @@ class VoiceDaemonManager:
             pfh.write(f"{proc.pid}\n")
         return self.get_status()
 
-    def stop(self) -> Dict[str, Any]:
+    def stop(self, *, preserve_autostart: bool = False) -> Dict[str, Any]:
         prev_ctrl = _read_json_if_exists(self.control_file)
         was_muted = bool(prev_ctrl.get("muted", False))
         wake_on = bool(prev_ctrl.get("wakeword_enabled", self.cfg.voice_wakeword_enabled))
+        keep_voice_enabled = bool(prev_ctrl.get("voice_enabled", True)) if preserve_autostart else False
         pid = self._read_live_pid()
         if pid is not None:
             try:
@@ -1181,6 +1190,7 @@ class VoiceDaemonManager:
         _atomic_write_json(
             self.control_file,
             {
+                "voice_enabled": keep_voice_enabled,
                 "muted": False,
                 "shush_seq": 0,
                 "wakeword_enabled": wake_on,

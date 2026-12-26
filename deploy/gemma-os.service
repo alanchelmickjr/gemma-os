@@ -1,0 +1,27 @@
+[Unit]
+Description=GemmaOS (Gemma-Prime) Dual-Model Orchestrator, Command Deck & PowerConf Voice
+After=network-online.target sound.target user@1001.service
+Wants=network-online.target user@1001.service
+RequiresMountsFor=/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f
+
+[Service]
+Type=simple
+User=robot
+Group=robot
+WorkingDirectory=/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/gemma-os
+Environment=HOME=/home/robot
+Environment=XDG_RUNTIME_DIR=/run/user/1001
+Environment=PULSE_RUNTIME_PATH=/run/user/1001/pulse
+Environment=PYTHONPATH=/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/gemma-os/src
+Environment=TMPDIR=/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/dexter-work-20260912/tmp
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -B -m gemma_os.cli up --foreground
+TimeoutStopSec=25
+KillMode=control-group
+Restart=on-failure
+RestartSec=6
+StandardOutput=append:/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/gemma-os/logs/master_orchestrator.log
+StandardError=append:/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/gemma-os/logs/master_orchestrator.log
+
+[Install]
+WantedBy=multi-user.target

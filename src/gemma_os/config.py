@@ -221,6 +221,8 @@ class GemmaOSConfig:
         data_dir = get_str("GEMMA_OS_DATA_DIR", os.path.join(storage_root, "gemma-os", "data"))
         log_dir = get_str("GEMMA_OS_LOG_DIR", os.path.join(storage_root, "gemma-os", "logs"))
         tmp_dir = get_str("GEMMA_OS_TMP_DIR", os.path.join(storage_root, "dexter-work-20260912", "tmp"))
+        if os.path.isdir(storage_root):
+            os.environ["TMPDIR"] = tmp_dir
 
         cfg = cls(
             storage_root=storage_root,

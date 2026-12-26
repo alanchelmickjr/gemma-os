@@ -199,6 +199,31 @@ class OrchestratorChatAndDuplexAudioTest(unittest.TestCase):
         self.assertTrue(is_sleep_standby_command("Go to sleep"))
         self.assertFalse(is_sleep_standby_command("Do not stand by while running tests across all local repos"))
 
+        from gemma_os.duplex_audio import PowerConfLedController, VoiceDaemonManager
+
+        noop_leds = PowerConfLedController(
+            self.cfg,
+            hidraw_path=None,
+            mute_brightness_path=None,
+            write_report_fn=lambda _p, _b: 3,
+        )
+        vmgr = VoiceDaemonManager(self.cfg, led_controller=noop_leds, set_pa_mute_fn=lambda _s, _m: None)
+        with open(vmgr.control_file, "w", encoding="utf-8") as cfh:
+            json.dump({"voice_enabled": True, "muted": False, "wakeword_enabled": True}, cfh)
+        vmgr.stop(preserve_autostart=True)
+        with open(vmgr.control_file, "r", encoding="utf-8") as cfh:
+            self.assertTrue(json.load(cfh)["voice_enabled"])
+        vmgr.stop(preserve_autostart=False)
+        with open(vmgr.control_file, "r", encoding="utf-8") as cfh:
+            self.assertFalse(json.load(cfh)["voice_enabled"])
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        unit_path = os.path.join(repo_root, "deploy", "gemma-os.service")
+        self.assertTrue(os.path.isfile(unit_path))
+        with open(unit_path, "r", encoding="utf-8") as ufh:
+            unit_txt = ufh.read()
+        self.assertIn("RequiresMountsFor=/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f", unit_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
