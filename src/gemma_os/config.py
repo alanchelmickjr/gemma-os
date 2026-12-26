@@ -129,6 +129,7 @@ class GemmaOSConfig:
     asr_num_threads: int
     audio_preroll_ms: int
     audio_digital_pregain: float
+    audio_wavelet_denoise_enabled: bool
     kokoro_sample_rate_hz: int
     audio_capture_latency_ms: int
     vad_speech_threshold: float
@@ -357,6 +358,7 @@ class GemmaOSConfig:
             asr_num_threads=int(get_str("ASR_NUM_THREADS", "2")),
             audio_preroll_ms=int(get_str("AUDIO_PREROLL_MS", "450")),
             audio_digital_pregain=float(get_str("AUDIO_DIGITAL_PREGAIN", "1.75")),
+            audio_wavelet_denoise_enabled=_parse_bool(get_str("AUDIO_WAVELET_DENOISE_ENABLED", "false")),
             kokoro_sample_rate_hz=int(get_str("KOKORO_SAMPLE_RATE_HZ", "24000")),
             audio_capture_latency_ms=int(get_str("AUDIO_CAPTURE_LATENCY_MS", "40")),
             vad_speech_threshold=float(get_str("VAD_SPEECH_THRESHOLD", "0.35")),

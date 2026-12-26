@@ -1072,6 +1072,10 @@ class AlwaysOpenPowerConfEars:
                 on_speech_onset()
 
             samples_16k = self._prepend_preroll(seg_start, seg_raw)
+            if self.cfg.audio_wavelet_denoise_enabled:
+                from .wavelets import wavelet_denoise_speech_16k
+
+                samples_16k = wavelet_denoise_speech_16k(samples_16k)
             stream = self.recognizer.create_stream()
             stream.accept_waveform(self.cfg.asr_sample_rate_hz, samples_16k)
             self.recognizer.decode_stream(stream)
