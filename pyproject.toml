@@ -19,3 +19,6 @@ gemma-os = "gemma_os.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+gemma_os = ["ui/*.html"]
