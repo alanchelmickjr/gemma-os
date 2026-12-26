@@ -154,14 +154,23 @@ class BidirectionalSocketMcpAndSubagentTest(unittest.TestCase):
         graph = SalienceMemoryGraph(self.cfg)
         try:
             runner = FrontierSubagentRunner(self.cfg, graph, exec_fn=fake_exec)
-            repo_dir = os.path.join(self.cfg.storage_root, "gemma-os")
+            repo_dir = os.path.join(self.test_root, "isolated_repo")
+            os.makedirs(repo_dir, exist_ok=True)
+            import subprocess as _sp
+            _sp.run(["git", "init", repo_dir], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, check=True)
+            _sp.run(
+                ["git", "-C", repo_dir, "symbolic-ref", "HEAD", "refs/heads/feat/test-scope"],
+                stdout=_sp.DEVNULL,
+                stderr=_sp.DEVNULL,
+                check=True,
+            )
 
             # Read-only order MUST force `--mode plan` on agy and `--approval-mode plan` on gemini
             ro_order = SubagentWorkOrder(
                 work_order_id="wo_ro_01",
                 issued_by_frame_id="af_test_01",
                 objective="Audit salience decay boundary conditions without touching files",
-                git_branch_required="feat/bidirectional-mcp-socket-bridge",
+                git_branch_required="feat/test-scope",
                 repo_root=repo_dir,
                 write_lease=WriteLease(
                     lease_id="lease_ro",
@@ -187,7 +196,7 @@ class BidirectionalSocketMcpAndSubagentTest(unittest.TestCase):
                 work_order_id="wo_write_02",
                 issued_by_frame_id="af_test_01",
                 objective="Update memory_graph docstring only",
-                git_branch_required="feat/bidirectional-mcp-socket-bridge",
+                git_branch_required="feat/test-scope",
                 repo_root=repo_dir,
                 write_lease=WriteLease(
                     lease_id="lease_w",
