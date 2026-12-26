@@ -720,7 +720,11 @@ class AlwaysOpenPowerConfEars:
             stream.accept_waveform(self.cfg.asr_sample_rate_hz, samples_16k)
             self.recognizer.decode_stream(stream)
             text = stream.result.text.strip()
-            if len(_WORD_CHAR_RE.findall(text)) < 2:
+            if self.cfg.asr_language.lower().startswith("en"):
+                text = re.sub(r"[\u3000-\u9fff\uf900-\ufaff]+", " ", text).strip()
+                if len(re.findall(r"[A-Za-z0-9]", text)) < 2:
+                    return None
+            elif len(_WORD_CHAR_RE.findall(text)) < 2:
                 return None
             return text
         return None
@@ -1102,7 +1106,7 @@ def run_full_duplex_voice_loop(
             leds.set_state("THINKING")
             _publish_state("THINKING")
 
-            turn = session.process_turn(safe_utt)
+            turn = session.process_turn(safe_utt, channel="VOICE")
             if turn.get("trained_realtime"):
                 _voice_log("Real-time plasticity applied from voice correction")
 
@@ -1111,11 +1115,16 @@ def run_full_duplex_voice_loop(
             recent_turns.append(
                 {
                     "seq": turn_seq,
-                    "timestamp_epoch": time.time(),
+                    "turn_id": turn.get("turn_id", 0),
+                    "timestamp_epoch": turn.get("created_at_epoch") or time.time(),
                     "user_text": safe_utt,
                     "reply_text": reply,
                     "frame_id": turn.get("frame_id"),
                     "recalled_count": turn.get("recalled_count", 0),
+                    "completion_tokens": turn.get("completion_tokens", 0),
+                    "elapsed_ms": turn.get("elapsed_ms", 0.0),
+                    "tokens_per_sec": turn.get("tokens_per_sec", 0.0),
+                    "tool_count": len(turn.get("tool_calls") or []),
                     "trained_realtime": bool(turn.get("trained_realtime")),
                     "superseded_node_id": turn.get("superseded_node_id"),
                     "correction_node_id": turn.get("correction_node_id"),

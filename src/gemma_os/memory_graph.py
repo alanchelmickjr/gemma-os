@@ -111,6 +111,29 @@ CREATE TABLE IF NOT EXISTS consolidation_candidates (
     sft_pair_json    TEXT    NOT NULL,
     exported_to_lora INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS temporal_dialogue_stream (
+    turn_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at_epoch  REAL    NOT NULL,
+    channel           TEXT    NOT NULL DEFAULT 'TEXT',
+    user_text         TEXT    NOT NULL,
+    reply_text        TEXT    NOT NULL,
+    frame_id          TEXT,
+    prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    elapsed_ms        REAL    NOT NULL DEFAULT 0.0,
+    tokens_per_sec    REAL    NOT NULL DEFAULT 0.0,
+    recalled_count    INTEGER NOT NULL DEFAULT 0,
+    tool_count        INTEGER NOT NULL DEFAULT 0,
+    salience_score    REAL    NOT NULL DEFAULT 0.0,
+    pinned_high_value INTEGER NOT NULL DEFAULT 0,
+    digest_node_id    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_dialogue_stream_epoch
+    ON temporal_dialogue_stream(created_at_epoch DESC);
+CREATE INDEX IF NOT EXISTS idx_dialogue_stream_pinned
+    ON temporal_dialogue_stream(pinned_high_value, salience_score DESC, created_at_epoch DESC);
 """
 
 
@@ -989,6 +1012,15 @@ class SalienceMemoryGraph:
         mean_sal = round(sum(retained_values) / len(retained_values), 4) if retained_values else 0.0
         max_sal = round(max(retained_values), 4) if retained_values else 0.0
 
+        stream_agg = self._conn.execute(
+            """
+            SELECT COUNT(*) AS turns_cnt,
+                   COALESCE(SUM(CASE WHEN pinned_high_value = 1 THEN 1 ELSE 0 END), 0) AS pinned_cnt,
+                   COALESCE(SUM(completion_tokens), 0) AS total_comp_tokens
+            FROM temporal_dialogue_stream
+            """
+        ).fetchone()
+
         return {
             "status_counts": status_counts,
             "kind_counts": kind_counts,
@@ -1003,6 +1035,9 @@ class SalienceMemoryGraph:
             "recalled_unique_nodes": int(rec_agg["unique_recalled"]),
             "frames_published": frames_cnt,
             "lora_candidates_total": lora_cnt,
+            "dialogue_turns_total": int(stream_agg["turns_cnt"]),
+            "pinned_high_value_turns": int(stream_agg["pinned_cnt"]),
+            "total_completion_tokens": int(stream_agg["total_comp_tokens"]),
             "db_size_kib": db_size_kib,
             "top_memories": scored_nodes[:10],
             "latest_frame": self.get_latest_attention_frame(),
@@ -1010,3 +1045,147 @@ class SalienceMemoryGraph:
             "open_loops": self.list_open_loops(),
             "plasticity": self.plasticity.get_status(),
         }
+
+    @_locked
+    def append_dialogue_turn(
+        self,
+        *,
+        user_text: str,
+        reply_text: str,
+        channel: str = "TEXT",
+        frame_id: Optional[str] = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        elapsed_ms: float = 0.0,
+        tokens_per_sec: float = 0.0,
+        recalled_count: int = 0,
+        tool_count: int = 0,
+        salience_score: float = 0.0,
+        pinned_high_value: bool = False,
+        digest_node_id: Optional[str] = None,
+        now_epoch: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        ts = float(now_epoch if now_epoch is not None else time.time())
+        ch = (channel or "TEXT").strip().upper()
+        safe_u = scrub_potential_secrets(user_text or "")
+        safe_r = scrub_potential_secrets(reply_text or "")
+        cur = self._conn.execute(
+            """
+            INSERT INTO temporal_dialogue_stream (
+                created_at_epoch, channel, user_text, reply_text, frame_id,
+                prompt_tokens, completion_tokens, elapsed_ms, tokens_per_sec,
+                recalled_count, tool_count, salience_score, pinned_high_value, digest_node_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ts,
+                ch,
+                safe_u,
+                safe_r,
+                frame_id,
+                int(prompt_tokens),
+                int(completion_tokens),
+                round(float(elapsed_ms), 1),
+                round(float(tokens_per_sec), 2),
+                int(recalled_count),
+                int(tool_count),
+                round(float(salience_score), 4),
+                1 if pinned_high_value else 0,
+                digest_node_id,
+            ),
+        )
+        self._conn.commit()
+        turn_id = int(cur.lastrowid or 0)
+        return {
+            "turn_id": turn_id,
+            "created_at_epoch": ts,
+            "channel": ch,
+            "user_text": safe_u,
+            "reply_text": safe_r,
+            "frame_id": frame_id,
+            "prompt_tokens": int(prompt_tokens),
+            "completion_tokens": int(completion_tokens),
+            "elapsed_ms": round(float(elapsed_ms), 1),
+            "tokens_per_sec": round(float(tokens_per_sec), 2),
+            "recalled_count": int(recalled_count),
+            "tool_count": int(tool_count),
+            "salience_score": round(float(salience_score), 4),
+            "pinned_high_value": bool(pinned_high_value),
+            "digest_node_id": digest_node_id,
+        }
+
+    @_locked
+    def update_dialogue_turn_digest(
+        self,
+        turn_id: int,
+        *,
+        salience_score: float,
+        pinned_high_value: bool,
+        digest_node_id: Optional[str] = None,
+    ) -> None:
+        self._conn.execute(
+            """
+            UPDATE temporal_dialogue_stream
+               SET salience_score = ?,
+                   pinned_high_value = ?,
+                   digest_node_id = COALESCE(?, digest_node_id)
+             WHERE turn_id = ?
+            """,
+            (
+                round(float(salience_score), 4),
+                1 if pinned_high_value else 0,
+                digest_node_id,
+                int(turn_id),
+            ),
+        )
+        self._conn.commit()
+
+    @_locked
+    def list_dialogue_turns(
+        self,
+        *,
+        limit: int = 80,
+        pinned_only: bool = False,
+    ) -> List[Dict[str, Any]]:
+        lim = max(1, min(500, int(limit)))
+        if pinned_only:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM temporal_dialogue_stream
+                 WHERE pinned_high_value = 1
+                 ORDER BY salience_score DESC, created_at_epoch DESC
+                 LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM temporal_dialogue_stream
+                 ORDER BY created_at_epoch DESC, turn_id DESC
+                 LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+            rows = list(reversed(rows))
+
+        return [
+            {
+                "turn_id": int(r["turn_id"]),
+                "created_at_epoch": float(r["created_at_epoch"]),
+                "channel": str(r["channel"]),
+                "user_text": str(r["user_text"]),
+                "reply_text": str(r["reply_text"]),
+                "frame_id": r["frame_id"],
+                "prompt_tokens": int(r["prompt_tokens"]),
+                "completion_tokens": int(r["completion_tokens"]),
+                "elapsed_ms": float(r["elapsed_ms"]),
+                "tokens_per_sec": float(r["tokens_per_sec"]),
+                "recalled_count": int(r["recalled_count"]),
+                "tool_count": int(r["tool_count"]),
+                "salience_score": float(r["salience_score"]),
+                "pinned_high_value": bool(r["pinned_high_value"]),
+                "digest_node_id": r["digest_node_id"],
+            }
+            for r in rows
+        ]

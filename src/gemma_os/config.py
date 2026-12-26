@@ -154,6 +154,15 @@ class GemmaOSConfig:
     sandbox_max_output_chars: int
     sandbox_max_tool_steps: int
 
+    # Continuous Temporal Stream, Free-RAM Hot Context & Async Steward Culling
+    free_ram_reserve_mib: int
+    ram_context_cache_max_mib: int
+    ram_context_min_prompt_tokens: int
+    ram_context_max_prompt_tokens: int
+    steward_preturn_sync: bool
+    steward_postturn_digest_enabled: bool
+    steward_digest_timeout_seconds: float
+
     def validate(self) -> None:
         weight_sum = (
             self.salience_weight_prediction_error
@@ -188,6 +197,10 @@ class GemmaOSConfig:
             raise ValueError("Sandbox command/network timeouts must be positive")
         if self.sandbox_max_output_chars < 256 or self.sandbox_max_tool_steps < 1:
             raise ValueError("SANDBOX_MAX_OUTPUT_CHARS >= 256 and SANDBOX_MAX_TOOL_STEPS >= 1 required")
+        if self.ram_context_min_prompt_tokens < 256 or self.ram_context_max_prompt_tokens < self.ram_context_min_prompt_tokens:
+            raise ValueError("Expected 256 <= RAM_CONTEXT_MIN_PROMPT_TOKENS <= RAM_CONTEXT_MAX_PROMPT_TOKENS")
+        if self.steward_digest_timeout_seconds <= 0.0:
+            raise ValueError("STEWARD_DIGEST_TIMEOUT_SECONDS must be positive")
 
     @classmethod
     def from_env(cls, dotenv_path: Optional[str] = None) -> "GemmaOSConfig":
@@ -339,6 +352,13 @@ class GemmaOSConfig:
             sandbox_net_timeout_seconds=float(get_str("SANDBOX_NET_TIMEOUT_SECONDS", "12")),
             sandbox_max_output_chars=int(get_str("SANDBOX_MAX_OUTPUT_CHARS", "8000")),
             sandbox_max_tool_steps=int(get_str("SANDBOX_MAX_TOOL_STEPS", "5")),
+            free_ram_reserve_mib=int(get_str("FREE_RAM_RESERVE_MIB", "8192")),
+            ram_context_cache_max_mib=int(get_str("RAM_CONTEXT_CACHE_MAX_MIB", "256")),
+            ram_context_min_prompt_tokens=int(get_str("RAM_CONTEXT_MIN_PROMPT_TOKENS", "2048")),
+            ram_context_max_prompt_tokens=int(get_str("RAM_CONTEXT_MAX_PROMPT_TOKENS", "20480")),
+            steward_preturn_sync=_parse_bool(get_str("STEWARD_PRETURN_SYNC", "false")),
+            steward_postturn_digest_enabled=_parse_bool(get_str("STEWARD_POSTTURN_DIGEST_ENABLED", "true")),
+            steward_digest_timeout_seconds=float(get_str("STEWARD_DIGEST_TIMEOUT_SECONDS", "18.0")),
         )
         cfg.validate()
         return cfg

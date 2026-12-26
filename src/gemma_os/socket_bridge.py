@@ -81,11 +81,42 @@ class GemmaOSService:
                     "workspace": self.cfg.sandbox_home_dir,
                     "tmp_dir": self.cfg.sandbox_tmp_dir,
                 },
+                "ram_context": self.coordinator.ram_context.get_status(),
                 "proprioception": dataclasses.asdict(snap),
             }
 
         if method == "graph_telemetry":
-            return self.graph.get_telemetry_summary()
+            tel = self.graph.get_telemetry_summary()
+            tel["ram_context"] = self.coordinator.ram_context.get_status()
+            return tel
+
+        if method == "chat_history":
+            turns = self.graph.list_dialogue_turns(
+                limit=int(p.get("limit", 100)),
+                pinned_only=bool(p.get("pinned_only", False)),
+            )
+            return {
+                "turns": turns,
+                "ram_context": self.coordinator.ram_context.get_status(),
+            }
+
+        if method == "chat_append_turn":
+            rec = self.graph.append_dialogue_turn(
+                user_text=str(p.get("user_text") or ""),
+                reply_text=str(p.get("reply_text") or ""),
+                channel=str(p.get("channel") or "TEXT"),
+                frame_id=p.get("frame_id"),
+                prompt_tokens=int(p.get("prompt_tokens", 0)),
+                completion_tokens=int(p.get("completion_tokens", 0)),
+                elapsed_ms=float(p.get("elapsed_ms", 0.0)),
+                tokens_per_sec=float(p.get("tokens_per_sec", 0.0)),
+                recalled_count=int(p.get("recalled_count", 0)),
+                tool_count=int(p.get("tool_count", 0)),
+                salience_score=float(p.get("salience_score", 0.25)),
+                pinned_high_value=bool(p.get("pinned_high_value", False)),
+            )
+            self.coordinator.ram_context.record_turn(rec)
+            return rec
 
         if method == "attention_frame":
             query = str(p.get("query") or p.get("user_message") or "")
@@ -97,7 +128,7 @@ class GemmaOSService:
                 last_exit_code=int(p.get("last_exit_code", 0)),
                 active_symbols=p.get("active_symbols"),
                 write_lease_active=bool(p.get("write_lease_active", False)),
-                use_live_steward_if_up=bool(p.get("use_live_steward_if_up", True)),
+                use_live_steward_if_up=p.get("use_live_steward_if_up"),
             )
 
         if method == "recall":
@@ -176,6 +207,9 @@ class GemmaOSService:
                 attention_frame=pre_frame if isinstance(pre_frame, dict) else None,
                 enable_thinking=bool(p.get("enable_thinking", False)),
                 enable_sandbox_tools=bool(sb_opt) if sb_opt is not None else None,
+                channel=str(p.get("channel", "TEXT")),
+                persist_to_stream=bool(p.get("persist_to_stream", True)),
+                async_steward_digest=bool(p.get("async_steward_digest", True)),
                 max_tokens=int(p.get("max_tokens", 1024)),
                 temperature=float(p.get("temperature", 0.2)),
             )

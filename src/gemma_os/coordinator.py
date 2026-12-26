@@ -1,8 +1,8 @@
 """Cooperative Dual-Model Heartbeat Coordinator (Navigator E4B + Executive 26B-A4B).
 
 Enforces single-bus GPU time-division multiplexing (so Steward and Executive
-never contend simultaneously for unified LPDDR4x bandwidth) and cooperative
-feed-forward steering via pinned AttentionFrames.
+never contend simultaneously for unified LPDDR4x bandwidth), dynamic Free-RAM
+continuous temporal context, and asynchronous post-turn Steward culling & digestion.
 """
 
 import contextlib
@@ -17,8 +17,9 @@ from typing import Any, Dict, Iterator, List, Optional
 
 from .config import GemmaOSConfig
 from .gates import StorageBoundaryGate
-from .memory_graph import SalienceMemoryGraph
+from .memory_graph import PRIORITY_TIERS, SalienceMemoryGraph
 from .proprioception import ProprioceptiveSnapshot
+from .ram_context import FreeRamContextManager, approx_tokens
 from .salience import SalienceSignals
 from .sandbox import GemmaToolHarness, extract_executive_tool_call
 from .vault import scrub_potential_secrets
@@ -30,6 +31,20 @@ _STEWARD_SYSTEM_PROMPT = (
     '"user_correction": float, "commitment_loop": float, "rule_touch": float, '
     '"kind": "EPISODE"|"DECISION"|"CORRECTION"|"OPEN_LOOP"|"CONCEPT", '
     '"should_store": bool}. Never scold; steer constructively.'
+)
+
+_STEWARD_POSTTURN_DIGEST_PROMPT = (
+    "You are the 24/7 Memory Steward & Culler for GemmaOS. Digest the completed conversation turn "
+    "between Alan (Operator) and GemmaOS. Cull trivial small-talk (should_store=false), but ALWAYS store "
+    "and pin commitments/reminders/plans ('order drive tomorrow' -> kind='OPEN_LOOP', commitment_loop=0.95), "
+    "operator preferences/corrections (kind='CORRECTION'), architectural/hardware facts (kind='CONCEPT' or 'DECISION'), "
+    "and mark resolved open loops via resolved_loop_id when completed.\n"
+    "Return ONLY compact JSON:\n"
+    '{"should_store": bool, "kind": "OPEN_LOOP"|"DECISION"|"CORRECTION"|"CONCEPT"|"EPISODE", '
+    '"priority": "CRITICAL_LOCKED"|"OPERATIONAL_HIGH"|"EPISODIC_STANDARD"|"EPHEMERAL_NOISE", '
+    '"memory_summary": str, "pin_high_value": bool, '
+    '"prediction_error": float, "consequence": float, "user_correction": float, '
+    '"commitment_loop": float, "rule_touch": float, "resolved_loop_id": str|null}'
 )
 
 _EXECUTIVE_TOOLS_PROMPT = (
@@ -86,16 +101,38 @@ def _extract_first_json_object(raw: str) -> Optional[Dict[str, Any]]:
 
 
 def deterministic_signal_heuristics(user_text: str, last_exit_code: int = 0) -> Dict[str, Any]:
-    """Deterministic anchor detector backing up (or running ahead of) Steward E4B."""
-    lower = user_text.lower()
-    corr_markers = ("no ", "wrong", "stop", "don't", "do not", "never", "fix that", "instead")
-    loop_markers = ("todo", "remember to", "open loop", "next we need", "follow up", "later we must")
-    rule_markers = ("rule", "always", "never", "policy", "non-negotiable", "must not")
+    """Fast (<1 ms) deterministic anchor detector running ahead of Steward E4B."""
+    lower = f" {user_text.lower().strip()} "
+    corr_markers = (" no ", " no,", "wrong", "stop ", "don't ", "do not ", "never ", "fix that", "instead")
+    loop_markers = (
+        "todo",
+        "remember to",
+        "remember that",
+        "remind me",
+        "don't forget",
+        "dont forget",
+        "open loop",
+        "next we need",
+        "we need to",
+        "i need to",
+        "i will ",
+        "i'll ",
+        "tomorrow",
+        "tonight",
+        "next week",
+        "follow up",
+        "later we must",
+    )
+    rule_markers = (" rule", "always ", "never ", "policy", "non-negotiable", "must not")
 
     has_corr = any(m in lower for m in corr_markers)
-    has_loop = any(m in lower for m in loop_markers)
+    # Avoid classifying pure questions ("what do I need to do tomorrow?") as new commitments!
+    is_question_only = user_text.strip().endswith("?") and any(
+        q in lower for q in (" what ", " when ", " did i ", " do you ")
+    ) and "i will " not in lower and "remember that" not in lower
+    has_loop = (not is_question_only) and any(m in lower for m in loop_markers)
     has_rule = any(m in lower for m in rule_markers)
-    has_fault = last_exit_code != 0 or any(w in lower for w in ("error", "crash", "failed", "oom", "nan"))
+    has_fault = last_exit_code != 0 or any(w in lower for w in (" error", "crash", "failed", " oom", " nan "))
 
     kind = "EPISODE"
     if has_corr:
@@ -104,19 +141,31 @@ def deterministic_signal_heuristics(user_text: str, last_exit_code: int = 0) -> 
         kind = "OPEN_LOOP"
 
     return {
-        "scene_summary": user_text.strip()[:180],
+        "scene_summary": user_text.strip()[:220],
         "prediction_error": 0.40,
         "consequence": 0.85 if has_fault else 0.0,
         "user_correction": 0.95 if has_corr else 0.0,
-        "commitment_loop": 0.90 if has_loop else 0.0,
+        "commitment_loop": 0.92 if has_loop else 0.0,
         "rule_touch": 0.80 if has_rule else 0.0,
         "kind": kind,
         "should_store": bool(has_corr or has_loop or has_rule or has_fault),
     }
 
 
+def _append_steward_audit_log(cfg: GemmaOSConfig, msg: str) -> None:
+    os.makedirs(cfg.log_dir, exist_ok=True)
+    log_path = os.path.join(cfg.log_dir, "master_orchestrator.log")
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    safe = scrub_potential_secrets(msg.replace("\n", " ")[:360])
+    try:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(f"[{stamp}] [STEWARD] {safe}\n")
+    except OSError:
+        pass
+
+
 class CooperativeCoordinator:
-    """Orchestrates Steward (E4B) -> SalienceMemoryGraph -> AttentionFrame -> Executive (26B-A4B)."""
+    """Orchestrates Steward (E4B) + SalienceMemoryGraph + FreeRamContextManager + Executive (26B-A4B)."""
 
     def __init__(
         self,
@@ -124,11 +173,13 @@ class CooperativeCoordinator:
         graph: SalienceMemoryGraph,
         arbiter: Optional[SingleBusGpuArbiter] = None,
         tool_harness: Optional[GemmaToolHarness] = None,
+        ram_context: Optional[FreeRamContextManager] = None,
     ) -> None:
         self.cfg = cfg
         self.graph = graph
         self.arbiter = arbiter or SingleBusGpuArbiter(cfg)
         self.tool_harness = tool_harness or GemmaToolHarness(cfg)
+        self.ram_context = ram_context or FreeRamContextManager(cfg, graph)
 
     def _post_chat_completion(
         self,
@@ -166,9 +217,9 @@ class CooperativeCoordinator:
         last_exit_code: int = 0,
         active_symbols: Optional[List[str]] = None,
         write_lease_active: bool = False,
-        use_live_steward_if_up: bool = True,
+        use_live_steward_if_up: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """PHASE_PRE_FRAME: Steward + deterministic anchors update graph and publish AttentionFrame."""
+        """PHASE_PRE_FRAME: <3 ms deterministic anchors + recall (or optional sync Steward)."""
         safe_message = scrub_potential_secrets(user_message)
         now_ts = time.time()
         snap: ProprioceptiveSnapshot = self.graph.sensor.capture(
@@ -180,8 +231,12 @@ class CooperativeCoordinator:
         heur = deterministic_signal_heuristics(safe_message, last_exit_code=last_exit_code)
         steward_parsed: Optional[Dict[str, Any]] = None
 
-        if use_live_steward_if_up:
-            steward_timeout = max(1.0, self.cfg.steward_preturn_budget_ms / 1000.0 * 10.0)
+        run_sync_steward = (
+            self.cfg.steward_preturn_sync
+            if use_live_steward_if_up is None
+            else (bool(use_live_steward_if_up) and self.cfg.steward_preturn_sync)
+        )
+        if run_sync_steward:
             try:
                 with self.arbiter.acquire_gpu_phase("PHASE_PRE_FRAME"):
                     resp = self._post_chat_completion(
@@ -201,7 +256,7 @@ class CooperativeCoordinator:
                         enable_thinking=False,
                         max_tokens=160,
                         temperature=0.1,
-                        timeout_sec=steward_timeout,
+                        timeout_sec=self.cfg.steward_digest_timeout_seconds,
                     )
                 content = resp["choices"][0]["message"].get("content", "")
                 steward_parsed = _extract_first_json_object(content)
@@ -213,15 +268,13 @@ class CooperativeCoordinator:
             merged["scene_summary"] = str(steward_parsed.get("scene_summary") or heur["scene_summary"])[:240]
             merged["prediction_error"] = float(steward_parsed.get("prediction_error", heur["prediction_error"]))
             for k in ("consequence", "user_correction", "commitment_loop", "rule_touch"):
-                if heur[k] > 0.0:
-                    merged[k] = max(float(heur[k]), float(steward_parsed.get(k, 0.0)))
-                else:
-                    merged[k] = 0.0
+                merged[k] = max(float(heur[k]), float(steward_parsed.get(k, 0.0)))
             cand_kind = str(steward_parsed.get("kind", heur["kind"]))
             if cand_kind in ("EPISODE", "DECISION", "CORRECTION", "OPEN_LOOP", "CONCEPT"):
                 merged["kind"] = cand_kind
             merged["should_store"] = bool(merged["should_store"] or steward_parsed.get("should_store", False))
 
+        pre_stored_node_id: Optional[str] = None
         if merged["should_store"]:
             signals = SalienceSignals(
                 prediction_error=merged["prediction_error"],
@@ -230,21 +283,191 @@ class CooperativeCoordinator:
                 commitment_loop=merged["commitment_loop"],
                 rule_touch=merged["rule_touch"],
             )
-            self.graph.ingest_node(
+            prio = "OPERATIONAL_HIGH" if merged["kind"] in ("OPEN_LOOP", "CORRECTION") else "EPISODIC_STANDARD"
+            pre_stored_node_id = self.graph.ingest_node(
                 kind=merged["kind"],
                 summary=merged["scene_summary"],
                 signals=signals,
+                priority=prio,
                 snapshot=snap,
                 now_epoch=now_ts,
             )
 
-        return self.graph.build_attention_frame(
+        frame = self.graph.build_attention_frame(
             query=safe_message,
             scene_summary=merged["scene_summary"],
             snapshot=snap,
             write_lease_active=write_lease_active,
             now_epoch=now_ts,
         )
+        if pre_stored_node_id:
+            frame["pre_ingested_node_id"] = pre_stored_node_id
+        return frame
+
+    def digest_completed_turn(
+        self,
+        turn_record: Dict[str, Any],
+        *,
+        pre_ingested_node_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """PHASE_STEWARD_DIGEST: Steward E4B culls and digests a completed exchange into memory + RAM bank."""
+        user_txt = str(turn_record.get("user_text") or "").strip()
+        reply_txt = str(turn_record.get("reply_text") or "").strip()
+        turn_id = int(turn_record.get("turn_id") or 0)
+        heur = deterministic_signal_heuristics(user_txt)
+
+        open_loops = self.graph.list_open_loops()[:6]
+        loops_compact = [
+            {"loop_id": lp["loop_id"], "summary": lp["summary"][:120]} for lp in open_loops
+        ]
+
+        parsed: Optional[Dict[str, Any]] = None
+        if self.cfg.steward_postturn_digest_enabled:
+            try:
+                with self.arbiter.acquire_gpu_phase("PHASE_STEWARD_DIGEST"):
+                    resp = self._post_chat_completion(
+                        host=self.cfg.steward_host,
+                        port=self.cfg.steward_port,
+                        messages=[
+                            {"role": "system", "content": _STEWARD_POSTTURN_DIGEST_PROMPT},
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(turn_record.get('created_at_epoch', time.time()))))}\n"
+                                    f"Channel: {turn_record.get('channel', 'TEXT')} | Tools used: {turn_record.get('tool_count', 0)}\n"
+                                    f"Active Open Loops: {json.dumps(loops_compact)}\n"
+                                    f"Operator: {user_txt[:900]}\n"
+                                    f"GemmaOS: {reply_txt[:900]}"
+                                ),
+                            },
+                        ],
+                        enable_thinking=False,
+                        max_tokens=220,
+                        temperature=0.1,
+                        timeout_sec=self.cfg.steward_digest_timeout_seconds,
+                    )
+                raw_content = str(resp["choices"][0]["message"].get("content") or "")
+                parsed = _extract_first_json_object(raw_content)
+            except (OSError, urllib.error.URLError, KeyError, ValueError):
+                parsed = None
+
+        should_store = bool(heur["should_store"])
+        kind = str(heur["kind"])
+        priority = "OPERATIONAL_HIGH" if kind in ("OPEN_LOOP", "CORRECTION") else "EPISODIC_STANDARD"
+        mem_summary = heur["scene_summary"]
+        pin_hv = bool(should_store or int(turn_record.get("tool_count", 0)) > 0)
+        resolved_loop_id: Optional[str] = None
+
+        pred_err = float(heur["prediction_error"])
+        conseq = float(heur["consequence"])
+        u_corr = float(heur["user_correction"])
+        c_loop = float(heur["commitment_loop"])
+        r_touch = float(heur["rule_touch"])
+
+        if parsed:
+            should_store = bool(should_store or parsed.get("should_store", False))
+            cand_kind = str(parsed.get("kind") or kind).upper()
+            if cand_kind in ("OPEN_LOOP", "DECISION", "CORRECTION", "CONCEPT", "EPISODE"):
+                kind = cand_kind
+            cand_prio = str(parsed.get("priority") or priority).upper()
+            if cand_prio in PRIORITY_TIERS:
+                priority = cand_prio
+            if parsed.get("memory_summary"):
+                mem_summary = str(parsed["memory_summary"]).strip()[:260]
+            pin_hv = bool(pin_hv or parsed.get("pin_high_value", False))
+            pred_err = max(pred_err, min(1.0, max(0.0, float(parsed.get("prediction_error", pred_err)))))
+            conseq = max(conseq, min(1.0, max(0.0, float(parsed.get("consequence", 0.0)))))
+            u_corr = max(u_corr, min(1.0, max(0.0, float(parsed.get("user_correction", 0.0)))))
+            c_loop = max(c_loop, min(1.0, max(0.0, float(parsed.get("commitment_loop", 0.0)))))
+            r_touch = max(r_touch, min(1.0, max(0.0, float(parsed.get("rule_touch", 0.0)))))
+            if kind == "OPEN_LOOP":
+                c_loop = max(c_loop, 0.90)
+            if isinstance(parsed.get("resolved_loop_id"), str) and parsed["resolved_loop_id"].strip():
+                resolved_loop_id = parsed["resolved_loop_id"].strip()
+
+        if resolved_loop_id and any(lp["loop_id"] == resolved_loop_id for lp in open_loops):
+            try:
+                self.graph.close_open_loop(resolved_loop_id, resolution_summary=mem_summary)
+                _append_steward_audit_log(self.cfg, f"Closed resolved open loop {resolved_loop_id} from turn #{turn_id}")
+            except Exception:
+                pass
+
+        stored_node_id = pre_ingested_node_id
+        if should_store and mem_summary:
+            if pre_ingested_node_id is None:
+                # Store newly culled Steward memory node
+                signals = SalienceSignals(
+                    prediction_error=pred_err,
+                    consequence=conseq,
+                    user_correction=u_corr,
+                    commitment_loop=c_loop,
+                    rule_touch=r_touch,
+                )
+                stored_node_id = self.graph.ingest_node(
+                    kind=kind,
+                    summary=mem_summary,
+                    signals=signals,
+                    priority=priority,
+                )
+                _append_steward_audit_log(
+                    self.cfg,
+                    f"Culled turn #{turn_id} -> stored {kind} ({priority}) {stored_node_id}: {mem_summary[:140]}",
+                )
+            elif parsed and parsed.get("memory_summary"):
+                # Refine pre-ingested raw user snippet with Steward's crisp summary
+                with self.graph._lock:
+                    self.graph._conn.execute(
+                        "UPDATE memory_nodes SET summary = ?, updated_at_epoch = ? WHERE node_id = ?",
+                        (scrub_potential_secrets(mem_summary), time.time(), pre_ingested_node_id),
+                    )
+                    self.graph._conn.commit()
+                _append_steward_audit_log(
+                    self.cfg,
+                    f"Refined pre-ingested {kind} {pre_ingested_node_id} from turn #{turn_id}: {mem_summary[:140]}",
+                )
+
+        sal_est = round(
+            min(
+                1.0,
+                0.25 * pred_err + 0.25 * conseq + 0.25 * u_corr + 0.15 * c_loop + 0.10 * r_touch + (0.25 if pin_hv else 0.0),
+            ),
+            4,
+        )
+        if turn_id > 0:
+            self.graph.update_dialogue_turn_digest(
+                turn_id,
+                salience_score=sal_est,
+                pinned_high_value=pin_hv,
+                digest_node_id=stored_node_id,
+            )
+            self.ram_context.promote_turn_in_ram(
+                turn_id,
+                salience_score=sal_est,
+                pinned_high_value=pin_hv,
+                digest_node_id=stored_node_id,
+            )
+
+        return {
+            "turn_id": turn_id,
+            "stored_node_id": stored_node_id,
+            "pinned_high_value": pin_hv,
+            "salience_score": sal_est,
+            "resolved_loop_id": resolved_loop_id,
+        }
+
+    def digest_completed_turn_async(
+        self,
+        turn_record: Dict[str, Any],
+        *,
+        pre_ingested_node_id: Optional[str] = None,
+    ) -> threading.Thread:
+        th = threading.Thread(
+            target=self.digest_completed_turn,
+            kwargs={"turn_record": turn_record, "pre_ingested_node_id": pre_ingested_node_id},
+            daemon=True,
+        )
+        th.start()
+        return th
 
     def run_executive_turn(
         self,
@@ -253,19 +476,37 @@ class CooperativeCoordinator:
         attention_frame: Optional[Dict[str, Any]] = None,
         enable_thinking: bool = False,
         enable_sandbox_tools: Optional[bool] = None,
+        channel: str = "TEXT",
+        persist_to_stream: bool = True,
+        async_steward_digest: bool = True,
         max_tokens: int = 1024,
         temperature: float = 0.2,
     ) -> Dict[str, Any]:
-        """PHASE_EXECUTIVE: Executive 26B-A4B consumes AttentionFrame + bounded bwrap/LAN/Web tool loop."""
+        """PHASE_EXECUTIVE: Executive 26B-A4B with continuous Free-RAM temporal context & bwrap tools."""
+        turn_t0 = time.monotonic()
+        now_epoch = time.time()
         safe_message = scrub_potential_secrets(user_message)
         frame = attention_frame or self.curate_pre_turn_frame(safe_message)
         tools_active = self.cfg.sandbox_tools_enabled if enable_sandbox_tools is None else bool(enable_sandbox_tools)
+        ch = (channel or "TEXT").strip().upper()
+        eff_max_tokens = min(max_tokens, 360) if ch == "VOICE" else max_tokens
 
+        temporal_ctx = self.ram_context.compose_temporal_context(safe_message, now_epoch=now_epoch)
+
+        voice_hint = (
+            " The operator is speaking over full-duplex voice: reply naturally in 1-3 crisp spoken sentences without markdown tables."
+            if ch == "VOICE"
+            else ""
+        )
         system_context = (
-            "You are GemmaOS (26B-A4B Executive ML & Code Architect). "
-            "Operate strictly within the cooperative AttentionFrame below. "
-            "Comprehend, diagnose, and architect accurately; respect mode and enforced_rules.\n\n"
-            f"ATTENTION_FRAME_JSON:\n{json.dumps(frame, indent=2)}"
+            "You are Gemma (GemmaOS 26B-A4B Executive ML & Code Co-Architect running locally on Alan's 64 GB Jetson AGX Xavier). "
+            "Speak naturally, directly, and concisely like a sharp human engineering partner—NEVER output fake sci-fi headers like "
+            "'[SYSTEM STATUS: ...]' or '[MODE: ...]'. Respect enforced_rules, track open_loops & temporal context accurately, "
+            "and use your Bubblewrap tools whenever live repo, system, LAN, or web verification helps."
+            + voice_hint
+            + "\n\n"
+            + temporal_ctx["context_block"]
+            + f"\n\nATTENTION_FRAME_JSON:\n{json.dumps(frame, indent=2)}"
             + (_EXECUTIVE_TOOLS_PROMPT if tools_active else "")
         )
         messages: List[Dict[str, str]] = [
@@ -278,27 +519,44 @@ class CooperativeCoordinator:
         resp: Dict[str, Any] = {}
         content_str = ""
         reasoning_str = ""
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        total_pred_ms = 0.0
 
         for step_idx in range(max_steps + 1):
+            step_t0 = time.monotonic()
             with self.arbiter.acquire_gpu_phase("PHASE_EXECUTIVE"):
                 resp = self._post_chat_completion(
                     host=self.cfg.executive_host,
                     port=self.cfg.executive_port,
                     messages=messages,
                     enable_thinking=enable_thinking,
-                    max_tokens=max_tokens,
+                    max_tokens=eff_max_tokens,
                     temperature=temperature,
                     timeout_sec=self.cfg.http_request_timeout_seconds,
                 )
+            step_ms = (time.monotonic() - step_t0) * 1000.0
             choice_msg = resp["choices"][0]["message"]
             content_str = str(choice_msg.get("content") or "").strip()
             reasoning_str = str(choice_msg.get("reasoning_content") or "").strip()
+
+            usage = resp.get("usage") or {}
+            timings = resp.get("timings") or {}
+            p_tok = int(usage.get("prompt_tokens") or timings.get("prompt_n") or 0)
+            c_tok = int(
+                usage.get("completion_tokens")
+                or timings.get("predicted_n")
+                or approx_tokens(content_str + reasoning_str)
+            )
+            pred_ms = float(timings.get("predicted_ms") or step_ms)
+            total_prompt_tokens = max(total_prompt_tokens, p_tok)
+            total_completion_tokens += c_tok
+            total_pred_ms += max(1.0, pred_ms)
 
             parsed_call = extract_executive_tool_call(content_str) if (tools_active and step_idx < max_steps) else None
             if parsed_call is None:
                 break
 
-            # Execute bwrap / repo / LAN / Internet tool OUTSIDE GPU lock so telemetry & Steward never block
             tool_name = parsed_call["tool"]
             tool_args = parsed_call["args"]
             tool_res = self.tool_harness.execute_tool(tool_name, tool_args)
@@ -323,10 +581,58 @@ class CooperativeCoordinator:
 
         if not content_str and reasoning_str:
             content_str = f"[Thinking trace reached token budget before final answer]\n{reasoning_str[-800:]}"
+
+        wall_elapsed_ms = round((time.monotonic() - turn_t0) * 1000.0, 1)
+        tok_per_sec = round(
+            (total_completion_tokens * 1000.0 / max(1.0, total_pred_ms)),
+            1,
+        )
+
+        turn_id = 0
+        if persist_to_stream and safe_message.strip():
+            recalls_cnt = len(frame.get("causal_recalls") or [])
+            pre_node = frame.get("pre_ingested_node_id")
+            turn_rec = self.graph.append_dialogue_turn(
+                user_text=safe_message,
+                reply_text=content_str,
+                channel=ch,
+                frame_id=frame.get("frame_id"),
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                elapsed_ms=wall_elapsed_ms,
+                tokens_per_sec=tok_per_sec,
+                recalled_count=recalls_cnt,
+                tool_count=len(tool_trace),
+                salience_score=0.75 if pre_node else 0.25,
+                pinned_high_value=bool(pre_node or tool_trace),
+                digest_node_id=pre_node,
+                now_epoch=now_epoch,
+            )
+            turn_id = int(turn_rec["turn_id"])
+            self.ram_context.record_turn(turn_rec)
+            if self.cfg.steward_postturn_digest_enabled:
+                if async_steward_digest:
+                    self.digest_completed_turn_async(turn_rec, pre_ingested_node_id=pre_node)
+                else:
+                    self.digest_completed_turn(turn_rec, pre_ingested_node_id=pre_node)
+
         return {
+            "turn_id": turn_id,
+            "created_at_epoch": now_epoch,
             "frame_id": frame["frame_id"],
             "content": content_str,
             "reasoning_content": reasoning_str,
             "tool_calls": tool_trace,
+            "prompt_tokens": total_prompt_tokens,
+            "completion_tokens": total_completion_tokens,
+            "elapsed_ms": wall_elapsed_ms,
+            "tokens_per_sec": tok_per_sec,
+            "temporal_context": {
+                "now_local": temporal_ctx["now_local"],
+                "idle_since_prev_turn": temporal_ctx["idle_since_prev_turn"],
+                "dynamic_prompt_tokens": temporal_ctx["dynamic_prompt_tokens"],
+                "verbatim_turns_included": temporal_ctx["verbatim_turns_included"],
+                "pinned_episodes_included": temporal_ctx["pinned_episodes_included"],
+            },
             "timings": resp.get("timings", {}),
         }

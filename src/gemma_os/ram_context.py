@@ -1,0 +1,321 @@
+"""Dynamic Free-RAM Hot Context Bank & Continuous Temporal Stream Allocator for GemmaOS.
+
+Implements docs/CONTINUOUS_RAM_CONTEXT_SPEC.md:
+- Samples live /proc/meminfo (MemTotal / MemAvailable) on the 64 GB Jetson AGX Xavier.
+- Reserves FREE_RAM_RESERVE_MIB safety headroom and uses surplus unified RAM for:
+  1. Resident In-RAM High-Value Episode Bank (HotRamEpisodeBank) with <0.05 ms lookup.
+  2. Smoothly scaled active prompt token budget (zero compaction triggers or compaction cliffs!).
+- Injects explicit wall-clock temporal awareness (date, day-of-week, local time, elapsed delta
+  since previous turn, and timestamped continuous TEXT + VOICE turns) into every Executive turn.
+"""
+
+import re
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+from .config import GemmaOSConfig
+from .memory_graph import SalienceMemoryGraph
+
+_TOKEN_WORD_RE = re.compile(r"[a-z0-9_]{3,}")
+
+
+def approx_tokens(text: str) -> int:
+    return max(1, (len(text) + 3) // 4)
+
+
+def format_elapsed_delta(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 8:
+        return "just now"
+    if sec < 60:
+        return f"{sec}s ago"
+    mins = sec // 60
+    if mins < 60:
+        rem_s = sec % 60
+        return f"{mins}m {rem_s}s ago" if mins < 10 and rem_s else f"{mins}m ago"
+    hrs = mins // 60
+    if hrs < 24:
+        rem_m = mins % 60
+        return f"{hrs}h {rem_m}m ago" if rem_m else f"{hrs}h ago"
+    days = hrs // 24
+    rem_h = hrs % 24
+    return f"{days}d {rem_h}h ago" if rem_h else f"{days}d ago"
+
+
+def read_system_ram_mib(meminfo_path: str = "/proc/meminfo") -> Tuple[int, int]:
+    """Returns (total_mib, avail_mib) from /proc/meminfo."""
+    total_kib = 0
+    avail_kib = 0
+    try:
+        with open(meminfo_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    total_kib = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail_kib = int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return 16384, 8192
+    return total_kib // 1024, avail_kib // 1024
+
+
+class FreeRamContextManager:
+    """Manages resident free-RAM high-value context bank + continuous temporal stream assembly."""
+
+    def __init__(
+        self,
+        cfg: GemmaOSConfig,
+        graph: SalienceMemoryGraph,
+        ram_probe_fn: Optional[Callable[[], Tuple[int, int]]] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.graph = graph
+        self._ram_probe = ram_probe_fn or read_system_ram_mib
+        self._lock = threading.RLock()
+        self._recent_stream: List[Dict[str, Any]] = []
+        self._hot_bank: Dict[int, Dict[str, Any]] = {}
+        self._hot_bank_bytes = 0
+        self.hydrate_from_graph()
+
+    @staticmethod
+    def _entry_bytes(entry: Dict[str, Any]) -> int:
+        return len(str(entry.get("user_text", "")).encode("utf-8")) + len(
+            str(entry.get("reply_text", "")).encode("utf-8")
+        ) + 128
+
+    def _compute_budgets_locked(self) -> Dict[str, int]:
+        total_mib, avail_mib = self._ram_probe()
+        surplus_mib = max(0, avail_mib - self.cfg.free_ram_reserve_mib)
+
+        # Resident RAM cache ceiling: 5% of surplus unified RAM capped at RAM_CONTEXT_CACHE_MAX_MIB
+        cache_cap_mib = min(
+            self.cfg.ram_context_cache_max_mib,
+            max(8, surplus_mib // 20) if surplus_mib > 0 else 4,
+        )
+
+        # Dynamic active prompt token budget: scales linearly across 0..24 GiB surplus RAM
+        # without ever exceeding 70% of EXECUTIVE_CTX_TOKENS
+        hard_ctx_cap = min(self.cfg.ram_context_max_prompt_tokens, int(self.cfg.executive_ctx_tokens * 0.65))
+        min_toks = min(self.cfg.ram_context_min_prompt_tokens, hard_ctx_cap)
+        scale_ratio = min(1.0, float(surplus_mib) / 24576.0)
+        prompt_budget_tokens = int(min_toks + scale_ratio * max(0, hard_ctx_cap - min_toks))
+
+        return {
+            "total_ram_mib": total_mib,
+            "avail_ram_mib": avail_mib,
+            "reserve_ram_mib": self.cfg.free_ram_reserve_mib,
+            "surplus_ram_mib": surplus_mib,
+            "cache_cap_mib": cache_cap_mib,
+            "cache_cap_bytes": cache_cap_mib * 1024 * 1024,
+            "dynamic_prompt_tokens": prompt_budget_tokens,
+        }
+
+    def _evict_hot_bank_if_needed_locked(self, max_bytes: int) -> None:
+        if self._hot_bank_bytes <= max_bytes:
+            return
+        # Evict lowest salience + oldest entries ONLY if resident RAM bank exceeds dynamic free-RAM ceiling
+        ordered = sorted(
+            self._hot_bank.values(),
+            key=lambda e: (float(e.get("salience_score", 0.0)), float(e.get("created_at_epoch", 0.0))),
+        )
+        for item in ordered:
+            if self._hot_bank_bytes <= max_bytes:
+                break
+            tid = int(item["turn_id"])
+            removed = self._hot_bank.pop(tid, None)
+            if removed is not None:
+                self._hot_bank_bytes = max(0, self._hot_bank_bytes - self._entry_bytes(removed))
+
+    def hydrate_from_graph(self) -> None:
+        """Loads persistent temporal stream & pinned high-value turns into resident RAM on startup."""
+        with self._lock:
+            budgets = self._compute_budgets_locked()
+            self._recent_stream = self.graph.list_dialogue_turns(limit=240, pinned_only=False)
+            pinned = self.graph.list_dialogue_turns(limit=400, pinned_only=True)
+            self._hot_bank.clear()
+            self._hot_bank_bytes = 0
+            for item in pinned:
+                tid = int(item["turn_id"])
+                self._hot_bank[tid] = dict(item)
+                self._hot_bank_bytes += self._entry_bytes(item)
+            self._evict_hot_bank_if_needed_locked(budgets["cache_cap_bytes"])
+
+    def record_turn(self, turn_record: Dict[str, Any]) -> None:
+        """Appends a newly completed turn to the resident RAM stream (<0.05 ms)."""
+        with self._lock:
+            budgets = self._compute_budgets_locked()
+            rec = dict(turn_record)
+            self._recent_stream.append(rec)
+            if len(self._recent_stream) > 300:
+                self._recent_stream = self._recent_stream[-300:]
+            if rec.get("pinned_high_value"):
+                tid = int(rec["turn_id"])
+                if tid in self._hot_bank:
+                    self._hot_bank_bytes = max(0, self._hot_bank_bytes - self._entry_bytes(self._hot_bank[tid]))
+                self._hot_bank[tid] = rec
+                self._hot_bank_bytes += self._entry_bytes(rec)
+                self._evict_hot_bank_if_needed_locked(budgets["cache_cap_bytes"])
+
+    def promote_turn_in_ram(
+        self,
+        turn_id: int,
+        *,
+        salience_score: float,
+        pinned_high_value: bool,
+        digest_node_id: Optional[str] = None,
+    ) -> None:
+        """Promotes a turn into the resident Free-RAM High-Value Bank after Steward post-turn culling."""
+        with self._lock:
+            budgets = self._compute_budgets_locked()
+            target: Optional[Dict[str, Any]] = None
+            for item in reversed(self._recent_stream):
+                if int(item["turn_id"]) == int(turn_id):
+                    item["salience_score"] = round(float(salience_score), 4)
+                    item["pinned_high_value"] = bool(pinned_high_value)
+                    if digest_node_id:
+                        item["digest_node_id"] = digest_node_id
+                    target = dict(item)
+                    break
+
+            if pinned_high_value and target is not None:
+                tid = int(turn_id)
+                if tid in self._hot_bank:
+                    self._hot_bank_bytes = max(0, self._hot_bank_bytes - self._entry_bytes(self._hot_bank[tid]))
+                self._hot_bank[tid] = target
+                self._hot_bank_bytes += self._entry_bytes(target)
+                self._evict_hot_bank_if_needed_locked(budgets["cache_cap_bytes"])
+
+    @staticmethod
+    def _lexical_overlap(query_words: Set[str], entry: Dict[str, Any]) -> float:
+        if not query_words:
+            return 0.0
+        blob = f"{entry.get('user_text', '')} {entry.get('reply_text', '')}".lower()
+        ewords = set(_TOKEN_WORD_RE.findall(blob))
+        if not ewords:
+            return 0.0
+        return len(query_words & ewords) / float(max(1, len(query_words)))
+
+    def compose_temporal_context(
+        self,
+        current_user_text: str,
+        *,
+        now_epoch: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Assembles time-aware continuous stream + RAM-pinned high-value context within dynamic RAM budget."""
+        ts = float(now_epoch if now_epoch is not None else time.time())
+        local_tm = time.localtime(ts)
+        now_str = time.strftime("%Y-%m-%d %H:%M:%S %Z (%A)", local_tm)
+
+        with self._lock:
+            budgets = self._compute_budgets_locked()
+            total_budget = budgets["dynamic_prompt_tokens"]
+            verbatim_budget = int(total_budget * 0.62)
+            pinned_budget = max(256, total_budget - verbatim_budget)
+
+            last_turn_ts = (
+                float(self._recent_stream[-1]["created_at_epoch"])
+                if self._recent_stream
+                else None
+            )
+            idle_delta_str = (
+                format_elapsed_delta(ts - last_turn_ts)
+                if last_turn_ts is not None
+                else "first turn in stream"
+            )
+
+            # 1. Select chronological verbatim recent tail fitting verbatim_budget
+            tail_selected: List[Dict[str, Any]] = []
+            tail_ids: Set[int] = set()
+            used_verbatim_tokens = 0
+            for item in reversed(self._recent_stream):
+                stamp = time.strftime("%H:%M:%S", time.localtime(float(item["created_at_epoch"])))
+                age = format_elapsed_delta(ts - float(item["created_at_epoch"]))
+                snippet = (
+                    f"[{stamp} | {age} | {item.get('channel', 'TEXT')}]\n"
+                    f"Operator: {item.get('user_text', '')}\n"
+                    f"GemmaOS: {item.get('reply_text', '')}"
+                )
+                toks = approx_tokens(snippet)
+                if used_verbatim_tokens + toks > verbatim_budget and tail_selected:
+                    break
+                used_verbatim_tokens += toks
+                tail_selected.append({"turn_id": int(item["turn_id"]), "formatted": snippet})
+                tail_ids.add(int(item["turn_id"]))
+            tail_selected.reverse()
+
+            # 2. Select older RAM-pinned high-value episodes outside the immediate tail!
+            q_words = set(_TOKEN_WORD_RE.findall((current_user_text or "").lower()))
+            candidates = [
+                e for tid, e in self._hot_bank.items() if tid not in tail_ids
+            ]
+            candidates.sort(
+                key=lambda e: (
+                    float(e.get("salience_score", 0.5)) + 0.55 * self._lexical_overlap(q_words, e),
+                    float(e.get("created_at_epoch", 0.0)),
+                ),
+                reverse=True,
+            )
+
+            pinned_selected: List[str] = []
+            used_pinned_tokens = 0
+            for ep in candidates:
+                dt_stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ep["created_at_epoch"])))
+                age = format_elapsed_delta(ts - float(ep["created_at_epoch"]))
+                ep_reply = str(ep.get("reply_text", ""))
+                if len(ep_reply) > 700:
+                    ep_reply = ep_reply[:700] + "..."
+                block = (
+                    f"• [{dt_stamp} | {age} | SAL={float(ep.get('salience_score', 0.0)):.2f}] "
+                    f"Operator: {ep.get('user_text', '')} -> GemmaOS: {ep_reply}"
+                )
+                toks = approx_tokens(block)
+                if used_pinned_tokens + toks > pinned_budget:
+                    continue
+                used_pinned_tokens += toks
+                pinned_selected.append(block)
+
+            sections: List[str] = [
+                "TEMPORAL_AWARENESS_AND_RAM_BUDGET:\n"
+                f"- Current Local Time: {now_str}\n"
+                f"- Time Since Operator's Previous Message: {idle_delta_str}\n"
+                f"- Unified RAM Free: {budgets['avail_ram_mib']} MiB "
+                f"(Dynamic Continuous Context Budget: {total_budget} tokens; "
+                f"Resident High-Value RAM Episodes: {len(self._hot_bank)})"
+            ]
+            if pinned_selected:
+                sections.append(
+                    "HIGH_VALUE_RAM_PINNED_HISTORY (Older high-salience exchanges retained in RAM):\n"
+                    + "\n".join(pinned_selected)
+                )
+            if tail_selected:
+                sections.append(
+                    "CONTINUOUS_TEMPORAL_DIALOGUE_STREAM (Most recent chronological turns):\n"
+                    + "\n\n".join(t["formatted"] for t in tail_selected)
+                )
+
+            return {
+                "now_local": now_str,
+                "idle_since_prev_turn": idle_delta_str,
+                "dynamic_prompt_tokens": total_budget,
+                "used_context_tokens": used_verbatim_tokens + used_pinned_tokens,
+                "verbatim_turns_included": len(tail_selected),
+                "pinned_episodes_included": len(pinned_selected),
+                "hot_bank_count": len(self._hot_bank),
+                "hot_bank_bytes": self._hot_bank_bytes,
+                "context_block": "\n\n".join(sections),
+            }
+
+    def get_status(self) -> Dict[str, Any]:
+        with self._lock:
+            budgets = self._compute_budgets_locked()
+            return {
+                "total_ram_mib": budgets["total_ram_mib"],
+                "avail_ram_mib": budgets["avail_ram_mib"],
+                "reserve_ram_mib": budgets["reserve_ram_mib"],
+                "surplus_ram_mib": budgets["surplus_ram_mib"],
+                "cache_cap_mib": budgets["cache_cap_mib"],
+                "dynamic_prompt_tokens": budgets["dynamic_prompt_tokens"],
+                "resident_stream_turns": len(self._recent_stream),
+                "hot_pinned_episodes": len(self._hot_bank),
+                "hot_ram_bytes": self._hot_bank_bytes,
+            }

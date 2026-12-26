@@ -166,12 +166,25 @@ class ConversationalSession:
             "/think [on|off] | /train | /consolidate | /quit",
         )
 
-    def process_turn(self, user_text: str) -> Dict[str, Any]:
-        """Processes one conversational turn with secret scrubbing and real-time correction plasticity."""
+    def process_turn(self, user_text: str, *, channel: str = "TEXT") -> Dict[str, Any]:
+        """Processes one conversational turn with secret scrubbing, continuous RAM stream, and plasticity."""
+        import time as _time
+
         raw_stripped = user_text.strip()
         if not raw_stripped:
-            return {"reply": "", "trained_realtime": False, "secret_redacted": False, "tool_calls": []}
+            return {
+                "reply": "",
+                "trained_realtime": False,
+                "secret_redacted": False,
+                "tool_calls": [],
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "elapsed_ms": 0.0,
+                "tokens_per_sec": 0.0,
+            }
 
+        turn_t0 = _time.monotonic()
+        now_epoch = _time.time()
         cleaned = scrub_potential_secrets(raw_stripped)
         secret_redacted = cleaned != raw_stripped
 
@@ -180,6 +193,11 @@ class ConversationalSession:
         new_correction_id: Optional[str] = None
         executive_offline = False
         tool_calls: List[Dict[str, Any]] = []
+        prompt_tokens = 0
+        completion_tokens = 0
+        elapsed_ms = 0.0
+        tokens_per_sec = 0.0
+        turn_id = 0
 
         # Zero-flag real-time learning when operator corrects prior turn!
         if is_conversational_correction(cleaned):
@@ -211,39 +229,66 @@ class ConversationalSession:
                 new_correction_id = st_res["node_id"]
                 trained_realtime = True
 
-        # Build fresh pre-turn AttentionFrame reflecting any brand-new belief revision
+        # Build fresh pre-turn AttentionFrame (<3ms) reflecting any brand-new belief revision
         frame = self.client.call("attention_frame", {"query": cleaned})
         self.last_frame = frame
         self.last_recalled_node_ids = [
             str(item["node_id"]) for item in frame.get("causal_recalls", [])
         ]
 
-        # Compose bounded dialogue context + scrubbed current user turn
-        dialogue_lines: List[str] = []
-        for prev_u, prev_a in self.history[-self.cfg.chat_history_max_turns :]:
-            dialogue_lines.append(f"Operator: {prev_u}\nGemmaOS: {prev_a}")
-        composed_prompt = (
-            ("\n\n".join(dialogue_lines) + f"\n\nOperator: {cleaned}")
-            if dialogue_lines
-            else cleaned
-        )
-
         if self.reply_fn is not None:
+            dialogue_lines: List[str] = []
+            for prev_u, prev_a in self.history[-self.cfg.chat_history_max_turns :]:
+                dialogue_lines.append(f"Operator: {prev_u}\nGemmaOS: {prev_a}")
+            composed_prompt = (
+                ("\n\n".join(dialogue_lines) + f"\n\nOperator: {cleaned}")
+                if dialogue_lines
+                else cleaned
+            )
             reply_text = self.reply_fn(composed_prompt, frame)
+            elapsed_ms = round(max(1.0, (_time.monotonic() - turn_t0) * 1000.0), 1)
+            completion_tokens = max(1, (len(reply_text) + 3) // 4)
+            tokens_per_sec = round(completion_tokens * 1000.0 / elapsed_ms, 1)
+            appended = self.client.call(
+                "chat_append_turn",
+                {
+                    "user_text": cleaned,
+                    "reply_text": reply_text,
+                    "channel": channel,
+                    "frame_id": frame.get("frame_id"),
+                    "completion_tokens": completion_tokens,
+                    "elapsed_ms": elapsed_ms,
+                    "tokens_per_sec": tokens_per_sec,
+                    "recalled_count": len(self.last_recalled_node_ids),
+                    "pinned_high_value": trained_realtime,
+                },
+            )
+            turn_id = int(appended.get("turn_id", 0))
+            now_epoch = float(appended.get("created_at_epoch", now_epoch))
         else:
             try:
+                # Pass raw cleaned message: FreeRamContextManager inside run_executive_turn injects
+                # the full timestamped continuous dialogue stream + RAM-pinned high-value episodes!
                 exec_res = self.client.call(
                     "consult_architect",
                     {
-                        "question": composed_prompt,
+                        "question": cleaned,
                         "attention_frame": frame,
                         "enable_thinking": self.enable_thinking,
                         "enable_sandbox_tools": self.enable_sandbox_tools,
-                        "max_tokens": 1024,
+                        "channel": channel,
+                        "persist_to_stream": True,
+                        "max_tokens": 360 if channel.upper() == "VOICE" else 1024,
                     },
                 )
                 reply_text = str(exec_res.get("content") or "").strip()
                 tool_calls = list(exec_res.get("tool_calls") or [])
+                prompt_tokens = int(exec_res.get("prompt_tokens", 0))
+                completion_tokens = int(exec_res.get("completion_tokens", 0))
+                elapsed_ms = float(exec_res.get("elapsed_ms", 0.0))
+                tokens_per_sec = float(exec_res.get("tokens_per_sec", 0.0))
+                turn_id = int(exec_res.get("turn_id", 0))
+                now_epoch = float(exec_res.get("created_at_epoch", now_epoch))
             except Exception as exc:
                 executive_offline = True
                 recalls = frame.get("causal_recalls", [])
@@ -253,6 +298,7 @@ class ConversationalSession:
                     f"AttentionFrame {frame.get('frame_id')} curated with {len(recalls)} recall(s): {top_summaries}. "
                     "Engage 'IGNITE ENGINES' or run `gemma-os up` to wake CUDA0 inference.]"
                 )
+                elapsed_ms = round(max(1.0, (_time.monotonic() - turn_t0) * 1000.0), 1)
 
         if secret_redacted:
             reply_text = (
@@ -266,6 +312,9 @@ class ConversationalSession:
             self.history = self.history[-self.cfg.chat_history_max_turns :]
 
         return {
+            "turn_id": turn_id,
+            "created_at_epoch": now_epoch,
+            "channel": channel.upper(),
             "reply": reply_text,
             "frame_id": frame.get("frame_id"),
             "recalled_count": len(self.last_recalled_node_ids),
@@ -275,6 +324,10 @@ class ConversationalSession:
             "secret_redacted": secret_redacted,
             "executive_offline": executive_offline,
             "tool_calls": tool_calls,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "elapsed_ms": elapsed_ms,
+            "tokens_per_sec": tokens_per_sec,
         }
 
 
