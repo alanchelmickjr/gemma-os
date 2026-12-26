@@ -67,3 +67,10 @@ Runs inside `MasterOrchestrator` on a `CONSOLIDATION_CHECK_INTERVAL_SECONDS` tic
 * **Continuous Ears (`SenseVoice-Small int8 ONNX` `ASR_LANGUAGE=en` + `Silero VAD` via `sherpa-onnx`):** Captures `48 kHz` mono PCM continuously, resamples `48 kHz -> 16 kHz` (3:1 polyphase), and runs `Silero VAD` even while `Kokoro TTS` is speaking.
 * **Interruptible Streamed Mouth (`Kokoro-82M ONNX` $\rightarrow$ `48 kHz` `paplay`):** Splits `Executive-26B-A4B` responses into sentence chunks, synthesizes `24 kHz -> 48 kHz`, and streams each sentence through an interruptible `paplay` handle.
 * **Instant Barge-In:** Because PowerConf's hardware AEC cancels its own speaker output at the mic array, any `Silero VAD` speech trigger while speaking is genuine operator speech. `InterruptibleKokoroMouth.barge_in()` immediately terminates the active `paplay` process (`<50 ms`) and drops queued sentences.
+
+### 4.3 `"Hello Gemma-Prime"` Wakeword & Rolling Conversation Window
+* **Wake-Phrase Gate (`VOICE_WAKEWORD_ENABLED=true`, `VOICE_WAKEWORD_PHRASE="Hello Gemma-Prime"`):**
+  * While in `WAKE_STANDBY`, ambient room speech is ignored until the operator speaks **`"Hello Gemma-Prime"`** (matching phonetic SenseVoice English spellings including `"Hello Gemma-Prime"`, `"Hello, Jim a prime"`, `"Hello Jema Prime"`, `"Hello Jemma Prime"`, `"Hello Gema Prime"`).
+  * **Standalone Wake (`"Hello Gemma-Prime"`):** Immediately opens the active conversation window (`VOICE_CONVERSATION_WINDOW_SECONDS=45`), replies `"Yes, Alan? I'm listening."` via Kokoro TTS with zero LLM wait, and enters `LISTENING`.
+  * **Inline Wake + Command (`"Hello Gemma-Prime, <request>"`):** Opens the conversation window and executes `<request>` immediately in one turn.
+  * **Rolling Conversation Window & Sleep Command:** Refreshes for `45s` after each completed spoken reply so multi-turn dialogue never requires repeating the wakeword; saying `"stand by"` or `"go to sleep"` returns immediately to `WAKE_STANDBY`. Live `WAKE: ON / OFF` toggle is exposed in the Command Deck.
