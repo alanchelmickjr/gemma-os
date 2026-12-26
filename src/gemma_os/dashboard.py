@@ -17,19 +17,22 @@ import stat
 import sys
 import threading
 import time
+import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .chat_session import ConversationalSession, ReplyFn
 from .config import GemmaOSConfig
 from .duplex_audio import discover_alsa_card_by_name, discover_powerconf_hidraw
+from .gates import StorageBoundaryGate
 from .orchestrator import (
     inspect_orchestrator_status,
     launch_detached_orchestrator,
     stop_orchestrator,
 )
 from .socket_bridge import BridgeClient
+from .vault import scrub_potential_secrets
 
 
 class XavierHardwareTelemetryProbe:
@@ -201,6 +204,57 @@ class DashboardStateController:
             enable_thinking=False,
         )
         self._chat_lock = threading.Lock()
+        self._storage_gate = StorageBoundaryGate(cfg)
+        os.makedirs(cfg.log_dir, exist_ok=True)
+        self._orch_log_path = os.path.join(cfg.log_dir, "master_orchestrator.log")
+        self._storage_gate.assert_allowed_storage_path(self._orch_log_path, purpose="dashboard event log")
+
+    def _append_dash_log(self, msg: str) -> None:
+        safe = scrub_potential_secrets(msg)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            with open(self._orch_log_path, "a", encoding="utf-8") as fh:
+                fh.write(f"[{stamp}] [DASH] {safe}\n")
+        except OSError:
+            pass
+
+    @staticmethod
+    def _tail_lines(file_path: str, max_lines: int) -> List[str]:
+        if not os.path.isfile(file_path):
+            return []
+        try:
+            with open(file_path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                read_len = min(size, 32768)
+                fh.seek(max(0, size - read_len), os.SEEK_SET)
+                chunk = fh.read(read_len).decode("utf-8", errors="replace")
+            lines = [scrub_potential_secrets(ln.rstrip()) for ln in chunk.splitlines() if ln.strip()]
+            return lines[-max_lines:]
+        except OSError:
+            return []
+
+    def collect_logs(self, source: str = "all", max_lines: int = 60) -> Dict[str, Any]:
+        src = (source or "all").strip().lower()
+        limit = max(5, min(int(max_lines), 200))
+        mapping = {
+            "orchestrator": ("ORCH", os.path.join(self.cfg.log_dir, "master_orchestrator.log")),
+            "steward": ("STEWARD", os.path.join(self.cfg.log_dir, "steward_server.log")),
+            "executive": ("EXEC", os.path.join(self.cfg.log_dir, "executive_server.log")),
+        }
+        if src in mapping:
+            tag, fpath = mapping[src]
+            raw = self._tail_lines(fpath, limit)
+            lines = [ln if f"[{tag}]" in ln else f"[{tag}] {ln}" for ln in raw]
+            return {"source": src, "log_dir": self.cfg.log_dir, "lines": lines}
+
+        per_file = max(8, limit // 3)
+        combined: List[str] = []
+        for key in ("orchestrator", "steward", "executive"):
+            tag, fpath = mapping[key]
+            for ln in self._tail_lines(fpath, per_file):
+                combined.append(ln if f"[{tag}]" in ln or "[DASH]" in ln else f"[{tag}] {ln}")
+        return {"source": "all", "log_dir": self.cfg.log_dir, "lines": combined[-limit:]}
 
     def _inspect_vault_envelope(self) -> Dict[str, Any]:
         vault_path = os.path.join(self.cfg.data_dir, "vault.aes256gcm")
@@ -271,6 +325,8 @@ class DashboardStateController:
             if enable_thinking is not None:
                 self.session.enable_thinking = bool(enable_thinking)
             if text.startswith("/"):
+                cmd_token = text.split()[0]
+                self._append_dash_log(f"Slash command executed: {cmd_token}")
                 _, out = self.session.handle_slash_command(text)
                 return {
                     "is_command": True,
@@ -282,20 +338,26 @@ class DashboardStateController:
             turn = self.session.process_turn(text)
             turn["is_command"] = False
             turn["enable_thinking"] = self.session.enable_thinking
+            self._append_dash_log(
+                f"Chat turn frame={turn.get('frame_id')} recalls={turn.get('recalled_count', 0)} "
+                f"plasticity={turn.get('trained_realtime')}"
+            )
             return turn
 
     def handle_recall(self, query: str, max_slots: int = 6) -> Dict[str, Any]:
         q = (query or "").strip()
         if not q:
             raise ValueError("Recall query cannot be empty")
-        return self.client.call("recall", {"query": q, "max_slots": max(1, min(int(max_slots), 16))})
+        res = self.client.call("recall", {"query": q, "max_slots": max(1, min(int(max_slots), 16))})
+        self._append_dash_log(f"Chrono-Scope recall probe ('{q[:48]}') -> {len(res.get('recalls', []))} hit(s)")
+        return res
 
     def handle_vault_seal(self, key_name: str, secret_value: str, description: str = "") -> Dict[str, Any]:
         k = (key_name or "").strip()
         s = (secret_value or "").strip()
         if not k or not s:
             raise ValueError("Both key_name and secret_value are required to seal a vault entry")
-        return self.client.call(
+        res = self.client.call(
             "vault_set",
             {
                 "key_name": k,
@@ -303,9 +365,12 @@ class DashboardStateController:
                 "description": (description or "").strip(),
             },
         )
+        self._append_dash_log(f"Sealed credential capability pointer VAULT_REF:{k} into 0600 SSD vault")
+        return res
 
     def handle_orchestrator_action(self, action: str) -> Dict[str, Any]:
         act = (action or "").strip().lower()
+        self._append_dash_log(f"Bridge control triggered: {act}")
         if act == "up":
             return launch_detached_orchestrator(self.cfg, no_models=False)
         if act == "up_no_models":
@@ -379,7 +444,8 @@ class GemmaOSDashboardServer:
                 return json.loads(raw.decode("utf-8"))
 
             def do_GET(self) -> None:  # noqa: N802
-                path = self.path.split("?", 1)[0]
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path
                 if path in ("/", "/index.html"):
                     try:
                         html_bytes = outer._load_dashboard_html()
@@ -397,6 +463,19 @@ class GemmaOSDashboardServer:
                 if path == "/api/telemetry":
                     try:
                         self._send_json(HTTPStatus.OK, {"ok": True, "telemetry": outer.controller.collect_telemetry()})
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/logs":
+                    try:
+                        qs = urllib.parse.parse_qs(parsed.query)
+                        source = (qs.get("source") or ["all"])[0]
+                        lines = int((qs.get("lines") or ["60"])[0])
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"ok": True, "logs": outer.controller.collect_logs(source=source, max_lines=lines)},
+                        )
                     except Exception as exc:
                         self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
                     return

@@ -191,6 +191,13 @@ class MasterOrchestrator:
             env=self._build_runtime_env(),
         )
         self._children[role] = (proc, lf)
+        self._log(f"Spawned {role} llama-server pid={proc.pid} on {host}:{port}")
+
+    @staticmethod
+    def _log(msg: str) -> None:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        sys.stdout.write(f"[{stamp}] [ORCH] {msg}\n")
+        sys.stdout.flush()
 
     def _check_and_heal_children(self) -> None:
         if not self.spawn_models:
@@ -202,9 +209,11 @@ class MasterOrchestrator:
                 continue
             proc, lf = entry
             if proc.poll() is not None:
+                rc = proc.returncode
                 lf.close()
                 self._children.pop(role, None)
                 self._restarts[role] += 1
+                self._log(f"Child {role} exited (rc={rc}); auto-restarting (#{self._restarts[role]})")
                 self._spawn_llama_child(role)
 
     def write_state_snapshot(self) -> Dict[str, Any]:
@@ -230,6 +239,7 @@ class MasterOrchestrator:
         with open(self.pid_file, "w", encoding="utf-8") as pfh:
             pfh.write(f"{os.getpid()}\n")
         self.socket_daemon.start_in_background()
+        self._log(f"MasterOrchestrator pid={os.getpid()} online | socket={self.cfg.socket_path}")
         if self.spawn_models:
             self._spawn_llama_child("steward")
             self._spawn_llama_child("executive")
@@ -239,7 +249,9 @@ class MasterOrchestrator:
 
                     self._dashboard = GemmaOSDashboardServer(self.cfg)
                     self._dashboard.start_in_background()
-                except OSError:
+                    self._log(f"Steampunk Command Deck online at {self._dashboard.url}")
+                except OSError as exc:
+                    self._log(f"Dashboard bind skipped: {exc}")
                     self._dashboard = None
         self.write_state_snapshot()
 
@@ -266,10 +278,16 @@ class MasterOrchestrator:
                     self.write_state_snapshot()
                     next_health = now_m + self.cfg.healthcheck_interval_seconds
                 if now_m >= next_consol:
-                    self.consolidator.maybe_consolidate()
+                    res = self.consolidator.maybe_consolidate()
+                    if res is not None:
+                        self._log(
+                            f"Consolidation cycle #{res['cycle']} | pruned={res['pruned_nodes']} | "
+                            f"lora_exported={res['exported_lora_records']}"
+                        )
                     self.write_state_snapshot()
                     next_consol = now_m + self.cfg.consolidation_check_interval_seconds
         finally:
+            self._log("MasterOrchestrator shutting down cleanly")
             self.shutdown()
 
     def shutdown(self) -> None:
