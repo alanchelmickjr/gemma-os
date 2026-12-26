@@ -455,12 +455,15 @@ class CooperativeCoordinator:
             4,
         )
         if turn_id > 0:
-            self.graph.update_dialogue_turn_digest(
-                turn_id,
-                salience_score=sal_est,
-                pinned_high_value=pin_hv,
-                digest_node_id=stored_node_id,
-            )
+            try:
+                self.graph.update_dialogue_turn_digest(
+                    turn_id,
+                    salience_score=sal_est,
+                    pinned_high_value=pin_hv,
+                    digest_node_id=stored_node_id,
+                )
+            except Exception:
+                pass
             self.ram_context.promote_turn_in_ram(
                 turn_id,
                 salience_score=sal_est,
@@ -510,12 +513,20 @@ class CooperativeCoordinator:
         frame = attention_frame or self.curate_pre_turn_frame(safe_message)
         tools_active = self.cfg.sandbox_tools_enabled if enable_sandbox_tools is None else bool(enable_sandbox_tools)
         ch = (channel or "TEXT").strip().upper()
-        eff_max_tokens = min(max_tokens, 360) if ch == "VOICE" else max_tokens
+        if ch == "VOICE":
+            eff_max_tokens = min(max_tokens, 420) if not enable_thinking else max(max_tokens, 1024)
+        else:
+            eff_max_tokens = max(max_tokens, 2560) if enable_thinking else max(max_tokens, 1024)
 
         temporal_ctx = self.ram_context.compose_temporal_context(safe_message, now_epoch=now_epoch)
 
         voice_hint = (
-            " The operator is speaking over full-duplex voice: reply naturally in 1-3 crisp spoken sentences without markdown tables."
+            " The operator is speaking over full-duplex voice (transcribed by local acoustic STT): "
+            "reply naturally in 1-3 crisp spoken sentences without markdown tables. "
+            "DEFAULT STT-ERROR TOLERANCE: Automatically compensate for minor STT phonetic near-misses, homophones, "
+            "or clipped leading consonants using active system and project context (for example, 'daatus report' -> "
+            "'status report', 'waycor' -> 'wakeword', 'b wrap' -> 'bwrap', 'jim a prime' -> 'Gemma-Prime') "
+            "without asking pedantic clarification unless an action would be destructive."
             if ch == "VOICE"
             else ""
         )
@@ -602,7 +613,47 @@ class CooperativeCoordinator:
             messages.append({"role": "user", "content": follow_up})
 
         if not content_str and reasoning_str:
-            content_str = f"[Thinking trace reached token budget before final answer]\n{reasoning_str[-800:]}"
+            # Thinking trace hit max_tokens before closing </thought> (common after rich web_search/tool_result).
+            # Run a fast deterministic enable_thinking=False finalization pass so the operator always receives
+            # a clean grounded answer instead of a raw truncated thinking dump.
+            try:
+                finalize_msgs = list(messages) + [
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[Internal analysis notes already completed:\n{reasoning_str[-1600:]}\n]\n"
+                            "Now deliver the direct, concise final answer to the operator without repeating internal notes."
+                        ),
+                    }
+                ]
+                fin_t0 = time.monotonic()
+                with self.arbiter.acquire_gpu_phase("PHASE_EXECUTIVE"):
+                    fin_resp = self._post_chat_completion(
+                        host=self.cfg.executive_host,
+                        port=self.cfg.executive_port,
+                        messages=finalize_msgs,
+                        enable_thinking=False,
+                        max_tokens=360 if ch == "VOICE" else 1024,
+                        temperature=temperature,
+                        timeout_sec=self.cfg.http_request_timeout_seconds,
+                    )
+                fin_ms = (time.monotonic() - fin_t0) * 1000.0
+                fin_choice = fin_resp["choices"][0]["message"]
+                fin_content = str(fin_choice.get("content") or "").strip()
+                if fin_content:
+                    content_str = fin_content
+                    fin_usage = fin_resp.get("usage") or {}
+                    fin_timings = fin_resp.get("timings") or {}
+                    total_completion_tokens += int(
+                        fin_usage.get("completion_tokens")
+                        or fin_timings.get("predicted_n")
+                        or approx_tokens(fin_content)
+                    )
+                    total_pred_ms += max(1.0, float(fin_timings.get("predicted_ms") or fin_ms))
+            except (OSError, urllib.error.URLError, KeyError, ValueError):
+                pass
+            if not content_str:
+                content_str = reasoning_str[-800:].strip()
 
         wall_elapsed_ms = round((time.monotonic() - turn_t0) * 1000.0, 1)
         tok_per_sec = round(
