@@ -10,7 +10,7 @@ import struct
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
-from .config import DesktopGemmaConfig
+from .config import GemmaOSConfig
 
 _SECONDS_PER_HOUR = 3600.0
 _DEFAULT_HASH_DIM = 256
@@ -43,7 +43,7 @@ class SalienceSignals:
 
 def compute_initial_salience(
     signals: SalienceSignals,
-    cfg: DesktopGemmaConfig,
+    cfg: GemmaOSConfig,
 ) -> float:
     """Computes S_0(v) in [0.0, 1.0] with Invariant I anti-salience-inflation clamping."""
     raw = (
@@ -63,7 +63,7 @@ def compute_decay_lambda(
     salience_init: float,
     kind: str,
     status: str,
-    cfg: DesktopGemmaConfig,
+    cfg: GemmaOSConfig,
 ) -> float:
     """Computes decay rate lambda(v) in inverse hours (1/hour).
 
@@ -98,7 +98,7 @@ def compute_recall_score(
     recall_count: int,
     semantic_cosine: float,
     proprio_match: float,
-    cfg: DesktopGemmaConfig,
+    cfg: GemmaOSConfig,
 ) -> float:
     """Implements Section 2.3 active recall ranking equation."""
     if not is_active:

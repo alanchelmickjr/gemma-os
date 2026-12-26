@@ -1,12 +1,12 @@
-"""Unified CLI wrapper for Desktop Gemma (Socket Daemon, MCP Server, Memory & Frontier Dispatch)."""
+"""Unified CLI wrapper for GemmaOS (Socket Daemon, MCP Server, Memory & Frontier Dispatch)."""
 
 import argparse
 import json
 import sys
 from typing import List, Optional
 
-from .config import DesktopGemmaConfig
-from .mcp_server import DesktopGemmaMcpServer
+from .config import GemmaOSConfig
+from .mcp_server import GemmaOSMcpServer
 from .socket_bridge import BridgeClient, UnixSocketDaemon
 
 
@@ -17,8 +17,8 @@ def _print_json(data: object) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="desktop-gemma",
-        description="Desktop Gemma: Cooperative Dual-Model Memory, UNIX Socket & MCP Bridge.",
+        prog="gemma-os",
+        description="GemmaOS: Cooperative Dual-Model Memory, UNIX Socket & MCP Bridge.",
     )
     parser.add_argument("--dotenv", help="Optional path to .env file", default=None)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -74,7 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sub = sub.add_parser(
         "dispatch-subagent",
-        help="Dispatch a gated SubagentWorkOrder from Desktop Gemma to Antigravity (agy) or Gemini CLI",
+        help="Dispatch a gated SubagentWorkOrder from GemmaOS to Antigravity (agy) or Gemini CLI",
     )
     p_sub.add_argument("objective", help="Bounded objective for the frontier subagent")
     p_sub.add_argument("--provider", choices=["agy", "gemini"], default=None)
@@ -91,17 +91,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    cfg = DesktopGemmaConfig.from_env(dotenv_path=args.dotenv)
+    cfg = GemmaOSConfig.from_env(dotenv_path=args.dotenv)
 
     if args.cmd == "daemon":
         daemon = UnixSocketDaemon(cfg)
-        sys.stderr.write(f"Desktop Gemma UNIX socket daemon listening on {cfg.socket_path}\n")
+        sys.stderr.write(f"GemmaOS UNIX socket daemon listening on {cfg.socket_path}\n")
         sys.stderr.flush()
         daemon.serve_forever()
         return 0
 
     if args.cmd == "mcp":
-        server = DesktopGemmaMcpServer(cfg)
+        server = GemmaOSMcpServer(cfg)
         server.serve_stdio()
         return 0
 

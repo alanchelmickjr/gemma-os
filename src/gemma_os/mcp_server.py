@@ -1,6 +1,6 @@
-"""Model Context Protocol (MCP) JSON-RPC 2.0 Stdio Server for Desktop Gemma.
+"""Model Context Protocol (MCP) JSON-RPC 2.0 Stdio Server for GemmaOS.
 
-Exposes Desktop Gemma's AttentionFrame, SalienceMemoryGraph, belief-revision
+Exposes GemmaOS's AttentionFrame, SalienceMemoryGraph, belief-revision
 ('changing its mind' via SUPERSEDES), and local 26B-A4B Executive consultation
 as native MCP tools to Antigravity (agy), Gemini CLI, Claude Code, and Codex.
 
@@ -12,11 +12,11 @@ import json
 import sys
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
-from .config import DesktopGemmaConfig
+from .config import GemmaOSConfig
 from .socket_bridge import BridgeClient
 
 _SERVER_INFO = {
-    "name": "desktop-gemma",
+    "name": "gemma-os",
     "version": "0.1.0",
 }
 
@@ -24,7 +24,7 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "gemma_status",
         "description": (
-            "Inspect Desktop Gemma's live proprioceptive state (git branch, SSD/RAM free MiB, thermals), "
+            "Inspect GemmaOS's live proprioceptive state (git branch, SSD/RAM free MiB, thermals), "
             "active enforced rules, open commitment loops, and local Steward/Executive model availability."
         ),
         "inputSchema": {
@@ -54,7 +54,7 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "gemma_recall",
         "description": (
-            "Query Desktop Gemma's salience-weighted temporal & causal graph with proprioceptive "
+            "Query GemmaOS's salience-weighted temporal & causal graph with proprioceptive "
             "state congruence and 1-hop spreading activation."
         ),
         "inputSchema": {
@@ -69,7 +69,7 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "gemma_store_memory",
         "description": (
-            "Store a salient EPISODE, DECISION, CORRECTION, OPEN_LOOP, or CONCEPT in Desktop Gemma's "
+            "Store a salient EPISODE, DECISION, CORRECTION, OPEN_LOOP, or CONCEPT in GemmaOS's "
             "temporal graph. Unanchored subjective importance is clamped by Invariant I."
         ),
         "inputSchema": {
@@ -104,7 +104,7 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "gemma_supersede_belief",
         "description": (
-            "Cooperatively change Desktop Gemma's mind: insert an updated belief/decision, link a "
+            "Cooperatively change GemmaOS's mind: insert an updated belief/decision, link a "
             "SUPERSEDES edge to old_node_id, and retire the outdated node from active recall while keeping lineage."
         ),
         "inputSchema": {
@@ -156,7 +156,7 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "gemma_consult_architect",
         "description": (
-            "Consult local Desktop Gemma (Steward E4B + Executive 26B-A4B MoE on Volta CUDA0) with "
+            "Consult local GemmaOS (Steward E4B + Executive 26B-A4B MoE on Volta CUDA0) with "
             "automatic GPU bus arbitration and live AttentionFrame grounding."
         ),
         "inputSchema": {
@@ -218,10 +218,10 @@ def _write_mcp_message(outstream: BinaryIO, payload: Dict[str, Any], framing_mod
     outstream.flush()
 
 
-class DesktopGemmaMcpServer:
+class GemmaOSMcpServer:
     """JSON-RPC 2.0 Model Context Protocol stdio server."""
 
-    def __init__(self, cfg: DesktopGemmaConfig, client: Optional[BridgeClient] = None) -> None:
+    def __init__(self, cfg: GemmaOSConfig, client: Optional[BridgeClient] = None) -> None:
         self.cfg = cfg
         self.client = client or BridgeClient(cfg)
 

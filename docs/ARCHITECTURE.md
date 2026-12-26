@@ -1,4 +1,4 @@
-# Desktop Gemma — Cooperative Dual-Model & Proprioceptive Memory Architecture
+# GemmaOS — Cooperative Dual-Model & Proprioceptive Memory Architecture
 
 > **Core Thesis:**
 > 1. *Perfect memory is knowing what to forget.*
@@ -20,7 +20,7 @@ Most "coding assistants with memory" suffer from four structural failures:
 
 ## 2. Cooperative Navigator + Driver Topology
 
-Desktop Gemma runs **two Apache-2.0 Gemma 4 models cooperatively** on a single unified-memory node (reference target: **64 GB NVIDIA Jetson AGX Xavier**, Volta `sm_72`, ~25 GB total model RAM footprint, leaving >35 GB for OS, sensors, and ML workloads):
+GemmaOS runs **two Apache-2.0 Gemma 4 models cooperatively** on a single unified-memory node (reference target: **64 GB NVIDIA Jetson AGX Xavier**, Volta `sm_72`, ~25 GB total model RAM footprint, leaving >35 GB for OS, sensors, and ML workloads):
 
 ```mermaid
 flowchart LR
@@ -51,7 +51,7 @@ flowchart LR
 
 ## 3. Single-Bus GPU Heartbeat Arbitration
 
-On unified-memory edge workstations (e.g., AGX Xavier's single `136.5 GB/s` LPDDR4x bus), firing two models concurrently splits memory bandwidth in half. Desktop Gemma enforces cooperative time-division multiplexing:
+On unified-memory edge workstations (e.g., AGX Xavier's single `136.5 GB/s` LPDDR4x bus), firing two models concurrently splits memory bandwidth in half. GemmaOS enforces cooperative time-division multiplexing:
 
 1. **`PHASE_PRE_FRAME` (`E4B` owns GPU, budget `STEWARD_PRETURN_BUDGET_MS`):** Extracts intent + proprioception, queries the salience graph, writes `AttentionFrame`.
 2. **`PHASE_EXECUTIVE` (`26B-A4B` owns 100% of GPU):** Streams reasoning/analysis from the pinned `AttentionFrame`.
@@ -75,11 +75,11 @@ On unified-memory edge workstations (e.g., AGX Xavier's single `136.5 GB/s` LPDD
 ### 5.1 Why the Industry Hierarchy Is Inverted
 Standard agent stacks place a **stateless cloud LLM** at the top as "orchestrator" and bolt on a markdown file or vector store underneath. Because an amnesiac cannot direct continuity, every new session restarts from zero and drifts within minutes.
 
-Desktop Gemma flips that hierarchy right-side up:
+GemmaOS flips that hierarchy right-side up:
 * **Center of Gravity = Local, Stateful, Embodied Pair (`E4B` Steward + `26B-A4B` Executive):** Lives 24/7 with the operator, owning rules, open loops, causal failure history, and live machine/repo proprioception.
 * **Frontier Cloud Models = Stateless Muscle Outbound & Mentors Inbound:**
-  1. **Outbound (Subagents to Gemma):** Desktop Gemma acts as the **Persistent Engineering Director**—compiling a bounded work order + rule harness, hiring stateless frontier coding subagents (Gemini, Claude, Codex) for heavy multi-file implementation, and gating their returned diffs/test outputs against the local graph before acceptance.
-  2. **Inbound (Design Harnesses & Teachers to Gemma):** Frontier models build and stress-test Desktop Gemma's evaluation harnesses/schemas, audit the causal graph during consolidation for ML/architectural blind spots, and distill verified trajectories into SFT/LoRA training sets.
+  1. **Outbound (Subagents to Gemma):** GemmaOS acts as the **Persistent Engineering Director**—compiling a bounded work order + rule harness, hiring stateless frontier coding subagents (Gemini, Claude, Codex) for heavy multi-file implementation, and gating their returned diffs/test outputs against the local graph before acceptance.
+  2. **Inbound (Design Harnesses & Teachers to Gemma):** Frontier models build and stress-test GemmaOS's evaluation harnesses/schemas, audit the causal graph during consolidation for ML/architectural blind spots, and distill verified trajectories into SFT/LoRA training sets.
 
 ---
 
@@ -96,7 +96,7 @@ To prevent any future session, contributor, or subagent from eroding this archit
 ### Invariant II — Gated Subagent Work-Order Contract
 * **Failure Mode:** Passing loose chat prose to a frontier coding subagent invites scope creep—"helpful" unrequested refactors, touched unrelated files, and violated local storage/branch rules.
 * **Deterministic Enforcement (`SUBAGENT_REQUIRE_WORK_ORDER_CONTRACT=true`):**
-  1. Desktop Gemma **never** forwards raw chat transcripts or open-ended write access to a subagent. It emits a typed `SubagentWorkOrder` specifying `allowed_paths`, `forbidden_paths`, `enforced_rules`, `write_lease`, and `acceptance_checks`.
+  1. GemmaOS **never** forwards raw chat transcripts or open-ended write access to a subagent. It emits a typed `SubagentWorkOrder` specifying `allowed_paths`, `forbidden_paths`, `enforced_rules`, `write_lease`, and `acceptance_checks`.
   2. **Return Gate (`SUBAGENT_VERIFY_DIFF_AT_GATE=true`):** Every diff or artifact returned by a subagent is validated deterministically against `allowed_paths`, storage boundaries, branch rules, and acceptance checks *before* landing; out-of-scope edits are rejected automatically at the gate.
 
 See [MEMORY_GRAPH_SPEC.md](MEMORY_GRAPH_SPEC.md) for the exact salience calibration formula, `AttentionFrame` & `SubagentWorkOrder` wire schemas, and SQLite graph DDL.

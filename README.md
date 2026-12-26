@@ -1,4 +1,4 @@
-# Desktop Gemma
+# GemmaOS
 
 **A local-first, cooperative dual-Gemma-4 ML & code architecture assistant with proprioceptive, salience-weighted temporal graph memory.**
 
@@ -6,10 +6,10 @@ Licensed under **Apache 2.0**. Built and verified on a **64 GB NVIDIA Jetson AGX
 
 ---
 
-## Why Desktop Gemma Exists
+## Why GemmaOS Exists
 
 1. **AI Memory Is Broken by Default:** Dumping every chat log into a flat vector store guarantees noise accumulation. Perfect memory is **knowing what to forget**—coupling exponential decay inversely to **salience** (prediction error, consequence, operator corrections, and open commitments) while anchoring every episode to **proprioceptive system state**.
-2. **Cooperative Navigator + Driver (No "Tasmanian Devil" Loops):** Pitting a critic model against a generator model after generation causes adversarial retry storms. Desktop Gemma runs two Gemma 4 models *cooperatively*:
+2. **Cooperative Navigator + Driver (No "Tasmanian Devil" Loops):** Pitting a critic model against a generator model after generation causes adversarial retry storms. GemmaOS runs two Gemma 4 models *cooperatively*:
    * **Navigator / Rule-Steward (`Gemma-4-E4B-it`):** Always-on 24/7 memory scribe and rule holder. Evaluates proprioceptive state, traverses the causal graph, updates beliefs cleanly via `SUPERSEDES` edges when changing its mind, and publishes a live **Attention Frame** ("the current scene").
    * **Executive ML & Code Brain (`Gemma-4-26B-A4B-it` MoE — 26B total / 3.8B active across 128 experts):** Reads the pre-curated Attention Frame in `<2 ms` with zero mid-generation retrieval thrashing and puts 100% of GPU bandwidth into deep code/ML comprehension, debugging, and architecture.
 3. **Enforce at the Gate, Not in Hope:** Hard boundaries (read-only architect mode by default, storage placement rules, git branch gates, secret prevention) are enforced deterministically at the tool/runtime boundary rather than wished for in long system prompts.

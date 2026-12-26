@@ -18,7 +18,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .config import DesktopGemmaConfig
+from .config import GemmaOSConfig
 from .gates import StorageBoundaryGate
 from .proprioception import (
     ProprioceptiveSensor,
@@ -127,7 +127,7 @@ class SalienceMemoryGraph:
 
     def __init__(
         self,
-        cfg: DesktopGemmaConfig,
+        cfg: GemmaOSConfig,
         db_path: Optional[str] = None,
         sensor: Optional[ProprioceptiveSensor] = None,
         embed_fn: Optional[EmbedFn] = None,
@@ -238,6 +238,26 @@ class SalienceMemoryGraph:
         now_epoch: Optional[float] = None,
     ) -> str:
         """Registers or updates a hard standing rule (lambda = 0, never decays)."""
+        ts = now_epoch if now_epoch is not None else time.time()
+        existing = self._conn.execute(
+            "SELECT 1 FROM memory_nodes WHERE node_id = ?",
+            (rule_id,),
+        ).fetchone()
+        if existing:
+            emb_blob = pack_f32(self.embed_fn(rule_summary))
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE memory_nodes
+                    SET summary = ?, status = 'ACTIVE', kind = 'RULE',
+                        salience_init = 1.0, decay_lambda = 0.0,
+                        updated_at_epoch = ?, embedding_f32 = ?
+                    WHERE node_id = ?
+                    """,
+                    (rule_summary.strip(), ts, emb_blob, rule_id),
+                )
+            return rule_id
+
         signals = SalienceSignals(
             prediction_error=1.0,
             consequence=1.0,
@@ -250,7 +270,7 @@ class SalienceMemoryGraph:
             summary=rule_summary,
             signals=signals,
             node_id=rule_id,
-            now_epoch=now_epoch,
+            now_epoch=ts,
         )
 
     def supersede_node(

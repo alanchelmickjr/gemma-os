@@ -1,9 +1,9 @@
 # Bidirectional Socket, CLI & MCP Bridge Specification
 
-Desktop Gemma and Frontier AI agents (Antigravity `agy`, Gemini CLI `gemini`, Claude Code, Codex) operate in **two-way symbiosis**:
+GemmaOS and Frontier AI agents (Antigravity `agy`, Gemini CLI `gemini`, Claude Code, Codex) operate in **two-way symbiosis**:
 
-1. **Inbound (`Frontier AI -> Desktop Gemma`):** Stateless frontier sessions connect to Desktop Gemma via **Model Context Protocol (MCP)** stdio (`desktop-gemma mcp`) or the **`desktop-gemma` CLI**, backed by a local `0600` **UNIX Domain Socket** on the verified SSD.
-2. **Outbound (`Desktop Gemma -> Frontier AI`):** Desktop Gemma invokes frontier agents (`agy --print`, `gemini -p`) strictly through a deterministic **[`SubagentWorkOrder`](MEMORY_GRAPH_SPEC.md#5-subagentworkorder-wire-contract-desktop-gemma-rightarrow-stateless-frontier-subagent)** harness—forcing read-only `--mode plan` whenever no `WriteLease` is active and gating every returned git diff before acceptance.
+1. **Inbound (`Frontier AI -> GemmaOS`):** Stateless frontier sessions connect to GemmaOS via **Model Context Protocol (MCP)** stdio (`gemma-os mcp`) or the **`gemma-os` CLI**, backed by a local `0600` **UNIX Domain Socket** on the verified SSD.
+2. **Outbound (`GemmaOS -> Frontier AI`):** GemmaOS invokes frontier agents (`agy --print`, `gemini -p`) strictly through a deterministic **[`SubagentWorkOrder`](MEMORY_GRAPH_SPEC.md#5-subagentworkorder-wire-contract-gemma-os-rightarrow-stateless-frontier-subagent)** harness—forcing read-only `--mode plan` whenever no `WriteLease` is active and gating every returned git diff before acceptance.
 
 ---
 
@@ -16,11 +16,11 @@ flowchart TB
         Headless["Headless Subagent Process\n(agy --print / gemini -p)"]
     end
 
-    MCP["desktop-gemma mcp\n(JSON-RPC 2.0 Stdio Adapter)"]
-    CLI["desktop-gemma CLI\n(Operator / Script Wrapper)"]
-    Sock[["UNIX Domain Socket (0600 on SSD)\ndesktop_gemma.sock"]]
+    MCP["gemma-os mcp\n(JSON-RPC 2.0 Stdio Adapter)"]
+    CLI["gemma-os CLI\n(Operator / Script Wrapper)"]
+    Sock[["UNIX Domain Socket (0600 on SSD)\ngemma_os.sock"]]
 
-    subgraph Daemon["Desktop Gemma Local Authority (SSD + Volta CUDA0)"]
+    subgraph Daemon["GemmaOS Local Authority (SSD + Volta CUDA0)"]
         Graph[("SalienceMemoryGraph\n(SQLite WAL)")]
         Coord["CooperativeCoordinator\n(E4B Steward + 26B-A4B Executive)"]
         Runner["FrontierSubagentRunner\n(SubagentWorkOrderGate)"]
@@ -36,13 +36,13 @@ flowchart TB
     Headless -->|"Diff & Exit Gate"| Runner
 ```
 
-* **Zero-Daemon Resilient Fallback:** If `desktop-gemma daemon` is running on `DESKTOP_GEMMA_SOCKET_PATH`, both `desktop-gemma mcp` and the `desktop-gemma` CLI route through the live socket in `<1 ms`. If the socket daemon is offline, commands transparently open `SalienceMemoryGraph` (SQLite WAL multi-reader safe) and `SingleBusGpuArbiter` (`flock` cross-process safe) directly in-process—so **MCP tools never fail even before the background daemon starts**.
+* **Zero-Daemon Resilient Fallback:** If `gemma-os daemon` is running on `GEMMA_OS_SOCKET_PATH`, both `gemma-os mcp` and the `gemma-os` CLI route through the live socket in `<1 ms`. If the socket daemon is offline, commands transparently open `SalienceMemoryGraph` (SQLite WAL multi-reader safe) and `SingleBusGpuArbiter` (`flock` cross-process safe) directly in-process—so **MCP tools never fail even before the background daemon starts**.
 
 ---
 
-## 2. UNIX Domain Socket Protocol (`DESKTOP_GEMMA_SOCKET_PATH`)
+## 2. UNIX Domain Socket Protocol (`GEMMA_OS_SOCKET_PATH`)
 
-* **Location:** `${DESKTOP_GEMMA_TMP_DIR}/desktop_gemma.sock` (verified by `StorageBoundaryGate`, file mode `0600`).
+* **Location:** `${GEMMA_OS_TMP_DIR}/gemma_os.sock` (verified by `StorageBoundaryGate`, file mode `0600`).
 * **Framing:** Single-line UTF-8 NDJSON request $\rightarrow$ single-line UTF-8 NDJSON response per connection.
 * **Request Envelope:**
   ```json
@@ -55,7 +55,7 @@ flowchart TB
 
 ---
 
-## 3. Inbound MCP Server (`desktop-gemma mcp`)
+## 3. Inbound MCP Server (`gemma-os mcp`)
 
 Implements **MCP JSON-RPC 2.0** over `stdin`/`stdout` (auto-detecting both standard MCP newline-delimited JSON-RPC and `Content-Length` framed headers for compatibility across all MCP hosts).
 
@@ -74,13 +74,13 @@ Implements **MCP JSON-RPC 2.0** over `stdin`/`stdout` (auto-detecting both stand
 
 ### Antigravity (`agy`) Registration
 * **Global:** `~/.gemini/config/mcp_config.json`
-* **Workspace Plugin:** `.agents/plugins/desktop-gemma/mcp_config.json`
+* **Workspace Plugin:** `.agents/plugins/gemma-os/mcp_config.json`
 
 ---
 
-## 4. Outbound Frontier Subagent Harness (`Desktop Gemma -> agy / gemini`)
+## 4. Outbound Frontier Subagent Harness (`GemmaOS -> agy / gemini`)
 
-When Desktop Gemma invokes Antigravity (`AGY_CLI_BIN`) or Gemini CLI (`GEMINI_CLI_BIN`) as a coding/comprehension subagent or design harness:
+When GemmaOS invokes Antigravity (`AGY_CLI_BIN`) or Gemini CLI (`GEMINI_CLI_BIN`) as a coding/comprehension subagent or design harness:
 
 1. **Contract Validation (`Invariant II`):** `SubagentWorkOrderGate.validate_outbound_order` rejects missing IDs, empty objectives, protected branches (`main`/`master`), or unbounded write leases.
 2. **Physical Read-Only Flag Enforcement:**
@@ -90,5 +90,5 @@ When Desktop Gemma invokes Antigravity (`AGY_CLI_BIN`) or Gemini CLI (`GEMINI_CL
    * When `write_lease.granted == True` (explicitly scoped file write lease on a feature branch):
      * `agy`: invoked with `--print --mode accept-edits --output-format json --log-file <SSD_LOG>`
      * `gemini`: invoked with `--approval-mode auto_edit -p <STRUCTURED_WORK_ORDER_PROMPT>`
-3. **SSD Environment Isolation:** Subprocess `TMPDIR` is pinned to `DESKTOP_GEMMA_TMP_DIR` on the verified SSD.
+3. **SSD Environment Isolation:** Subprocess `TMPDIR` is pinned to `GEMMA_OS_TMP_DIR` on the verified SSD.
 4. **Post-Run Diff & Branch Audit:** Before returning success, `FrontierSubagentRunner` diffs `git status --porcelain` & active branch against pre-run state through `SubagentWorkOrderGate.verify_returned_changes`, runs any `required_commands`, and records the causal episode in `SalienceMemoryGraph`.

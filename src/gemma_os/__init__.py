@@ -1,6 +1,6 @@
-"""Desktop Gemma: Cooperative Dual-Model & Proprioceptive Salience Graph Engine."""
+"""GemmaOS: Cooperative Dual-Model & Proprioceptive Salience Graph Engine."""
 
-from .config import DesktopGemmaConfig
+from .config import GemmaOSConfig
 from .frontier_subagent import FrontierSubagentRunner
 from .gates import (
     ArchitectReadOnlyGate,
@@ -10,18 +10,18 @@ from .gates import (
     SubagentWorkOrderGate,
     WriteLease,
 )
-from .mcp_server import DesktopGemmaMcpServer
+from .mcp_server import GemmaOSMcpServer
 from .memory_graph import SalienceMemoryGraph
 from .proprioception import ProprioceptiveSensor, ProprioceptiveSnapshot
 from .salience import SalienceSignals
-from .socket_bridge import BridgeClient, DesktopGemmaService, UnixSocketDaemon
+from .socket_bridge import BridgeClient, GemmaOSService, UnixSocketDaemon
 
 __all__ = [
     "ArchitectReadOnlyGate",
     "BridgeClient",
-    "DesktopGemmaConfig",
-    "DesktopGemmaMcpServer",
-    "DesktopGemmaService",
+    "GemmaOSConfig",
+    "GemmaOSMcpServer",
+    "GemmaOSService",
     "FrontierSubagentRunner",
     "GateViolationError",
     "ProprioceptiveSensor",

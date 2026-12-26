@@ -1,7 +1,7 @@
 """Tests for Bidirectional UNIX Socket Daemon, MCP JSON-RPC Server, and Frontier Subagent Harness.
 
 All sockets, logs, and SQLite WAL databases execute strictly under
-DESKTOP_GEMMA_TMP_DIR on the verified SSD.
+GEMMA_OS_TMP_DIR on the verified SSD.
 """
 
 import dataclasses
@@ -13,17 +13,17 @@ import stat
 import unittest
 from typing import Dict, List, Tuple
 
-from desktop_gemma.config import DesktopGemmaConfig
-from desktop_gemma.frontier_subagent import FrontierSubagentRunner
-from desktop_gemma.gates import GateViolationError, SubagentWorkOrder, WriteLease
-from desktop_gemma.mcp_server import DesktopGemmaMcpServer
-from desktop_gemma.memory_graph import SalienceMemoryGraph
-from desktop_gemma.socket_bridge import BridgeClient, DesktopGemmaService, UnixSocketDaemon
+from gemma_os.config import GemmaOSConfig
+from gemma_os.frontier_subagent import FrontierSubagentRunner
+from gemma_os.gates import GateViolationError, SubagentWorkOrder, WriteLease
+from gemma_os.mcp_server import GemmaOSMcpServer
+from gemma_os.memory_graph import SalienceMemoryGraph
+from gemma_os.socket_bridge import BridgeClient, GemmaOSService, UnixSocketDaemon
 
 
 class BidirectionalSocketMcpAndSubagentTest(unittest.TestCase):
     def setUp(self) -> None:
-        base_cfg = DesktopGemmaConfig.from_env()
+        base_cfg = GemmaOSConfig.from_env()
         self.test_root = os.path.join(base_cfg.tmp_dir, f"dg_bridge_test_{os.getpid()}")
         os.makedirs(self.test_root, exist_ok=True)
         self.cfg = dataclasses.replace(
@@ -33,7 +33,7 @@ class BidirectionalSocketMcpAndSubagentTest(unittest.TestCase):
             tmp_dir=os.path.join(self.test_root, "tmp"),
             memory_graph_db_path=os.path.join(self.test_root, "bridge_graph.sqlite3"),
             lora_dataset_export_dir=os.path.join(self.test_root, "lora_jsonl"),
-            socket_path=os.path.join(self.test_root, "tmp", "dg.sock"),
+            socket_path=os.path.join(self.test_root, "tmp", "gos.sock"),
         )
 
     def tearDown(self) -> None:
@@ -91,7 +91,7 @@ class BidirectionalSocketMcpAndSubagentTest(unittest.TestCase):
         self.assertEqual(len(fallback_status["active_rules"]), 1)
 
     def test_mcp_stdio_ndjson_and_content_length_framing(self) -> None:
-        mcp = DesktopGemmaMcpServer(self.cfg)
+        mcp = GemmaOSMcpServer(self.cfg)
 
         # 1. NDJSON stream (standard modern MCP stdio)
         requests = [
@@ -126,7 +126,7 @@ class BidirectionalSocketMcpAndSubagentTest(unittest.TestCase):
 
         lines = [json.loads(ln.decode("utf-8")) for ln in out_buf.getvalue().splitlines() if ln.strip()]
         self.assertEqual(len(lines), 4)  # notification produces no response
-        self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "desktop-gemma")
+        self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "gemma-os")
         tool_names = [t["name"] for t in lines[1]["result"]["tools"]]
         self.assertIn("gemma_attention_frame", tool_names)
         self.assertIn("gemma_consult_architect", tool_names)
@@ -154,7 +154,7 @@ class BidirectionalSocketMcpAndSubagentTest(unittest.TestCase):
         graph = SalienceMemoryGraph(self.cfg)
         try:
             runner = FrontierSubagentRunner(self.cfg, graph, exec_fn=fake_exec)
-            repo_dir = os.path.join(self.cfg.storage_root, "desktop-gemma")
+            repo_dir = os.path.join(self.cfg.storage_root, "gemma-os")
 
             # Read-only order MUST force `--mode plan` on agy and `--approval-mode plan` on gemini
             ro_order = SubagentWorkOrder(
@@ -192,7 +192,7 @@ class BidirectionalSocketMcpAndSubagentTest(unittest.TestCase):
                 write_lease=WriteLease(
                     lease_id="lease_w",
                     repo_root=repo_dir,
-                    allowed_paths=["src/desktop_gemma/memory_graph.py"],
+                    allowed_paths=["src/gemma_os/memory_graph.py"],
                     forbidden_paths=[".env"],
                     granted=True,
                 ),

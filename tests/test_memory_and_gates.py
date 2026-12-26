@@ -1,7 +1,7 @@
-"""Verification suite for Desktop Gemma's Salience Graph, Proprioception & Gates.
+"""Verification suite for GemmaOS's Salience Graph, Proprioception & Gates.
 
 All temporary SQLite WAL files and JSONL consolidation exports run strictly
-under DESKTOP_GEMMA_TMP_DIR on the verified SSD—never /tmp or eMMC.
+under GEMMA_OS_TMP_DIR on the verified SSD—never /tmp or eMMC.
 """
 
 import dataclasses
@@ -10,9 +10,9 @@ import os
 import shutil
 import unittest
 
-from desktop_gemma.config import DesktopGemmaConfig
-from desktop_gemma.coordinator import CooperativeCoordinator, SingleBusGpuArbiter
-from desktop_gemma.gates import (
+from gemma_os.config import GemmaOSConfig
+from gemma_os.coordinator import CooperativeCoordinator, SingleBusGpuArbiter
+from gemma_os.gates import (
     ArchitectReadOnlyGate,
     GateViolationError,
     StorageBoundaryGate,
@@ -20,14 +20,14 @@ from desktop_gemma.gates import (
     SubagentWorkOrderGate,
     WriteLease,
 )
-from desktop_gemma.memory_graph import SalienceMemoryGraph
-from desktop_gemma.proprioception import ProprioceptiveSnapshot
-from desktop_gemma.salience import SalienceSignals, compute_initial_salience
+from gemma_os.memory_graph import SalienceMemoryGraph
+from gemma_os.proprioception import ProprioceptiveSnapshot
+from gemma_os.salience import SalienceSignals, compute_initial_salience
 
 
-class DesktopGemmaMemoryAndGatesTest(unittest.TestCase):
+class GemmaOSMemoryAndGatesTest(unittest.TestCase):
     def setUp(self) -> None:
-        base_cfg = DesktopGemmaConfig.from_env()
+        base_cfg = GemmaOSConfig.from_env()
         self.test_root = os.path.join(base_cfg.tmp_dir, f"dg_test_{os.getpid()}")
         os.makedirs(self.test_root, exist_ok=True)
         self.cfg = dataclasses.replace(
@@ -150,7 +150,7 @@ class DesktopGemmaMemoryAndGatesTest(unittest.TestCase):
         t0 = 1_700_000_000.0
         snap_cuda_fault = ProprioceptiveSnapshot(
             created_at_epoch=t0,
-            repo_root="/home/robot/desktop-gemma",
+            repo_root="/home/robot/gemma-os",
             git_branch="feat/sm72-kernels",
             active_symbols=["ggml-cuda", "mmvq"],
             last_exit_code=1,
@@ -241,20 +241,20 @@ class DesktopGemmaMemoryAndGatesTest(unittest.TestCase):
         ro_gate = ArchitectReadOnlyGate(self.cfg)
         # Blocked by default without a WriteLease
         with self.assertRaises(GateViolationError):
-            ro_gate.assert_mutation_allowed("src/desktop_gemma/salience.py", lease=None)
+            ro_gate.assert_mutation_allowed("src/gemma_os/salience.py", lease=None)
 
         lease = WriteLease(
             lease_id="lease_01",
-            repo_root=os.path.join(self.cfg.storage_root, "desktop-gemma"),
-            allowed_paths=["src/desktop_gemma/"],
-            forbidden_paths=["src/desktop_gemma/gates.py", ".env"],
+            repo_root=os.path.join(self.cfg.storage_root, "gemma-os"),
+            allowed_paths=["src/gemma_os/"],
+            forbidden_paths=["src/gemma_os/gates.py", ".env"],
             granted=True,
         )
         # Permitted inside allowed_paths
-        ro_gate.assert_mutation_allowed("src/desktop_gemma/salience.py", lease=lease)
+        ro_gate.assert_mutation_allowed("src/gemma_os/salience.py", lease=lease)
         # Blocked on forbidden_paths and outside allowed_paths
         with self.assertRaises(GateViolationError):
-            ro_gate.assert_mutation_allowed("src/desktop_gemma/gates.py", lease=lease)
+            ro_gate.assert_mutation_allowed("src/gemma_os/gates.py", lease=lease)
         with self.assertRaises(GateViolationError):
             ro_gate.assert_mutation_allowed("README.md", lease=lease)
 
@@ -278,13 +278,13 @@ class DesktopGemmaMemoryAndGatesTest(unittest.TestCase):
         wo_gate.validate_outbound_order(good_order)
         wo_gate.verify_returned_changes(
             good_order,
-            changed_paths=["src/desktop_gemma/salience.py"],
+            changed_paths=["src/gemma_os/salience.py"],
             active_branch="feat/subagent-task",
         )
         with self.assertRaises(GateViolationError):
             wo_gate.verify_returned_changes(
                 good_order,
-                changed_paths=["src/desktop_gemma/salience.py", "UNSOLICITED_FILE.md"],
+                changed_paths=["src/gemma_os/salience.py", "UNSOLICITED_FILE.md"],
                 active_branch="feat/subagent-task",
             )
 
@@ -294,7 +294,7 @@ class DesktopGemmaMemoryAndGatesTest(unittest.TestCase):
         self.graph.add_rule("R-001", "Never write scratch files to system eMMC.")
         frame = coord.curate_pre_turn_frame(
             "Stop putting cache files on root disk; remember to audit thermal throttling next.",
-            repo_root=os.path.join(self.cfg.storage_root, "desktop-gemma"),
+            repo_root=os.path.join(self.cfg.storage_root, "gemma-os"),
             last_exit_code=1,
             use_live_steward_if_up=False,
         )

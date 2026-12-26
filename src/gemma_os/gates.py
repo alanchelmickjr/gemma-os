@@ -1,4 +1,4 @@
-"""Deterministic boundary enforcement gates for Desktop Gemma.
+"""Deterministic boundary enforcement gates for GemmaOS.
 
 Philosophy: 'Documents don't fix models; enforcement does. Enforce at the gate,
 don't ask at the door.'
@@ -8,11 +8,11 @@ import os
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
-from .config import DesktopGemmaConfig
+from .config import GemmaOSConfig
 
 
 class GateViolationError(PermissionError):
-    """Raised when an operation violates a deterministic Desktop Gemma boundary gate."""
+    """Raised when an operation violates a deterministic GemmaOS boundary gate."""
 
 
 def _normalize_real(path: str) -> str:
@@ -31,7 +31,7 @@ class StorageBoundaryGate:
 
     _FORBIDDEN_PREFIXES = ("/tmp", "/var/tmp")
 
-    def __init__(self, cfg: DesktopGemmaConfig) -> None:
+    def __init__(self, cfg: GemmaOSConfig) -> None:
         self.cfg = cfg
         self.storage_root_real = _normalize_real(cfg.storage_root)
 
@@ -69,7 +69,7 @@ class WriteLease:
 class ArchitectReadOnlyGate:
     """Enforces Architect-By-Default read-only behavior unless a WriteLease is active."""
 
-    def __init__(self, cfg: DesktopGemmaConfig) -> None:
+    def __init__(self, cfg: GemmaOSConfig) -> None:
         self.cfg = cfg
 
     def assert_mutation_allowed(
@@ -82,7 +82,7 @@ class ArchitectReadOnlyGate:
         if lease is None or not lease.granted:
             raise GateViolationError(
                 f"ArchitectReadOnlyGate blocked mutation of '{target_path}': "
-                "Desktop Gemma runs in read-only architect mode by default without an active WriteLease."
+                "GemmaOS runs in read-only architect mode by default without an active WriteLease."
             )
 
         repo_real = _normalize_real(lease.repo_root)
@@ -146,7 +146,7 @@ class SubagentWorkOrderGate:
 
     _PROTECTED_BRANCHES = ("main", "master")
 
-    def __init__(self, cfg: DesktopGemmaConfig) -> None:
+    def __init__(self, cfg: GemmaOSConfig) -> None:
         self.cfg = cfg
         self.read_only_gate = ArchitectReadOnlyGate(cfg)
 

@@ -1,7 +1,7 @@
 {
   "mcpServers": {
-    "desktop-gemma": {
-      "command": "desktop-gemma",
+    "gemma-os": {
+      "command": "gemma-os",
       "args": ["mcp"],
       "env": {
         "PYTHONDONTWRITEBYTECODE": "1"

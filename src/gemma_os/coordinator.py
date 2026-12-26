@@ -15,14 +15,14 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict, Iterator, List, Optional
 
-from .config import DesktopGemmaConfig
+from .config import GemmaOSConfig
 from .gates import StorageBoundaryGate
 from .memory_graph import SalienceMemoryGraph
 from .proprioception import ProprioceptiveSnapshot
 from .salience import SalienceSignals
 
 _STEWARD_SYSTEM_PROMPT = (
-    "You are the Cooperative Memory Steward & Rule Navigator for Desktop Gemma. "
+    "You are the Cooperative Memory Steward & Rule Navigator for GemmaOS. "
     "Analyze the operator message and proprioceptive state. Return ONLY compact JSON with keys: "
     '{"scene_summary": str, "prediction_error": float, "consequence": float, '
     '"user_correction": float, "commitment_loop": float, "rule_touch": float, '
@@ -34,12 +34,12 @@ _STEWARD_SYSTEM_PROMPT = (
 class SingleBusGpuArbiter:
     """Cross-thread and cross-process mutex preventing simultaneous GPU bus contention."""
 
-    def __init__(self, cfg: DesktopGemmaConfig) -> None:
+    def __init__(self, cfg: GemmaOSConfig) -> None:
         self.enabled = cfg.gpu_arbitration_enabled
         self._thread_lock = threading.RLock()
         gate = StorageBoundaryGate(cfg)
         os.makedirs(cfg.tmp_dir, exist_ok=True)
-        self._lock_file_path = os.path.join(cfg.tmp_dir, "desktop_gemma_gpu_bus.lock")
+        self._lock_file_path = os.path.join(cfg.tmp_dir, "gemma_os_gpu_bus.lock")
         gate.assert_allowed_storage_path(self._lock_file_path, purpose="create GPU bus lockfile")
 
     @contextlib.contextmanager
@@ -106,7 +106,7 @@ class CooperativeCoordinator:
 
     def __init__(
         self,
-        cfg: DesktopGemmaConfig,
+        cfg: GemmaOSConfig,
         graph: SalienceMemoryGraph,
         arbiter: Optional[SingleBusGpuArbiter] = None,
     ) -> None:
@@ -243,7 +243,7 @@ class CooperativeCoordinator:
         """PHASE_EXECUTIVE: Executive 26B-A4B consumes pinned AttentionFrame with 100% of GPU bus."""
         frame = attention_frame or self.curate_pre_turn_frame(user_message)
         system_context = (
-            "You are Desktop Gemma (26B-A4B Executive ML & Code Architect). "
+            "You are GemmaOS (26B-A4B Executive ML & Code Architect). "
             "Operate strictly within the cooperative AttentionFrame below. "
             "Comprehend, diagnose, and architect accurately; respect mode and enforced_rules.\n\n"
             f"ATTENTION_FRAME_JSON:\n{json.dumps(frame, indent=2)}"

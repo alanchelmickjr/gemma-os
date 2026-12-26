@@ -1,6 +1,6 @@
 # Salience-Weighted Time-Series & Proprioceptive Graph Specification
 
-This specification defines the mathematical model, belief-revision semantics, `AttentionFrame` wire contract, and embedded SQLite WAL schema for **Desktop Gemma**'s memory engine.
+This specification defines the mathematical model, belief-revision semantics, `AttentionFrame` wire contract, and embedded SQLite WAL schema for **GemmaOS**'s memory engine.
 
 All weights, time windows, and thresholds are read from named configuration variables (see [`.env.example`](../.env.example))—never hardcoded as magic constants.
 
@@ -15,7 +15,7 @@ In robotics and systems engineering, *what happened* is meaningless without *wha
   "timestamp_utc": "2026-12-25T04:20:00Z",
   "monotonic_seq": 1042,
   "workspace": {
-    "repo_root": "/home/robot/desktop-gemma",
+    "repo_root": "/home/robot/gemma-os",
     "git_branch": "feat/salience-graph",
     "head_sha": "a1b2c3d",
     "dirty_file_count": 2,
@@ -58,7 +58,7 @@ Where weights $(w_p, w_c, w_u, w_l, w_r)$ come from `SALIENCE_WEIGHT_*` and sum 
 
 ### 2.2 Salience-Coupled Forgetting ($\lambda(v)$)
 
-Standard exponential decay forgets important lessons at the same rate as small talk. Desktop Gemma couples decay rate $\lambda(v)$ *inversely* to salience and open-loop state:
+Standard exponential decay forgets important lessons at the same rate as small talk. GemmaOS couples decay rate $\lambda(v)$ *inversely* to salience and open-loop state:
 
 $$\lambda(v) = \begin{cases} 0, & \text{if } v.\text{status} = \text{'OPEN\_LOOP'} \;\lor\; v.\text{kind} = \text{'RULE'} \;\lor\; S_0(v) \ge \tau_{\text{lock}} \\ \dfrac{\ln 2}{T_{1/2}} \cdot \bigl(1 - S_0(v)\bigr), & \text{otherwise} \end{cases}$$
 
@@ -132,9 +132,9 @@ To guarantee the graph never degrades into flat-RAG hoarding:
 
 ---
 
-## 5. `SubagentWorkOrder` Wire Contract (Desktop Gemma $\rightarrow$ Stateless Frontier Subagent)
+## 5. `SubagentWorkOrder` Wire Contract (GemmaOS $\rightarrow$ Stateless Frontier Subagent)
 
-When Desktop Gemma delegates code generation, testing, or design-harness verification to an external frontier subagent, raw chat pass-through is prohibited. The boundary gate requires a signed/validated `SubagentWorkOrder`:
+When GemmaOS delegates code generation, testing, or design-harness verification to an external frontier subagent, raw chat pass-through is prohibited. The boundary gate requires a signed/validated `SubagentWorkOrder`:
 
 ```json
 {
@@ -144,12 +144,12 @@ When Desktop Gemma delegates code generation, testing, or design-harness verific
   "git_branch_required": "feat/salience-graph-store",
   "write_lease": {
     "granted": true,
-    "allowed_paths": ["src/desktop_gemma/memory/", "tests/memory/"],
+    "allowed_paths": ["src/gemma_os/memory/", "tests/memory/"],
     "forbidden_paths": ["/dev/mmcblk0p1", "/tmp", ".env"]
   },
   "enforced_rules": [
     "No hardcoded time constants or magic numbers; read all thresholds from typed config.",
-    "TMPDIR and test outputs must stay under DESKTOP_GEMMA_TMP_DIR on verified SSD."
+    "TMPDIR and test outputs must stay under GEMMA_OS_TMP_DIR on verified SSD."
   ],
   "acceptance_gate": {
     "verify_git_diff_scope": true,

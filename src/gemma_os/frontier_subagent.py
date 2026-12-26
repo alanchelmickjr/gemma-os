@@ -1,4 +1,4 @@
-"""Outbound Frontier Subagent Harness (Desktop Gemma -> Antigravity agy / Gemini CLI).
+"""Outbound Frontier Subagent Harness (GemmaOS -> Antigravity agy / Gemini CLI).
 
 Implements Section 4 of docs/BIDIRECTIONAL_BRIDGE_MCP.md and Invariant II:
 - Never forwards raw unbounded chat to a frontier model.
@@ -13,7 +13,7 @@ import os
 import subprocess
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from .config import DesktopGemmaConfig
+from .config import GemmaOSConfig
 from .gates import (
     GateViolationError,
     StorageBoundaryGate,
@@ -78,11 +78,11 @@ def _git_dirty_set_and_branch(repo_root: str, timeout_sec: float = 3.0) -> Tuple
 
 
 class FrontierSubagentRunner:
-    """Dispatches bounded SubagentWorkOrders from Desktop Gemma to agy or gemini CLI."""
+    """Dispatches bounded SubagentWorkOrders from GemmaOS to agy or gemini CLI."""
 
     def __init__(
         self,
-        cfg: DesktopGemmaConfig,
+        cfg: GemmaOSConfig,
         graph: SalienceMemoryGraph,
         exec_fn: Optional[ExecFn] = None,
     ) -> None:
@@ -110,7 +110,7 @@ class FrontierSubagentRunner:
             "required_commands": order.required_commands,
         }
         return (
-            "DESKTOP_GEMMA_SUBAGENT_WORK_ORDER:\n"
+            "GEMMA_OS_SUBAGENT_WORK_ORDER:\n"
             "Execute ONLY the objective below within the declared boundaries. "
             "Do not touch files outside allowed_paths or offer unsolicited refactors.\n\n"
             + json.dumps(envelope, indent=2)
@@ -171,7 +171,7 @@ class FrontierSubagentRunner:
 
         env = dict(os.environ)
         env["TMPDIR"] = self.cfg.tmp_dir
-        env["DESKTOP_GEMMA_SUBAGENT_ACTIVE"] = "1"
+        env["GEMMA_OS_SUBAGENT_ACTIVE"] = "1"
 
         rc, stdout, stderr = self.exec_fn(cmd, cwd, env, self.cfg.subagent_timeout_seconds)
         post_branch, post_dirty = _git_dirty_set_and_branch(cwd)

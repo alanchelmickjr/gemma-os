@@ -1,4 +1,4 @@
-"""Unified UNIX Domain Socket Daemon & Transparent Resilient Client for Desktop Gemma.
+"""Unified UNIX Domain Socket Daemon & Transparent Resilient Client for GemmaOS.
 
 Allows multiple local frontends (MCP stdio server spawned by Antigravity/Gemini,
 interactive CLI sessions, and background scripts) to share a single stateful
@@ -18,7 +18,7 @@ import urllib.request
 import uuid
 from typing import Any, Dict, List, Optional
 
-from .config import DesktopGemmaConfig
+from .config import GemmaOSConfig
 from .coordinator import CooperativeCoordinator, SingleBusGpuArbiter
 from .frontier_subagent import ExecFn, FrontierSubagentRunner
 from .gates import StorageBoundaryGate, SubagentWorkOrder, WriteLease
@@ -34,12 +34,12 @@ def _probe_http_health(host: str, port: int, timeout_sec: float = 0.6) -> bool:
         return False
 
 
-class DesktopGemmaService:
+class GemmaOSService:
     """Core RPC handler shared by UnixSocketDaemon and zero-daemon fallback."""
 
     def __init__(
         self,
-        cfg: DesktopGemmaConfig,
+        cfg: GemmaOSConfig,
         graph: Optional[SalienceMemoryGraph] = None,
         subagent_exec_fn: Optional[ExecFn] = None,
     ) -> None:
@@ -62,7 +62,7 @@ class DesktopGemmaService:
         with self._lock:
             if method == "status":
                 snap = self.graph.sensor.capture(
-                    repo_root=p.get("repo_root") or os.path.join(self.cfg.storage_root, "desktop-gemma")
+                    repo_root=p.get("repo_root") or os.path.join(self.cfg.storage_root, "gemma-os")
                 )
                 return {
                     "db_path": self.graph.db_path,
@@ -171,7 +171,7 @@ class DesktopGemmaService:
                     )
                     frame_id = built["frame_id"]
 
-                repo_root = str(p.get("repo_root") or os.path.join(self.cfg.storage_root, "desktop-gemma"))
+                repo_root = str(p.get("repo_root") or os.path.join(self.cfg.storage_root, "gemma-os"))
                 allowed_paths: List[str] = list(p.get("allowed_paths") or [])
                 write_granted = bool(p.get("write_granted", False))
                 lease = WriteLease(
@@ -199,7 +199,7 @@ class DesktopGemmaService:
                     provider=p.get("provider"),
                 )
 
-            raise ValueError(f"Unknown Desktop Gemma RPC method '{method}'")
+            raise ValueError(f"Unknown GemmaOS RPC method '{method}'")
 
 
 _UNIX_PATH_SAFE_LEN = 100
@@ -233,12 +233,12 @@ class _ThreadedUnixStreamServer(socketserver.ThreadingMixIn, socketserver.UnixSt
 class UnixSocketDaemon:
     """Persistent 0600 UNIX domain socket daemon hosted on the verified SSD."""
 
-    def __init__(self, cfg: DesktopGemmaConfig, service: Optional[DesktopGemmaService] = None) -> None:
+    def __init__(self, cfg: GemmaOSConfig, service: Optional[GemmaOSService] = None) -> None:
         self.cfg = cfg
         self.storage_gate = StorageBoundaryGate(cfg)
         self.socket_path = os.path.abspath(cfg.socket_path)
         self.storage_gate.assert_allowed_storage_path(self.socket_path, purpose="bind UNIX socket")
-        self.service = service or DesktopGemmaService(cfg)
+        self.service = service or GemmaOSService(cfg)
         self._server: Optional[_ThreadedUnixStreamServer] = None
 
     def start_in_background(self) -> threading.Thread:
@@ -291,7 +291,7 @@ class UnixSocketDaemon:
                 with _short_unix_socket_addr(self.socket_path) as conn_addr:
                     probe.connect(conn_addr)
                 probe.close()
-                raise RuntimeError(f"Another Desktop Gemma daemon is already listening on {self.socket_path}")
+                raise RuntimeError(f"Another GemmaOS daemon is already listening on {self.socket_path}")
             except socket.error as err:
                 probe.close()
                 if err.errno in (errno.ECONNREFUSED, errno.ENOENT):
@@ -320,7 +320,7 @@ class BridgeClient:
 
     def __init__(
         self,
-        cfg: DesktopGemmaConfig,
+        cfg: GemmaOSConfig,
         allow_direct_fallback: bool = True,
         subagent_exec_fn: Optional[ExecFn] = None,
     ) -> None:
@@ -362,7 +362,7 @@ class BridgeClient:
         if not self.allow_direct_fallback:
             raise FileNotFoundError(f"UNIX socket not listening at {self.cfg.socket_path}")
 
-        svc = DesktopGemmaService(self.cfg, subagent_exec_fn=self.subagent_exec_fn)
+        svc = GemmaOSService(self.cfg, subagent_exec_fn=self.subagent_exec_fn)
         try:
             res = dict(svc.handle(method, params))
             res["_transport"] = "direct_sqlite_wal"

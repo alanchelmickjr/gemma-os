@@ -1,7 +1,7 @@
-"""Typed environment configuration for Desktop Gemma.
+"""Typed environment configuration for GemmaOS.
 
 Rule: ZERO magic numbers or hardcoded timeouts in engine logic; every threshold,
-weight, window, and boundary flag resolves through DesktopGemmaConfig.
+weight, window, and boundary flag resolves through GemmaOSConfig.
 """
 
 import os
@@ -34,7 +34,7 @@ def _load_dotenv_dict(dotenv_path: Optional[str]) -> Dict[str, str]:
 
 
 @dataclass(frozen=True)
-class DesktopGemmaConfig:
+class GemmaOSConfig:
     # Storage & workspace paths
     storage_root: str
     data_dir: str
@@ -130,7 +130,7 @@ class DesktopGemmaConfig:
             raise ValueError("FRONTIER_DEFAULT_PROVIDER must be 'agy' or 'gemini'")
 
     @classmethod
-    def from_env(cls, dotenv_path: Optional[str] = None) -> "DesktopGemmaConfig":
+    def from_env(cls, dotenv_path: Optional[str] = None) -> "GemmaOSConfig":
         file_vars = _load_dotenv_dict(dotenv_path)
 
         def get_str(key: str, default: str) -> str:
@@ -139,12 +139,12 @@ class DesktopGemmaConfig:
             return file_vars.get(key, default)
 
         storage_root = get_str(
-            "DESKTOP_GEMMA_STORAGE_ROOT",
+            "GEMMA_OS_STORAGE_ROOT",
             "/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f",
         )
-        data_dir = get_str("DESKTOP_GEMMA_DATA_DIR", os.path.join(storage_root, "desktop-gemma", "data"))
-        log_dir = get_str("DESKTOP_GEMMA_LOG_DIR", os.path.join(storage_root, "desktop-gemma", "logs"))
-        tmp_dir = get_str("DESKTOP_GEMMA_TMP_DIR", os.path.join(storage_root, "dexter-work-20260912", "tmp"))
+        data_dir = get_str("GEMMA_OS_DATA_DIR", os.path.join(storage_root, "gemma-os", "data"))
+        log_dir = get_str("GEMMA_OS_LOG_DIR", os.path.join(storage_root, "gemma-os", "logs"))
+        tmp_dir = get_str("GEMMA_OS_TMP_DIR", os.path.join(storage_root, "dexter-work-20260912", "tmp"))
 
         cfg = cls(
             storage_root=storage_root,
@@ -218,7 +218,7 @@ class DesktopGemmaConfig:
             ),
             subagent_verify_diff_at_gate=_parse_bool(get_str("SUBAGENT_VERIFY_DIFF_AT_GATE", "true")),
             socket_path=get_str(
-                "DESKTOP_GEMMA_SOCKET_PATH", os.path.join(data_dir, "dg.sock")
+                "GEMMA_OS_SOCKET_PATH", os.path.join(data_dir, "gos.sock")
             ),
             socket_request_timeout_seconds=float(get_str("SOCKET_REQUEST_TIMEOUT_SECONDS", "150")),
             frontier_default_provider=get_str("FRONTIER_DEFAULT_PROVIDER", "agy"),
