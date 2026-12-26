@@ -226,6 +226,100 @@ class ProjectSpineAndMcpClientTest(unittest.TestCase):
         finally:
             srv.shutdown()
 
+    def test_manual_read_work_order_assign_claim_submit_and_supervise_gate(self) -> None:
+        import subprocess
+
+        repo_dir = os.path.join(self.test_root, "wo_repo")
+        os.makedirs(repo_dir, exist_ok=True)
+        subprocess.run(["git", "init", repo_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        subprocess.run(["git", "-C", repo_dir, "checkout", "-b", "feat/wo-test"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+        svc = GemmaOSService(self.cfg)
+        try:
+            proj = svc.handle("project_upsert", {"name": "wo-repo", "repo_path": repo_dir})
+            pid = proj["project_id"]
+
+            # 1. Gemma-Prime assigns a coding Work Order -> stays READY (never fake IN_PROGRESS!) & writes AGY_INBOX.md
+            assigned = svc.handle(
+                "work_order_assign",
+                {
+                    "title": "Implement wavelet shrinkage helper",
+                    "objective": "Add bior4.4 lifting shrinkage helper in src/wavelet.py with unit tests.",
+                    "project_id": pid,
+                    "allowed_paths": ["src/", "tests/"],
+                    "git_branch_required": "feat/wo-test",
+                },
+            )
+            self.assertTrue(assigned["ok"])
+            wo_id = assigned["work_order"]["work_order_id"]
+            tid = assigned["task"]["task_id"]
+            self.assertEqual(assigned["task"]["state"], "READY")
+            self.assertEqual(assigned["task"]["assignee_label"], "AGY@HERDR")
+            self.assertEqual(assigned["work_order"]["status"], "QUEUED")
+            self.assertTrue(os.path.isfile(assigned["inbox_path"]))
+            with open(assigned["inbox_path"], "r", encoding="utf-8") as ifh:
+                inbox_md = ifh.read()
+            self.assertIn(wo_id, inbox_md)
+            self.assertIn("UNCLAIMED (awaiting manual read)", inbox_md)
+
+            # 2. AGY@HERDR reads inbox and explicitly claims WO-001 -> flips to IN_PROGRESS with actor recorded!
+            claimed = svc.handle(
+                "work_order_claim",
+                {"work_order_id": wo_id, "claimed_by": "AGY@HERDR (session-test)", "note": "Starting implementation"},
+            )
+            self.assertEqual(claimed["task"]["state"], "IN_PROGRESS")
+            self.assertEqual(claimed["work_order"]["status"], "CLAIMED")
+            self.assertEqual(claimed["work_order"]["claimed_by"], "AGY@HERDR (session-test)")
+
+            # 3. AGY@HERDR submits out-of-scope path (.env) -> Gemma-Prime supervision gate deterministically rejects!
+            svc.handle(
+                "work_order_submit",
+                {
+                    "work_order_id": wo_id,
+                    "summary": "Touched forbidden file accidentally",
+                    "commit_sha": "deadbeef",
+                    "changed_paths": ["src/wavelet.py", ".env"],
+                },
+            )
+            rejected = svc.handle(
+                "work_order_review",
+                {"work_order_id": wo_id, "decision": "APPROVE", "notes": "Checking scope"},
+            )
+            self.assertFalse(rejected["approved"])
+            self.assertFalse(rejected["gate_passed"])
+            self.assertEqual(rejected["task"]["state"], "READY")
+            self.assertEqual(rejected["work_order"]["status"], "CHANGES_REQUESTED")
+
+            # 4. AGY@HERDR submits clean scoped files -> Gemma-Prime approves -> DONE!
+            svc.handle(
+                "work_order_submit",
+                {
+                    "work_order_id": wo_id,
+                    "summary": "Clean scoped wavelet helper + 6 passing tests",
+                    "commit_sha": "cafef00d",
+                    "changed_paths": ["src/wavelet.py", "tests/test_wavelet.py"],
+                },
+            )
+            approved = svc.handle(
+                "work_order_review",
+                {"work_order_id": wo_id, "decision": "APPROVE", "notes": "Verified clean diff and tests"},
+            )
+            self.assertTrue(approved["approved"])
+            self.assertTrue(approved["gate_passed"])
+            self.assertEqual(approved["task"]["state"], "DONE")
+            self.assertEqual(approved["work_order"]["status"], "APPROVED")
+
+            # Verify work_orders.log captured every lifecycle transition
+            wo_log = os.path.join(self.cfg.log_dir, "work_orders.log")
+            self.assertTrue(os.path.isfile(wo_log))
+            with open(wo_log, "r", encoding="utf-8") as lfh:
+                log_txt = lfh.read()
+            self.assertIn("CLAIMED", log_txt)
+            self.assertIn("SUBMITTED", log_txt)
+            self.assertIn("APPROVED", log_txt)
+        finally:
+            svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

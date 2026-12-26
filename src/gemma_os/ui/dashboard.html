@@ -1139,6 +1139,7 @@
           <div class="tab-pills">
             <button class="chip-btn active" id="logBtn_all" onclick="setLogSource('all')">ALL</button>
             <button class="chip-btn" id="logBtn_orchestrator" onclick="setLogSource('orchestrator')">ORCH</button>
+            <button class="chip-btn" id="logBtn_spine" onclick="setLogSource('spine')">SPINE</button>
             <button class="chip-btn" id="logBtn_voice" onclick="setLogSource('voice')">VOICE</button>
             <button class="chip-btn" id="logBtn_sandbox" onclick="setLogSource('sandbox')">BWRAP</button>
             <button class="chip-btn" id="logBtn_steward" onclick="setLogSource('steward')">E4B</button>
@@ -1396,22 +1397,47 @@
         ? `${t.project_name}${t.project_branch ? ":" + t.project_branch : ""}`
         : "global";
       const prioShort = String(t.priority || "P1").split("_")[0];
-      const nextBtn = isDone
-        ? `<button class="fold-btn" onclick="setSpineTaskState('${escHtml(t.task_id)}','READY')">&#8634; REOPEN</button>`
-        : (st === "IN_PROGRESS"
-            ? `<button class="fold-btn" onclick="setSpineTaskState('${escHtml(t.task_id)}','DONE')">&#10003; DONE</button>`
-            : `<button class="fold-btn" onclick="setSpineTaskState('${escHtml(t.task_id)}','IN_PROGRESS')">&#9654; START</button>`
-              + ` <button class="fold-btn" onclick="setSpineTaskState('${escHtml(t.task_id)}','DONE')">&#10003;</button>`);
+      const ownerLabel = t.assignee_label || t.assignee || "GEMMA-PRIME";
+      const wo = t.work_order || null;
+      const run = t.latest_run || null;
+      const woBadge = wo
+        ? `<span class="badge ${wo.status === 'CLAIMED' ? 'cyan' : (wo.status === 'SUBMITTED' ? 'emerald' : '')}" title="Work Order ${escHtml(wo.work_order_id)} (${escHtml(wo.status)})">${escHtml(wo.work_order_id)}:${escHtml(wo.status)}</span>`
+        : "";
+      const claimInfo = (wo && wo.claimed_by) ? ` [${wo.claimed_by}]` : "";
+
+      let actionBtns = "";
+      if (isDone) {
+        actionBtns = `<button class="fold-btn" onclick="setSpineTaskState('${escHtml(t.task_id)}','READY')">&#8634; REOPEN</button>`;
+      } else if (st === "VERIFYING" && wo) {
+        actionBtns = `<button class="fold-btn" onclick="approveSpineWorkOrder('${escHtml(wo.work_order_id)}')" title="Approve submitted AGY@HERDR work">&#10003; APPROVE</button>`;
+      } else {
+        if (!wo || wo.status === "APPROVED") {
+          actionBtns += `<button class="fold-btn" onclick="assignTaskToAgy('${escHtml(t.task_id)}')" title="Queue Work Order into AGY_INBOX.md for manual read in herdr">&#8594; AGY</button> `;
+        } else {
+          actionBtns += `<button class="fold-btn" onclick="copyHerdrInstruction('${escHtml(wo.work_order_id)}','${escHtml(t.task_id)}')" title="Copy manual-read instruction for herdr window">COPY HERDR</button> `;
+        }
+        actionBtns += `<button class="fold-btn" onclick="setSpineTaskState('${escHtml(t.task_id)}','DONE')" title="Mark task DONE">&#10003;</button>`;
+      }
+
+      let runLine = "";
+      if (run && run.summary) {
+        const rClock = run.started_at_epoch ? new Date(run.started_at_epoch * 1000).toLocaleTimeString() : "";
+        runLine = `<div style="font-size:10px;color:var(--plasma-cyan);margin-top:3px;">&#9656; [${escHtml(rClock)}] <strong>${escHtml(run.actor || ownerLabel)}</strong>: ${escHtml(run.summary)}</div>`;
+      } else if (st === "IN_PROGRESS") {
+        runLine = `<div style="font-size:10px;color:var(--nixie-amber);margin-top:3px;">&#9888; No active worker run log recorded.</div>`;
+      }
+
       return `
         <div class="${cls}" style="${isDone ? 'opacity:0.74;' : ''}">
           <div class="mem-meta">
-            <span><code>${escHtml(t.task_id)}</code> <strong>${escHtml(prioShort)}</strong> &bull; <code>${escHtml(projLabel)}</code> &bull; ${escHtml(t.assignee || "GEMMA_26B")}</span>
+            <span><code>${escHtml(t.task_id)}</code> <strong>${escHtml(prioShort)}</strong> &bull; <code>${escHtml(projLabel)}</code> &bull; <strong>${escHtml(ownerLabel + claimInfo)}</strong> ${woBadge}</span>
             <span style="display:inline-flex;gap:4px;align-items:center;">
               <span class="${badgeCls}">${escHtml(st)}</span>
-              ${nextBtn}
+              ${actionBtns}
             </span>
           </div>
           <div style="${isDone ? 'text-decoration:line-through;color:var(--muted);' : ''}">${escHtml(t.title)}</div>
+          ${runLine}
         </div>
       `;
     }).join("");
@@ -1486,9 +1512,51 @@
     refreshLogs();
   }
 
+  async function assignTaskToAgy(taskId) {
+    const selProj = document.getElementById("selSpineProject");
+    const proj = selProj ? selProj.value : "";
+    const resp = await fetch("/api/spine", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "assign_agy",
+        task_id: taskId,
+        filter_project_id: proj || null
+      })
+    });
+    const data = await resp.json();
+    if (data.ok && data.spine) renderSpineBoard(data.spine);
+    setLogSource("spine");
+  }
+
+  async function approveSpineWorkOrder(woId) {
+    const selProj = document.getElementById("selSpineProject");
+    const proj = selProj ? selProj.value : "";
+    const resp = await fetch("/api/spine", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "approve_wo",
+        work_order_id: woId,
+        filter_project_id: proj || null
+      })
+    });
+    const data = await resp.json();
+    if (data.ok && data.spine) renderSpineBoard(data.spine);
+    refreshLogs();
+  }
+
+  function copyHerdrInstruction(woId, taskId) {
+    const msg = `Read /home/robot/gemma-os/data/work_orders/AGY_INBOX.md and claim & execute ${woId} (${taskId}).`;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(msg);
+    }
+    showPlasticityBanner(`COPIED FOR HERDR: "${msg}"`);
+  }
+
   function setLogSource(src) {
     activeLogSource = src;
-    ["all", "orchestrator", "voice", "sandbox", "steward", "executive"].forEach(k => {
+    ["all", "orchestrator", "spine", "voice", "sandbox", "steward", "executive"].forEach(k => {
       const el = document.getElementById(`logBtn_${k}`);
       if (el) el.classList.toggle("active", k === src);
     });
@@ -1510,6 +1578,7 @@
       box.innerHTML = lines.map(ln => {
         let cls = "log-line";
         if (ln.includes("[ORCH]") || ln.includes("[DASH]")) cls += " log-orch";
+        else if (ln.includes("[SPINE]")) cls += " log-exec";
         else if (ln.includes("[SANDBOX]")) cls += " log-steward";
         else if (ln.includes("[VOICE]")) cls += " log-exec";
         else if (ln.includes("[STEWARD]")) cls += " log-steward";

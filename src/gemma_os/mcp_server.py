@@ -325,6 +325,74 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
             "required": ["task_id"],
         },
     },
+    {
+        "name": "gemma_work_order_inbox",
+        "description": "Manual-read queue of coding Work Orders assigned by Gemma-Prime to Antigravity (AGY@HERDR).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["QUEUED", "CLAIMED", "SUBMITTED", "APPROVED", "CHANGES_REQUESTED"]},
+                "include_approved": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "gemma_work_order_claim",
+        "description": "Claim a queued Work Order as AGY@HERDR (flips Job Spine task to IN_PROGRESS and logs active owner).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "work_order_id": {"type": "string", "description": "WO-XXX or TSK-XXX identifier."},
+                "claimed_by": {"type": "string", "description": "Worker label (default: AGY@HERDR)."},
+                "note": {"type": "string"},
+            },
+            "required": ["work_order_id"],
+        },
+    },
+    {
+        "name": "gemma_work_order_submit",
+        "description": "Submit completed AGY@HERDR implementation (commit SHA, changed paths & test summary) -> VERIFYING for Gemma-Prime review.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "work_order_id": {"type": "string"},
+                "summary": {"type": "string"},
+                "commit_sha": {"type": "string"},
+                "changed_paths": {"type": "array", "items": {"type": "string"}},
+                "actor": {"type": "string"},
+            },
+            "required": ["work_order_id", "summary"],
+        },
+    },
+    {
+        "name": "gemma_work_order_assign",
+        "description": "Queue a bounded coding Work Order into AGY_INBOX.md for manual read in herdr (stays READY until claimed).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "title": {"type": "string"},
+                "objective": {"type": "string"},
+                "project_id": {"type": "string"},
+                "allowed_paths": {"type": "array", "items": {"type": "string"}},
+                "git_branch_required": {"type": "string"},
+                "acceptance_check": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "gemma_work_order_review",
+        "description": "Supervise a SUBMITTED Work Order against git branch/path gates and APPROVE (-> DONE) or REQUEST_CHANGES (-> READY).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "work_order_id": {"type": "string"},
+                "decision": {"type": "string", "enum": ["APPROVE", "REQUEST_CHANGES"]},
+                "notes": {"type": "string"},
+            },
+            "required": ["work_order_id", "decision"],
+        },
+    },
 ]
 
 _TOOL_TO_RPC_METHOD = {
@@ -351,6 +419,11 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_spine_board": "spine_board",
     "gemma_task_create": "task_create",
     "gemma_task_update": "task_update",
+    "gemma_work_order_inbox": "work_order_list",
+    "gemma_work_order_claim": "work_order_claim",
+    "gemma_work_order_submit": "work_order_submit",
+    "gemma_work_order_assign": "work_order_assign",
+    "gemma_work_order_review": "work_order_review",
 }
 
 

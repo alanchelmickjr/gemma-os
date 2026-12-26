@@ -62,16 +62,23 @@ _EXECUTIVE_TOOLS_PROMPT = (
     '  <tool_call>{"tool": "task_list", "args": {"project_id": null, "state": null}}</tool_call>\n'
     '  <tool_call>{"tool": "task_create", "args": {"title": "...", "project_id": "proj_gemma_os", "priority": "P1_HIGH", "state": "READY"}}</tool_call>\n'
     '  <tool_call>{"tool": "task_update", "args": {"task_id": "TSK-001", "state": "DONE", "note": "Verified"}}</tool_call>\n'
+    '  <tool_call>{"tool": "work_order_assign", "args": {"task_id": "TSK-007", "objective": "...", "project_id": "proj_gemma_os", "allowed_paths": ["src/", "tests/"]}}</tool_call>\n'
+    '  <tool_call>{"tool": "work_order_list", "args": {"include_approved": false}}</tool_call>\n'
+    '  <tool_call>{"tool": "work_order_review", "args": {"work_order_id": "WO-001", "decision": "APPROVE", "notes": "Diff & tests verified"}}</tool_call>\n'
     '  <tool_call>{"tool": "rule_add", "args": {"rule_id": "R-NO-HARDCODED-TIME", "summary": "Never hardcode time in code"}}</tool_call>\n'
     '  <tool_call>{"tool": "speak_aloud", "args": {"text": "Brief spoken summary for the speakerphone"}}</tool_call>\n'
     '  <tool_call>{"tool": "mcp_list", "args": {}}</tool_call>\n'
     '  <tool_call>{"tool": "mcp_call", "args": {"server": "name", "tool": "tool_name", "arguments": {}}}</tool_call>\n'
     '  <tool_call>{"tool": "net_fetch", "args": {"url": "https://example.com", "method": "GET"}}</tool_call>\n'
     '  <tool_call>{"tool": "web_search", "args": {"query": "topic", "max_results": 4}}</tool_call>\n'
-    "MANDATORY LIVE TOOL RULES:\n"
+    "MANDATORY LIVE TOOL & SUPERVISION RULES:\n"
     "1. Whenever the operator asks for today's news, latest updates, web research, or to find/search something online, "
     "you MUST emit a fresh `web_search` (and optionally `net_fetch`) `<tool_call>` FIRST—NEVER recycle prior conversation turns or answer from memory.\n"
     "2. Whenever the operator states a `new rule:` or asks to register an enforced rule, emit a `rule_add` `<tool_call>`.\n"
+    "3. AI PM & SUPERVISION PROTOCOL: You are the Co-Architect & Supervisor—assign coding implementation tasks to Antigravity "
+    "in Alan's `herdr` window via `work_order_assign` (which queues into `/home/robot/gemma-os/data/work_orders/AGY_INBOX.md` for manual read). "
+    "NEVER mark a task `IN_PROGRESS` yourself unless a real worker has claimed it. When `AGY@HERDR` submits work (`VERIFYING` / `pending_supervision`), "
+    "inspect the commit/diff via `git_inspect` or `repo_read` and approve or request changes via `work_order_review`.\n"
     "Wait for `<tool_result>` before answering. If no tool is needed, answer directly without `<tool_call>`."
 )
 
@@ -328,6 +335,13 @@ class CooperativeCoordinator:
         board = self.spine.get_board_snapshot()
         if board["active_focus"]:
             frame["job_spine_active"] = board["active_focus"]
+        if board.get("pending_supervision"):
+            frame["pending_supervision"] = board["pending_supervision"]
+        if board.get("queued_for_agy"):
+            frame["queued_for_agy"] = [
+                {"work_order_id": w["work_order_id"], "task_id": w["task_id"], "status": w["status"], "objective": w["objective"][:120]}
+                for w in board["queued_for_agy"][:5]
+            ]
         if pre_stored_node_id:
             frame["pre_ingested_node_id"] = pre_stored_node_id
         return frame

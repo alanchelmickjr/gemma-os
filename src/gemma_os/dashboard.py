@@ -250,6 +250,7 @@ class DashboardStateController:
         limit = max(5, min(int(max_lines), 200))
         mapping = {
             "orchestrator": ("ORCH", os.path.join(self.cfg.log_dir, "master_orchestrator.log")),
+            "spine": ("SPINE", os.path.join(self.cfg.log_dir, "work_orders.log")),
             "voice": ("VOICE", os.path.join(self.cfg.log_dir, "voice_duplex.log")),
             "sandbox": ("SANDBOX", os.path.join(self.cfg.log_dir, "sandbox.log")),
             "steward": ("STEWARD", os.path.join(self.cfg.log_dir, "steward_server.log")),
@@ -261,9 +262,9 @@ class DashboardStateController:
             lines = [ln if f"[{tag}]" in ln else f"[{tag}] {ln}" for ln in raw]
             return {"source": src, "log_dir": self.cfg.log_dir, "lines": lines}
 
-        per_file = max(8, limit // 5)
+        per_file = max(8, limit // 6)
         combined: List[str] = []
-        for key in ("orchestrator", "voice", "sandbox", "steward", "executive"):
+        for key in ("orchestrator", "spine", "voice", "sandbox", "steward", "executive"):
             tag, fpath = mapping[key]
             for ln in self._tail_lines(fpath, per_file):
                 combined.append(ln if f"[{tag}]" in ln or "[DASH]" in ln else f"[{tag}] {ln}")
@@ -525,9 +526,38 @@ class DashboardStateController:
                     "priority": payload.get("priority"),
                     "assignee": payload.get("assignee"),
                     "note": payload.get("note"),
+                    "actor": "ALAN",
                 },
             )
             self._append_dash_log(f"Updated Job Spine task {tid} -> {payload.get('state')}")
+            return self.client.call("spine_board", {"project_id": payload.get("filter_project_id")})
+        if act == "assign_agy":
+            tid = str(payload.get("task_id") or "").strip()
+            res = self.client.call(
+                "work_order_assign",
+                {
+                    "task_id": tid or None,
+                    "title": payload.get("title"),
+                    "objective": payload.get("objective"),
+                    "project_id": payload.get("project_id"),
+                },
+            )
+            wo = res.get("work_order") or {}
+            self._append_dash_log(
+                f"Queued {wo.get('work_order_id')} ({wo.get('task_id')}) -> AGY@HERDR manual-read inbox"
+            )
+            return self.client.call("spine_board", {"project_id": payload.get("filter_project_id")})
+        if act == "approve_wo":
+            wo_id = str(payload.get("work_order_id") or payload.get("task_id") or "").strip()
+            self.client.call(
+                "work_order_review",
+                {
+                    "work_order_id": wo_id,
+                    "decision": "APPROVE",
+                    "notes": payload.get("notes") or "Approved from Command Deck",
+                },
+            )
+            self._append_dash_log(f"Approved Work Order {wo_id}")
             return self.client.call("spine_board", {"project_id": payload.get("filter_project_id")})
         raise ValueError(f"Unknown spine action '{act}'")
 

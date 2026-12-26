@@ -724,6 +724,9 @@ class GemmaToolHarness:
         "task_list",
         "task_create",
         "task_update",
+        "work_order_assign",
+        "work_order_list",
+        "work_order_review",
         "rule_add",
         "speak_aloud",
         "mcp_list",
@@ -858,6 +861,49 @@ class GemmaToolHarness:
                 )
                 append_sandbox_audit_log(self.cfg, f"task_update {task['task_id']} -> {task['state']}")
                 return {"ok": True, "task": task}
+            if name == "work_order_assign":
+                if self.project_spine is None:
+                    return {"ok": False, "error": "ProjectJobSpine not attached"}
+                allowed = a.get("allowed_paths")
+                res = self.project_spine.assign_work_order(
+                    objective=a.get("objective"),
+                    task_id=a.get("task_id"),
+                    title=a.get("title"),
+                    project_id=a.get("project_id"),
+                    allowed_paths=list(allowed) if isinstance(allowed, list) else None,
+                    git_branch_required=a.get("git_branch_required"),
+                    acceptance_check=a.get("acceptance_check"),
+                    priority=str(a.get("priority") or "P1_HIGH"),
+                    assigned_by="GEMMA-PRIME",
+                )
+                wo = res["work_order"]
+                append_sandbox_audit_log(
+                    self.cfg,
+                    f"work_order_assign {wo['work_order_id']} ({wo['task_id']}) -> AGY_INBOX.md",
+                )
+                return res
+            if name == "work_order_list":
+                if self.project_spine is None:
+                    return {"ok": False, "error": "ProjectJobSpine not attached"}
+                return self.project_spine.list_work_orders(
+                    status=a.get("status"),
+                    include_approved=bool(a.get("include_approved", False)),
+                )
+            if name == "work_order_review":
+                if self.project_spine is None:
+                    return {"ok": False, "error": "ProjectJobSpine not attached"}
+                target_id = str(a.get("work_order_id") or a.get("task_id") or "").strip()
+                res = self.project_spine.review_work_order(
+                    target_id,
+                    decision=str(a.get("decision") or "APPROVE"),
+                    notes=str(a.get("notes") or ""),
+                    reviewer="GEMMA-PRIME",
+                )
+                append_sandbox_audit_log(
+                    self.cfg,
+                    f"work_order_review {target_id} -> approved={res.get('approved')}",
+                )
+                return res
             if name == "rule_add":
                 if self.memory_graph is None:
                     return {"ok": False, "error": "SalienceMemoryGraph not attached"}

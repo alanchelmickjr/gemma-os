@@ -246,6 +246,11 @@ class GemmaOSService:
             "task_list",
             "task_create",
             "task_update",
+            "work_order_assign",
+            "work_order_list",
+            "work_order_review",
+            "rule_add",
+            "speak_aloud",
             "mcp_list",
             "mcp_call",
         ):
@@ -265,6 +270,22 @@ class GemmaOSService:
             if bool(p.get("rescan", False)):
                 self.coordinator.spine.scan_workspace_repos()
             return self.coordinator.spine.get_board_snapshot(project_id=p.get("project_id"))
+
+        if method == "work_order_claim":
+            return self.coordinator.spine.claim_work_order(
+                str(p["work_order_id"]),
+                claimed_by=str(p.get("claimed_by") or "AGY@HERDR"),
+                note=p.get("note"),
+            )
+
+        if method == "work_order_submit":
+            return self.coordinator.spine.submit_work_order(
+                str(p["work_order_id"]),
+                summary=str(p["summary"]),
+                commit_sha=p.get("commit_sha"),
+                changed_paths=list(p.get("changed_paths") or []) if p.get("changed_paths") else None,
+                actor=str(p.get("actor") or "AGY@HERDR"),
+            )
 
         if method == "project_upsert":
             return self.coordinator.spine.upsert_project(
