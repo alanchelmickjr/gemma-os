@@ -25,6 +25,10 @@ The dashboard blends **deep-space orbital telemetry** (obsidian hull `#07090d`, 
    * Scrubs accidental inline secrets via `scrub_potential_secrets` *before* retaining chat history or building prompts.
    * Flashes a live **"PLASTICITY ENGAGED"** telegraph banner whenever a conversational correction (`"No, use X instead..."`) supersedes a prior belief in `<5 ms`.
    * Includes physical brass toggles for **Native Thinking Trace**, **Consolidate & Prune**, **Volta `CUDA0` Replay**, and **Ignite / Shutdown Engines (`gemma-os up` / `down`)**.
+5. **Half-Screen Zero-Scroll Cockpit + Mobile Responsive Stack & Live Chrono-Logs:**
+   * **Slim Single-Row Masthead (`~34 px`):** Half-height header bar on half-screen/desktop (`>= 820 px`) that stacks cleanly on mobile (`< 820 px`).
+   * **Half-Size 6-Dial Top Binnacle (`76 × 56 px` SVG Chronometers):** All six analog brass gauges (`VOLTA GPU`, `CARMEL CPU`, `64G RAM`, `NVME SSD`, `SALIENCE`, `RETRIEVALS`) sit in a single compact strip across the top (`6 × 1` on `>= 820 px`, `3 × 2` on mobile), locking the desktop/half-screen view to `100vh` with **zero outer page scrolling**.
+   * **Live System & Model Log Tail (`ALL` / `ORCH` / `STEWARD` / `EXEC`):** Streams secret-scrubbed log tails from `${GEMMA_OS_LOG_DIR}/{master_orchestrator,steward_server,executive_server}.log` directly inside the right-hand instrument stack.
 
 ---
 
@@ -36,6 +40,7 @@ Configured via `.env` / `GemmaOSConfig` (`DASHBOARD_ENABLED=true`, `DASHBOARD_HO
 | :--- | :--- | :--- | :--- |
 | `/` | `GET` | Serves self-contained Space-Edge Steampunk Command Deck (`dashboard.html`) | Localhost bind (`127.0.0.1`) by default; zero external network requests |
 | `/api/telemetry` | `GET` | Unified JSON payload (`hardware`, `memory`, `retrievals`, `vault`, `engines`) | `vault` block exposes `VAULT_REF:*` metadata only—zero secret values |
+| `/api/logs` | `GET` | Tails `${GEMMA_OS_LOG_DIR}/*.log` (`?source=all\|orchestrator\|steward\|executive&lines=60`) | Scrubs every line through `scrub_potential_secrets` before serialization |
 | `/api/chat` | `POST` | Runs one `ConversationalSession` turn or `/command` (`{"message": "...", "enable_thinking": false}`) | Scrubs inline secrets before `history` append; gracefully reports offline Executive state if `:8090` is stopped |
 | `/api/recall` | `POST` | Executes live salience-weighted causal recall (`{"query": "...", "max_slots": 6}`) | Reinforces recalled nodes and returns scores + 1-hop causal edges |
 | `/api/vault/seal` | `POST` | Seals sensitive password/token (`{"key_name": "...", "secret_value": "...", "description": "..."}`) | Writes directly to `0600` AES-256-GCM SSD vault + `VAULT_REF:*` pointer; response never echoes `secret_value` |
