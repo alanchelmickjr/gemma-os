@@ -25,12 +25,12 @@ from .proprioception import (
     ProprioceptiveSnapshot,
     proprioceptive_similarity,
 )
+from .realtime_trainer import OnlinePlasticityEngine, weighted_cosine_similarity
 from .salience import (
     SalienceSignals,
     compute_decay_lambda,
     compute_initial_salience,
     compute_recall_score,
-    cosine_similarity,
     deterministic_text_embedding,
     pack_f32,
     retained_salience,
@@ -144,6 +144,8 @@ class SalienceMemoryGraph:
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA_DDL)
+        probe_dim = max(1, len(self.embed_fn("dimension_probe")))
+        self.plasticity = OnlinePlasticityEngine(cfg, self._conn, dim=probe_dim)
 
     def close(self) -> None:
         self._conn.close()
@@ -288,7 +290,7 @@ class SalienceMemoryGraph:
         """Cooperatively 'changes its mind': retires old_node_id and links SUPERSEDES."""
         ts = now_epoch if now_epoch is not None else time.time()
         row = self._conn.execute(
-            "SELECT kind, status FROM memory_nodes WHERE node_id = ?",
+            "SELECT kind, status, embedding_f32 FROM memory_nodes WHERE node_id = ?",
             (old_node_id,),
         ).fetchone()
         if row is None:
@@ -306,7 +308,8 @@ class SalienceMemoryGraph:
         salience_init = compute_initial_salience(eff_signals, self.cfg)
         decay_lambda = compute_decay_lambda(salience_init, target_kind, status, self.cfg)
         snap = snapshot or self.sensor.capture(now_epoch=ts)
-        emb_blob = pack_f32(self.embed_fn(new_summary))
+        new_vec = self.embed_fn(new_summary)
+        emb_blob = pack_f32(new_vec)
 
         with self._conn:
             cur = self._conn.cursor()
@@ -345,7 +348,36 @@ class SalienceMemoryGraph:
                 """,
                 (nid, old_node_id, ts, rationale),
             )
+
+        old_vec = unpack_f32(row["embedding_f32"])
+        if len(old_vec) == self.plasticity.dim and len(new_vec) == self.plasticity.dim:
+            q_vec = self.embed_fn(f"{rationale} {new_summary}")
+            self.plasticity.train_online_step(q_vec, new_vec, old_vec, now_epoch=ts)
         return nid
+
+    def record_recall_feedback(
+        self,
+        *,
+        query: str,
+        positive_node_id: str,
+        negative_node_id: str,
+        now_epoch: Optional[float] = None,
+    ) -> Dict[str, float]:
+        """Executes a <5 ms T1 real-time contrastive update promoting positive_node_id over negative_node_id."""
+        pos_row = self._conn.execute(
+            "SELECT embedding_f32 FROM memory_nodes WHERE node_id = ?", (positive_node_id,)
+        ).fetchone()
+        neg_row = self._conn.execute(
+            "SELECT embedding_f32 FROM memory_nodes WHERE node_id = ?", (negative_node_id,)
+        ).fetchone()
+        if pos_row is None or neg_row is None:
+            raise KeyError("Both positive_node_id and negative_node_id must exist in memory_nodes")
+        q_vec = self.embed_fn(query)
+        pos_vec = unpack_f32(pos_row["embedding_f32"])
+        neg_vec = unpack_f32(neg_row["embedding_f32"])
+        return self.plasticity.train_online_step(
+            q_vec, pos_vec, neg_vec, now_epoch=now_epoch
+        )
 
     def close_open_loop(
         self,
@@ -468,6 +500,7 @@ class SalienceMemoryGraph:
         base_scores: Dict[str, float] = {}
         node_rows: Dict[str, sqlite3.Row] = {}
         retained_map: Dict[str, float] = {}
+        metric_w = self.plasticity.get_weights()
 
         for row in rows:
             nid = str(row["node_id"])
@@ -480,7 +513,7 @@ class SalienceMemoryGraph:
             )
             p_sim = proprioceptive_similarity(past_snap, snap_now)
             n_vec = unpack_f32(row["embedding_f32"])
-            sem_cos = cosine_similarity(q_vec, n_vec)
+            sem_cos = weighted_cosine_similarity(q_vec, n_vec, metric_w)
             ret_sal = retained_salience(
                 float(row["salience_init"]), float(row["decay_lambda"]), elapsed
             )

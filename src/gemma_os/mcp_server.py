@@ -169,6 +169,39 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
             "required": ["question"],
         },
     },
+    {
+        "name": "gemma_training_status",
+        "description": "Inspect GemmaOS real-time plasticity step count, EMA ranking loss, weight bounds, and pending Volta CUDA triplets.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "gemma_train_feedback",
+        "description": "Execute a real-time (<5 ms) T1 online contrastive plasticity step promoting positive_node_id over negative_node_id for query.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "positive_node_id": {"type": "string"},
+                "negative_node_id": {"type": "string"},
+            },
+            "required": ["query", "positive_node_id", "negative_node_id"],
+        },
+    },
+    {
+        "name": "gemma_train_cuda_replay",
+        "description": "Run T2 multi-epoch AdamW contrastive batch replay on NVIDIA Volta CUDA0 under SingleBusGpuArbiter.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "epochs": {"type": "integer", "description": "Number of AdamW optimization epochs."}
+            },
+        },
+    },
+    {
+        "name": "gemma_rollback_training",
+        "description": "Atomically roll back the latest real-time metric parameter update in SQLite.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
 
 _TOOL_TO_RPC_METHOD = {
@@ -182,6 +215,10 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_close_loop": "close_loop",
     "gemma_consolidate": "consolidate",
     "gemma_consult_architect": "consult_architect",
+    "gemma_training_status": "training_status",
+    "gemma_train_feedback": "train_feedback",
+    "gemma_train_cuda_replay": "train_cuda_replay",
+    "gemma_rollback_training": "rollback_training",
 }
 
 

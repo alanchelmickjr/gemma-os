@@ -83,6 +83,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_sub.add_argument("--write", action="store_true", help="Grant WriteLease (default is read-only --mode plan)")
     p_sub.add_argument("--allow-path", action="append", default=[], help="Allowed path prefix when --write is set")
 
+    sub.add_parser("train-status", help="Inspect real-time plasticity step count, EMA loss, and CUDA replay queue")
+
+    p_tf = sub.add_parser("train-feedback", help="Run a <5ms T1 online contrastive training step")
+    p_tf.add_argument("query", help="Context query")
+    p_tf.add_argument("positive_node_id", help="Accepted / verified memory node ID")
+    p_tf.add_argument("negative_node_id", help="Rejected / distractor memory node ID")
+
+    p_tr = sub.add_parser("train-replay", help="Run T2 AdamW contrastive batch replay on Volta CUDA0")
+    p_tr.add_argument("--epochs", type=int, default=12)
+
+    sub.add_parser("train-rollback", help="Atomically roll back latest online parameter update")
+
     sub.add_parser("daemon", help="Run persistent 0600 UNIX domain socket daemon on SSD")
     sub.add_parser("mcp", help="Run Model Context Protocol (MCP) JSON-RPC 2.0 stdio server")
 
@@ -184,6 +196,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                 },
             )
         )
+    elif args.cmd == "train-status":
+        _print_json(client.call("training_status"))
+    elif args.cmd == "train-feedback":
+        _print_json(
+            client.call(
+                "train_feedback",
+                {
+                    "query": args.query,
+                    "positive_node_id": args.positive_node_id,
+                    "negative_node_id": args.negative_node_id,
+                },
+            )
+        )
+    elif args.cmd == "train-replay":
+        _print_json(client.call("train_cuda_replay", {"epochs": args.epochs}))
+    elif args.cmd == "train-rollback":
+        _print_json(client.call("rollback_training"))
     return 0
 
 

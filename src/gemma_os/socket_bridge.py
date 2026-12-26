@@ -199,6 +199,28 @@ class GemmaOSService:
                     provider=p.get("provider"),
                 )
 
+            if method == "training_status":
+                return self.graph.plasticity.get_status()
+
+            if method == "train_feedback":
+                return self.graph.record_recall_feedback(
+                    query=str(p["query"]),
+                    positive_node_id=str(p["positive_node_id"]),
+                    negative_node_id=str(p["negative_node_id"]),
+                )
+
+            if method == "train_cuda_replay":
+                epochs = int(p.get("epochs", 12))
+                with self.arbiter.acquire_gpu_phase("PHASE_IDLE_CONSOLIDATION"):
+                    return self.graph.plasticity.run_cuda_replay_batch(
+                        epochs=epochs,
+                        force_cpu_fallback=bool(p.get("force_cpu_fallback", False)),
+                    )
+
+            if method == "rollback_training":
+                ok = self.graph.plasticity.rollback_parameters()
+                return {"rolled_back": ok, "status": self.graph.plasticity.get_status()}
+
             raise ValueError(f"Unknown GemmaOS RPC method '{method}'")
 
 

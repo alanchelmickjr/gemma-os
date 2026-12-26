@@ -13,17 +13,19 @@ from .gates import (
 from .mcp_server import GemmaOSMcpServer
 from .memory_graph import SalienceMemoryGraph
 from .proprioception import ProprioceptiveSensor, ProprioceptiveSnapshot
+from .realtime_trainer import OnlinePlasticityEngine, weighted_cosine_similarity
 from .salience import SalienceSignals
 from .socket_bridge import BridgeClient, GemmaOSService, UnixSocketDaemon
 
 __all__ = [
     "ArchitectReadOnlyGate",
     "BridgeClient",
+    "FrontierSubagentRunner",
+    "GateViolationError",
     "GemmaOSConfig",
     "GemmaOSMcpServer",
     "GemmaOSService",
-    "FrontierSubagentRunner",
-    "GateViolationError",
+    "OnlinePlasticityEngine",
     "ProprioceptiveSensor",
     "ProprioceptiveSnapshot",
     "SalienceMemoryGraph",
@@ -33,4 +35,5 @@ __all__ = [
     "SubagentWorkOrderGate",
     "UnixSocketDaemon",
     "WriteLease",
+    "weighted_cosine_similarity",
 ]
