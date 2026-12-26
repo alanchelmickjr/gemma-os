@@ -45,9 +45,13 @@ python3 -B -m gemma_os.cli ps
 # Open the Space-Edge Steampunk Command Deck in a browser
 xdg-open http://127.0.0.1:8095
 
-# Inspect manual-read AGY@HERDR Work-Order inbox or Job Spine from terminal / herdr
+# Inspect manual-read AGY@HERDR Work-Order inbox, Job Spine, or T3 FP16 LoRA status
 python3 -B -m gemma_os.cli inbox
 python3 -B -m gemma_os.cli spine
+python3 -B -m gemma_os.cli lora-status
+
+# Extract a compact structural symbol & idiom outline across Python, TypeScript/JS, or Rust
+python3 -B -m gemma_os.cli symbol-outline src/gemma_os
 
 # Probe Anker PowerConf USB HID Telephony LEDs, 16 kHz pre-rolled capture, microWakeWord & Moonshine STT
 /media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/miniforge3/envs/mother/bin/python3 -B -m gemma_os.cli voice --probe
@@ -55,7 +59,7 @@ python3 -B -m gemma_os.cli spine
 # Train/re-train custom "Hello Gemma-Prime" microWakeWord MixConv model (--preset xavier-bootstrap or --preset rtx5080)
 /media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/miniforge3/envs/mother/bin/python3 -B scripts/train_microwakeword_5080.py --preset rtx5080
 
-# Run the full 39-test verification suite (strictly on SSD TMPDIR)
+# Run the full 46-test verification suite (strictly on SSD TMPDIR)
 /media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/miniforge3/envs/mother/bin/python3 -B -m unittest discover -s tests -p "test_*.py"
 ```
 
@@ -68,16 +72,17 @@ python3 -B -m gemma_os.cli spine
 
 * [**Architecture Overview (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) — Cooperative Navigator + Driver topology, single-bus GPU heartbeat arbitration, Architect-By-Default read-only gate, and 3-tier biological memory.
 * [**Memory & Salience Graph Specification (`docs/MEMORY_GRAPH_SPEC.md`)**](docs/MEMORY_GRAPH_SPEC.md) — Proprioceptive state snapshots, salience equations, coupled forgetting dynamics, `SUPERSEDES` belief revision, and `AttentionFrame` contract.
-* [**Bidirectional UNIX Socket, CLI & MCP Bridge (`docs/BIDIRECTIONAL_BRIDGE_MCP.md`)**](docs/BIDIRECTIONAL_BRIDGE_MCP.md) — `0600` UNIX domain socket, zero-daemon SQLite WAL fallback, and 28-tool MCP stdio server for `agy` / `gemini` / `codex`.
+* [**Bidirectional UNIX Socket, CLI & MCP Bridge (`docs/BIDIRECTIONAL_BRIDGE_MCP.md`)**](docs/BIDIRECTIONAL_BRIDGE_MCP.md) — `0600` UNIX domain socket, zero-daemon SQLite WAL fallback, and 32-tool MCP stdio server for `agy` / `gemini` / `codex`.
 * [**Gemma-Prime $\rightarrow$ Antigravity (`herdr`) Manual-Read Work-Order Supervision (`docs/HERDR_MANUAL_WORK_ORDER_SUPERVISION.md`)**](docs/HERDR_MANUAL_WORK_ORDER_SUPERVISION.md) — Zero-phantom-`IN_PROGRESS` invariant, `AGY_INBOX.md` protocol, `work_order_assign` / `claim` / `submit` / `review` lifecycle, and live `SPINE` Chrono-Logs.
-* [**`microWakeWord`, Non-LLM English STT Benchmark & GPU/CPU Pinning (`docs/MICROWAKEWORD_AND_STT_ARCHITECTURE.md`)**](docs/MICROWAKEWORD_AND_STT_ARCHITECTURE.md) — Streaming 10 ms PCAN MixConv wakeword + Zipformer KWS, 450 ms circular pre-roll, `Moonshine-Base-EN` vs `Parakeet-TDT-0.6B-v2` vs `SenseVoice` Xavier benchmarks, Carmel L2 `NI -12` pinning, and Daubechies/Antonini biorthogonal wavelet research roadmap (`TSK-010`).
-* [**Real-Time Multi-Timescale Plasticity (`docs/REALTIME_TRAINING_AND_E2E_TESTS.md`)**](docs/REALTIME_TRAINING_AND_E2E_TESTS.md) — `<5 ms` T1 online contrastive metric learning, T2 Volta `CUDA0` AdamW replay, and T3 `FP16` LoRA manifest export.
+* [**`microWakeWord`, Non-LLM English STT Benchmark & GPU/CPU Pinning (`docs/MICROWAKEWORD_AND_STT_ARCHITECTURE.md`)**](docs/MICROWAKEWORD_AND_STT_ARCHITECTURE.md) — Streaming 10 ms PCAN MixConv wakeword + Zipformer KWS, 450 ms circular pre-roll, `Moonshine-Base-EN` vs `Parakeet-TDT-0.6B-v2` vs `SenseVoice` Xavier benchmarks, and Carmel L2 `NI -12` pinning.
+* [**Daubechies & Antonini Biorthogonal Lifting Wavelets (`docs/DAUBECHIES_ANTONINI_WAVELET_STUDY.md`)**](docs/DAUBECHIES_ANTONINI_WAVELET_STUDY.md) — $O(N)$ `CDF 9/7` (`bior4.4`) lifting DWT/IDWT, non-negative Garrote BayesShrink `/s/t/` consonant transient preservation, and 20-D personal speaker-adaptive dyadic profiling (`src/gemma_os/wavelets.py`).
+* [**Real-Time Multi-Timescale Plasticity (`docs/REALTIME_TRAINING_AND_E2E_TESTS.md`)**](docs/REALTIME_TRAINING_AND_E2E_TESTS.md) — `<5 ms` T1 online contrastive metric learning, T2 Volta `CUDA0` AdamW replay, and T3 `FP16` GGUF LoRA validation, hot-swap & automatic rollback (`src/gemma_os/lora_hotswap.py`).
 * [**Master Orchestrator, Chat & Anker PowerConf Full-Duplex Voice (`docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md`)**](docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md) — Staged boot orchestration, zero-flag conversational correction learning, and full-duplex barge-in.
 * [**Encrypted Vault, Priority Tiers & PowerConf HID LEDs (`docs/VAULT_PRIORITIES_AND_LED_STATES.md`)**](docs/VAULT_PRIORITIES_AND_LED_STATES.md) — AES-256-GCM vault + `VAULT_REF:*` pointers, secret scrubbing, 4-tier retention, and Anker Report `0x02` Telephony LEDs.
 * [**Space-Edge Steampunk Command Deck (`docs/STEAMPUNK_DASHBOARD_SPEC.md`)**](docs/STEAMPUNK_DASHBOARD_SPEC.md) — Zero-scroll cockpit UI (`:8095`) with hardware/salience gauges, mechanical retrievals odometer, voice/wake/mute deck, and tabbed `SPINE & PM` / `RECALL` / `TIERS` / `VAULT`.
-* [**Bubblewrap (`bwrap`) Sandbox & LAN/Internet Harness (`docs/SANDBOX_AND_NETWORK_SPEC.md`)**](docs/SANDBOX_AND_NETWORK_SPEC.md) — Kernel-isolated SSD `/workspace` & `/tmp`, vault/dotfile masking, and bounded 18-tool Executive agent loop.
+* [**Bubblewrap (`bwrap`) Sandbox & LAN/Internet Harness (`docs/SANDBOX_AND_NETWORK_SPEC.md`)**](docs/SANDBOX_AND_NETWORK_SPEC.md) — Kernel-isolated SSD `/workspace` & `/tmp`, vault/dotfile masking, multi-language `symbol_outline` code intelligence, and bounded 20-tool Executive agent loop.
 * [**Continuous Temporal Stream & Free-RAM Context (`docs/CONTINUOUS_RAM_CONTEXT_SPEC.md`)**](docs/CONTINUOUS_RAM_CONTEXT_SPEC.md) — Prefix-stable KV-cached temporal dialogue stream, `/proc/meminfo` dynamic free-RAM hot context bank, and async Steward digestion.
-* [**Relational Project Registry, Job Spine & Outbound MCP Client (`docs/PROJECT_SPINE_AND_MCP_CLIENT_SPEC.md`)**](docs/PROJECT_SPINE_AND_MCP_CLIENT_SPEC.md) — Auto-discovered multi-repo registry, relational `job_tasks` / `job_runs` / `work_orders`, and `VAULT_REF`-backed outbound MCP client hub.
+* [**Relational Project Registry, Job Spine & Outbound MCP Client (`docs/PROJECT_SPINE_AND_MCP_CLIENT_SPEC.md`)**](docs/PROJECT_SPINE_AND_MCP_CLIENT_SPEC.md) — Scoped repository registry, relational `job_tasks` / `job_runs` / `work_orders`, built-in `gemma_diag` diagnostic MCP server, and `VAULT_REF`-backed outbound MCP client hub.
 * [**Configuration Template (`.env.example`)**](.env.example) — Complete typed environment template (zero hardcoded magic numbers).
 
 ---
