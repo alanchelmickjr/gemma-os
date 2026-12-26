@@ -116,6 +116,24 @@ class GemmaOSConfig:
     lora_crystallize_threshold: int
     lora_active_scale: float
 
+    # Master orchestrator, chat & Anker PowerConf full-duplex audio
+    consolidation_check_interval_seconds: float
+    chat_history_max_turns: int
+    powerconf_card_name: str
+    audio_sample_rate_hz: int
+    asr_sample_rate_hz: int
+    kokoro_sample_rate_hz: int
+    audio_capture_latency_ms: int
+    vad_speech_threshold: float
+    vad_min_silence_seconds: float
+    vad_min_speech_seconds: float
+    vad_max_speech_seconds: float
+    tts_voice_name: str
+    tts_speed: float
+    sensevoice_model_dir: str
+    kokoro_model_dir: str
+    silero_vad_model_path: str
+
     def validate(self) -> None:
         weight_sum = (
             self.salience_weight_prediction_error
@@ -142,6 +160,10 @@ class GemmaOSConfig:
             raise ValueError("ONLINE_LEARNING_RATE must be positive")
         if not (0.0 < self.online_metric_min_weight < 1.0 < self.online_metric_max_weight):
             raise ValueError("Expected 0 < ONLINE_METRIC_MIN_WEIGHT < 1.0 < ONLINE_METRIC_MAX_WEIGHT")
+        if self.consolidation_check_interval_seconds <= 0.0:
+            raise ValueError("CONSOLIDATION_CHECK_INTERVAL_SECONDS must be positive")
+        if self.audio_sample_rate_hz <= 0 or self.asr_sample_rate_hz <= 0:
+            raise ValueError("Audio sample rates must be positive")
 
     @classmethod
     def from_env(cls, dotenv_path: Optional[str] = None) -> "GemmaOSConfig":
@@ -250,6 +272,33 @@ class GemmaOSConfig:
             online_metric_max_weight=float(get_str("ONLINE_METRIC_MAX_WEIGHT", "4.00")),
             lora_crystallize_threshold=int(get_str("LORA_CRYSTALLIZE_THRESHOLD", "8")),
             lora_active_scale=float(get_str("LORA_ACTIVE_SCALE", "1.00")),
+            consolidation_check_interval_seconds=float(
+                get_str("CONSOLIDATION_CHECK_INTERVAL_SECONDS", "15")
+            ),
+            chat_history_max_turns=int(get_str("CHAT_HISTORY_MAX_TURNS", "10")),
+            powerconf_card_name=get_str("POWERCONF_CARD_NAME", "PowerConf"),
+            audio_sample_rate_hz=int(get_str("AUDIO_SAMPLE_RATE_HZ", "48000")),
+            asr_sample_rate_hz=int(get_str("ASR_SAMPLE_RATE_HZ", "16000")),
+            kokoro_sample_rate_hz=int(get_str("KOKORO_SAMPLE_RATE_HZ", "24000")),
+            audio_capture_latency_ms=int(get_str("AUDIO_CAPTURE_LATENCY_MS", "80")),
+            vad_speech_threshold=float(get_str("VAD_SPEECH_THRESHOLD", "0.50")),
+            vad_min_silence_seconds=float(get_str("VAD_MIN_SILENCE_SECONDS", "0.80")),
+            vad_min_speech_seconds=float(get_str("VAD_MIN_SPEECH_SECONDS", "0.25")),
+            vad_max_speech_seconds=float(get_str("VAD_MAX_SPEECH_SECONDS", "20.0")),
+            tts_voice_name=get_str("TTS_VOICE_NAME", "bf_emma"),
+            tts_speed=float(get_str("TTS_SPEED", "1.05")),
+            sensevoice_model_dir=get_str(
+                "SENSEVOICE_MODEL_DIR",
+                os.path.join(storage_root, "models", "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"),
+            ),
+            kokoro_model_dir=get_str(
+                "KOKORO_MODEL_DIR",
+                os.path.join(storage_root, "models", "kokoro-multi-lang-v1_0"),
+            ),
+            silero_vad_model_path=get_str(
+                "SILERO_VAD_MODEL_PATH",
+                os.path.join(storage_root, "models", "silero_vad.onnx"),
+            ),
         )
         cfg.validate()
         return cfg
