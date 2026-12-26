@@ -143,6 +143,17 @@ class GemmaOSConfig:
     dashboard_port: int
     dashboard_poll_interval_ms: int
 
+    # Bubblewrap (bwrap) SSD Sandbox, Repo & LAN/Internet Tool Harness
+    bwrap_bin: str
+    sandbox_home_dir: str
+    sandbox_tmp_dir: str
+    sandbox_tools_enabled: bool
+    sandbox_net_enabled: bool
+    sandbox_cmd_timeout_seconds: float
+    sandbox_net_timeout_seconds: float
+    sandbox_max_output_chars: int
+    sandbox_max_tool_steps: int
+
     def validate(self) -> None:
         weight_sum = (
             self.salience_weight_prediction_error
@@ -173,6 +184,10 @@ class GemmaOSConfig:
             raise ValueError("CONSOLIDATION_CHECK_INTERVAL_SECONDS must be positive")
         if self.audio_sample_rate_hz <= 0 or self.asr_sample_rate_hz <= 0:
             raise ValueError("Audio sample rates must be positive")
+        if self.sandbox_cmd_timeout_seconds <= 0.0 or self.sandbox_net_timeout_seconds <= 0.0:
+            raise ValueError("Sandbox command/network timeouts must be positive")
+        if self.sandbox_max_output_chars < 256 or self.sandbox_max_tool_steps < 1:
+            raise ValueError("SANDBOX_MAX_OUTPUT_CHARS >= 256 and SANDBOX_MAX_TOOL_STEPS >= 1 required")
 
     @classmethod
     def from_env(cls, dotenv_path: Optional[str] = None) -> "GemmaOSConfig":
@@ -315,6 +330,15 @@ class GemmaOSConfig:
             dashboard_host=get_str("DASHBOARD_HOST", "127.0.0.1"),
             dashboard_port=int(get_str("DASHBOARD_PORT", "8095")),
             dashboard_poll_interval_ms=int(get_str("DASHBOARD_POLL_INTERVAL_MS", "2000")),
+            bwrap_bin=get_str("BWRAP_BIN", "/usr/bin/bwrap"),
+            sandbox_home_dir=get_str("SANDBOX_HOME_DIR", os.path.join(data_dir, "gemma_sandbox_home")),
+            sandbox_tmp_dir=get_str("SANDBOX_TMP_DIR", os.path.join(tmp_dir, "gemma_sandbox_tmp")),
+            sandbox_tools_enabled=_parse_bool(get_str("SANDBOX_TOOLS_ENABLED", "true")),
+            sandbox_net_enabled=_parse_bool(get_str("SANDBOX_NET_ENABLED", "true")),
+            sandbox_cmd_timeout_seconds=float(get_str("SANDBOX_CMD_TIMEOUT_SECONDS", "25")),
+            sandbox_net_timeout_seconds=float(get_str("SANDBOX_NET_TIMEOUT_SECONDS", "12")),
+            sandbox_max_output_chars=int(get_str("SANDBOX_MAX_OUTPUT_CHARS", "8000")),
+            sandbox_max_tool_steps=int(get_str("SANDBOX_MAX_TOOL_STEPS", "5")),
         )
         cfg.validate()
         return cfg
