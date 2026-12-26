@@ -32,6 +32,128 @@ _KOKORO_VOICES: Dict[str, int] = {
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _CARD_HEADER_RE = re.compile(r"^\s*(\d+)\s+\[([^\]]+)\]:")
+_HID_ID_RE = re.compile(r"^HID_ID=[0-9A-Fa-f]+:([0-9A-Fa-f]+):([0-9A-Fa-f]+)\s*$")
+
+POWERCONF_TELEPHONY_REPORT_ID = 0x02
+POWERCONF_LED_MASKS: Dict[str, int] = {
+    "OFF": 0x00,
+    "LISTENING": 0x01,  # Off-Hook (Active Call + firmware Blue Ring DOA)
+    "MUTED": 0x02,      # Mute (Red LED Ring)
+    "STANDBY": 0x02,    # Standby alias -> Red LED Ring
+    "THINKING": 0x05,   # Off-Hook | Ring (Blinking Call Indicator + Blue Ring)
+    "SPEAKING": 0x11,   # Off-Hook | Microphone (Active Call + Barge-In Armed)
+}
+
+
+def discover_powerconf_hidraw(
+    vendor_hex: str = "291a",
+    product_hex: str = "3301",
+    sysfs_hidraw_root: str = "/sys/class/hidraw",
+    dev_root: str = "/dev",
+) -> Optional[str]:
+    """Discovers Anker PowerConf /dev/hidrawN node dynamically via sysfs uevent VID:PID."""
+    if not os.path.isdir(sysfs_hidraw_root):
+        return None
+    want_vid = int(vendor_hex.strip(), 16)
+    want_pid = int(product_hex.strip(), 16)
+
+    for entry in sorted(os.listdir(sysfs_hidraw_root)):
+        uevent_path = os.path.join(sysfs_hidraw_root, entry, "device", "uevent")
+        if not os.path.isfile(uevent_path):
+            continue
+        try:
+            with open(uevent_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    match = _HID_ID_RE.match(line.strip())
+                    if match:
+                        got_vid = int(match.group(1), 16)
+                        got_pid = int(match.group(2), 16)
+                        if got_vid == want_vid and got_pid == want_pid:
+                            dev_path = os.path.join(dev_root, entry)
+                            if os.path.exists(dev_path):
+                                return dev_path
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+class PowerConfLedController:
+    """Drives Anker PowerConf USB HID Telephony LEDs (Report ID 0x02, 3-byte Output Report)."""
+
+    def __init__(
+        self,
+        cfg: GemmaOSConfig,
+        hidraw_path: Optional[str] = None,
+        write_report_fn: Optional[Callable[[str, bytes], int]] = None,
+    ) -> None:
+        self.cfg = cfg
+        self._explicit_path = hidraw_path
+        self.hidraw_path = hidraw_path or discover_powerconf_hidraw(
+            vendor_hex=cfg.powerconf_usb_vendor_hex,
+            product_hex=cfg.powerconf_usb_product_hex,
+        )
+        self._write_report_fn = write_report_fn or self._default_write_report
+        self._lock = threading.Lock()
+        self.current_state = "OFF"
+
+    @staticmethod
+    def _default_write_report(dev_path: str, payload: bytes) -> int:
+        fd = os.open(dev_path, os.O_RDWR)
+        try:
+            return os.write(fd, payload)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def build_report(state: str) -> bytes:
+        key = state.strip().upper()
+        if key not in POWERCONF_LED_MASKS:
+            raise ValueError(
+                f"Unknown PowerConf LED state '{state}'; expected one of {sorted(POWERCONF_LED_MASKS)}"
+            )
+        return bytes([POWERCONF_TELEPHONY_REPORT_ID, POWERCONF_LED_MASKS[key], 0x00])
+
+    def _write_locked(self, canonical_state: str) -> bool:
+        report = self.build_report(canonical_state)
+        target = self.hidraw_path
+        if target is None and self._explicit_path is None:
+            target = discover_powerconf_hidraw(
+                vendor_hex=self.cfg.powerconf_usb_vendor_hex,
+                product_hex=self.cfg.powerconf_usb_product_hex,
+            )
+            self.hidraw_path = target
+        if target is None:
+            return False
+        try:
+            written = self._write_report_fn(target, report)
+            if written == len(report):
+                self.current_state = canonical_state
+                return True
+            return False
+        except OSError:
+            if self._explicit_path is None:
+                self.hidraw_path = None
+            return False
+
+    def set_state(self, state: str) -> bool:
+        """Sets PowerConf physical LED state; returns False gracefully if HID is unavailable."""
+        key = state.strip().upper()
+        self.build_report(key)
+        with self._lock:
+            return self._write_locked(key)
+
+    def transition_if(self, expected_state: str, next_state: str) -> bool:
+        """Atomically transitions to next_state only if current_state == expected_state."""
+        exp = expected_state.strip().upper()
+        nxt = next_state.strip().upper()
+        self.build_report(nxt)
+        with self._lock:
+            if self.current_state != exp:
+                return False
+            return self._write_locked(nxt)
+
+    def close(self) -> None:
+        self.set_state("OFF")
 
 
 def discover_alsa_card_by_name(
@@ -264,7 +386,11 @@ class InterruptibleKokoroMouth:
         audio = self.tts.generate(sentence, gen_cfg)
         return np.array(audio.samples, dtype=np.float32), int(audio.sample_rate)
 
-    def speak_async(self, text: str) -> None:
+    def speak_async(
+        self,
+        text: str,
+        on_complete: Optional[Callable[[bool], None]] = None,
+    ) -> bool:
         """Interrupts any previous speech and begins streaming new sentences asynchronously."""
         self.barge_in()
         if self._worker is not None and self._worker.is_alive():
@@ -272,18 +398,23 @@ class InterruptibleKokoroMouth:
 
         sentences = split_sentences_for_streaming(text)
         if not sentences:
-            return
+            return False
 
         self._barge_in.clear()
         self._speaking.set()
         self._worker = threading.Thread(
             target=self._stream_sentences_worker,
-            args=(sentences,),
+            args=(sentences, on_complete),
             daemon=True,
         )
         self._worker.start()
+        return True
 
-    def _stream_sentences_worker(self, sentences: List[str]) -> None:
+    def _stream_sentences_worker(
+        self,
+        sentences: List[str],
+        on_complete: Optional[Callable[[bool], None]] = None,
+    ) -> None:
         import numpy as np
         from scipy.signal import resample_poly
 
@@ -333,7 +464,10 @@ class InterruptibleKokoroMouth:
                     with self._lock:
                         self._active_paplay = None
         finally:
+            was_interrupted = self._barge_in.is_set()
             self._speaking.clear()
+            if on_complete is not None:
+                on_complete(was_interrupted)
 
 
 class AlwaysOpenPowerConfEars:
@@ -470,26 +604,36 @@ def run_full_duplex_voice_loop(cfg: GemmaOSConfig, *, probe_only: bool = False) 
     pa_source, pa_sink = ensure_powerconf_pulseaudio_endpoints(cfg)
     ears = AlwaysOpenPowerConfEars(cfg, pa_source=pa_source)
     mouth = InterruptibleKokoroMouth(cfg, pa_sink=pa_sink)
+    leds = PowerConfLedController(cfg)
 
     if probe_only:
+        led_ok = leds.set_state("LISTENING")
+        leds.close()
         sys.stdout.write(
             f"PowerConf Full-Duplex Probe OK | source={pa_source} | sink={pa_sink} | "
+            f"hidraw={leds.hidraw_path or 'none'} | led_write={led_ok} | "
             f"rate={cfg.audio_sample_rate_hz}Hz | voice={cfg.tts_voice_name}\n"
         )
         ears.close()
         return 0
 
     session = ConversationalSession(cfg, enable_thinking=False)
+    leds.set_state("LISTENING")
     sys.stdout.write(
-        f"GemmaOS Full-Duplex Voice Active on Anker PowerConf ({pa_source} / {pa_sink}).\n"
+        f"GemmaOS Full-Duplex Voice Active on Anker PowerConf ({pa_source} / {pa_sink} | "
+        f"leds={leds.hidraw_path or 'auto'}).\n"
         "Hardware AEC enabled — speak anytime to barge in. Press Ctrl+C to stop.\n\n"
     )
     sys.stdout.flush()
 
     def _on_barge_in() -> None:
         if mouth.barge_in():
+            leds.transition_if("SPEAKING", "LISTENING")
             sys.stdout.write("  [barge-in: interrupted TTS playback]\n")
             sys.stdout.flush()
+
+    def _on_speech_complete(_interrupted: bool) -> None:
+        leds.transition_if("SPEAKING", "LISTENING")
 
     try:
         while True:
@@ -498,6 +642,7 @@ def run_full_duplex_voice_loop(cfg: GemmaOSConfig, *, probe_only: bool = False) 
                 continue
             sys.stdout.write(f"you (voice)> {utterance}\n")
             sys.stdout.flush()
+            leds.set_state("THINKING")
             turn = session.process_turn(utterance)
             if turn["trained_realtime"]:
                 sys.stdout.write("  [real-time plasticity applied]\n")
@@ -505,10 +650,15 @@ def run_full_duplex_voice_loop(cfg: GemmaOSConfig, *, probe_only: bool = False) 
             if reply:
                 sys.stdout.write(f"gemma> {reply}\n\n")
                 sys.stdout.flush()
-                mouth.speak_async(reply)
+                leds.set_state("SPEAKING")
+                if not mouth.speak_async(reply, on_complete=_on_speech_complete):
+                    leds.set_state("LISTENING")
+            else:
+                leds.set_state("LISTENING")
     except KeyboardInterrupt:
         sys.stdout.write("\nStopping PowerConf full-duplex voice.\n")
     finally:
         mouth.barge_in()
+        leds.close()
         ears.close()
     return 0

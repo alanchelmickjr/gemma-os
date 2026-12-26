@@ -120,6 +120,8 @@ class GemmaOSConfig:
     consolidation_check_interval_seconds: float
     chat_history_max_turns: int
     powerconf_card_name: str
+    powerconf_usb_vendor_hex: str
+    powerconf_usb_product_hex: str
     audio_sample_rate_hz: int
     asr_sample_rate_hz: int
     kokoro_sample_rate_hz: int
@@ -277,6 +279,8 @@ class GemmaOSConfig:
             ),
             chat_history_max_turns=int(get_str("CHAT_HISTORY_MAX_TURNS", "10")),
             powerconf_card_name=get_str("POWERCONF_CARD_NAME", "PowerConf"),
+            powerconf_usb_vendor_hex=get_str("POWERCONF_USB_VENDOR_HEX", "291a"),
+            powerconf_usb_product_hex=get_str("POWERCONF_USB_PRODUCT_HEX", "3301"),
             audio_sample_rate_hz=int(get_str("AUDIO_SAMPLE_RATE_HZ", "48000")),
             asr_sample_rate_hz=int(get_str("ASR_SAMPLE_RATE_HZ", "16000")),
             kokoro_sample_rate_hz=int(get_str("KOKORO_SAMPLE_RATE_HZ", "24000")),

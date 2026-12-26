@@ -2,6 +2,11 @@
 
 from .chat_session import ConversationalSession
 from .config import GemmaOSConfig
+from .duplex_audio import (
+    POWERCONF_LED_MASKS,
+    PowerConfLedController,
+    discover_powerconf_hidraw,
+)
 from .frontier_subagent import FrontierSubagentRunner
 from .gates import (
     ArchitectReadOnlyGate,
@@ -33,7 +38,9 @@ __all__ = [
     "LongTermConsolidationWorker",
     "MasterOrchestrator",
     "OnlinePlasticityEngine",
+    "POWERCONF_LED_MASKS",
     "PRIORITY_TIERS",
+    "PowerConfLedController",
     "ProprioceptiveSensor",
     "ProprioceptiveSnapshot",
     "SalienceMemoryGraph",
@@ -44,6 +51,7 @@ __all__ = [
     "UnixSocketDaemon",
     "VaultIntegrityError",
     "WriteLease",
+    "discover_powerconf_hidraw",
     "scrub_potential_secrets",
     "weighted_cosine_similarity",
 ]
