@@ -52,14 +52,18 @@ Runs inside `MasterOrchestrator` on a `CONSOLIDATION_CHECK_INTERVAL_SECONDS` tic
 
 ## 4. Anker PowerConf Hardware-AEC Full-Duplex Audio (`gemma-os voice`)
 
-### 4.1 Hardware Ground Truth (Jetson AGX Xavier + Anker PowerConf USB)
-1. **Onboard Hardware DSP:** Anker PowerConf (`USB ID 291a:3301`) performs Acoustic Echo Cancellation (AEC), Noise Suppression (NS), and Automatic Gain Control (AGC) **in hardware**. Software AEC/NS must **never** be stacked on top.
-2. **PulseAudio Freeze-Safe Hotplug Binding:** On this Xavier, `~/.config/pulse/default.pa` intentionally disables `module-udev-detect` and `module-switch-on-connect` to prevent desktop freezes on USB hotplug. Direct ALSA `hw:` capture leaves the PowerConf USB capture endpoint muted. Therefore, `PowerConfDuplexAudio`:
-   * Locates the PowerConf ALSA card dynamically **by name** (`CARD=PowerConf` via `/proc/asound/cards`, never a hardcoded card index that shifts across reboots).
-   * Registers dedicated PulseAudio endpoints (`powerconf_in`, `powerconf_out` at `AUDIO_SAMPLE_RATE_HZ=48000`, `s16le`, `1ch`) via `pactl load-module` if not already loaded.
-   * Keeps a persistent `parec` capture stream open so PowerConf's blue LED ring and mic array stay active continuously.
+### 4.1 Hardware Ground Truth (Jetson AGX Xavier + Anker PowerConf A3321 `291a:3301`)
+1. **Onboard Hardware DSP & Hard Noise Gate:** Anker PowerConf (`USB ID 291a:3301`) performs Acoustic Echo Cancellation (AEC), Noise Suppression (NS), Automatic Gain Control (AGC), and 6-mic beamforming **in hardware**. During quiet room silence, its onboard DSP noise expander clamps frames to exact digital `0x0000` and opens immediately (`peak > 5000`) on human speech. Software AEC/NS must **never** be stacked on top.
+2. **PulseAudio `module-alsa-card` vs Silent Raw `hw:`:** On this Xavier, `~/.config/pulse/default.pa` intentionally disables `module-udev-detect` and `module-switch-on-connect` to prevent USB hotplug freezes. Crucially, direct ALSA `hw:` (`module-alsa-source device=hw:CARD=PowerConf,DEV=0`) lacks `HW_MUTE_CTRL` and returns permanent digital zeros on PowerConf A3321. Therefore, `ensure_powerconf_pulseaudio_endpoints`:
+   * Discovers the PowerConf ALSA card dynamically **by name** (`PowerConf` via `/proc/asound/cards`).
+   * Unloads any legacy raw-`hw:` `gemma_powerconf_*` modules and registers the full card via `pactl load-module module-alsa-card device_id=<idx> name=<idx>` with profile `output:analog-stereo+input:mono-fallback` (`alsa_input.<idx>.mono-fallback` & `alsa_output.<idx>.analog-stereo` at `48000 Hz s16le`).
+   * Pulses USB Audio Class Feature Unit `FU_MUTE` (`amixer Mic Capture Switch off -> on`, `Mic Capture Volume 100%`, `iface=CARD,name='Keep Interface' on`, `pactl set-source-mute 0`) so Anker's internal DSP capture gate never stays latched across hangup.
+3. **USB HID Telephony LEDs & Bidirectional Physical Mute Sync (`/dev/hidrawN`, Report `0x02`):**
+   * Uses `/dev/hidrawN` exclusively (never `/sys/class/leds/input*::mute/brightness`, whose async kernel `hidinput_led_worker` transmits `[0x02, 0x00, 0x00]` and drops `Off-Hook`).
+   * Output masks: `LISTENING = 0x11` (`Off-Hook | Mic`), `MUTED = 0x03` (`Off-Hook | Mute` $\rightarrow$ Solid Red Ring), `THINKING = 0x09` (`Off-Hook | Hold`), `SPEAKING = 0x05` (`Off-Hook | Ring` $\rightarrow$ Breathing Green Ring), `OFF = 0x00`.
+   * Input Report `0x02` byte 1 bit 2 (`0x04`, `Phone Mute`) is **absolute hardware mute state** (`02 07 00` = muted, `02 03 00` = unmuted). `poll_hardware_mute_state(current_muted)` synchronizes both physical Mute and physical Unmute taps back to `voice_control.json` and the Dashboard without false-triggering on Off-Hook greeting echoes.
 
 ### 4.2 True Full-Duplex Barge-In State Machine
-* **Continuous Ears (`SenseVoice-Small int8 ONNX` + `Silero VAD` via `sherpa-onnx`):** Captures `48 kHz` mono PCM continuously, resamples `48 kHz -> 16 kHz` (3:1 polyphase), and runs `Silero VAD` even while `Kokoro TTS` is speaking.
+* **Continuous Ears (`SenseVoice-Small int8 ONNX` `ASR_LANGUAGE=en` + `Silero VAD` via `sherpa-onnx`):** Captures `48 kHz` mono PCM continuously, resamples `48 kHz -> 16 kHz` (3:1 polyphase), and runs `Silero VAD` even while `Kokoro TTS` is speaking.
 * **Interruptible Streamed Mouth (`Kokoro-82M ONNX` $\rightarrow$ `48 kHz` `paplay`):** Splits `Executive-26B-A4B` responses into sentence chunks, synthesizes `24 kHz -> 48 kHz`, and streams each sentence through an interruptible `paplay` handle.
-* **Instant Barge-In:** Because PowerConf's hardware AEC cancels its own speaker output at the mic array, any `Silero VAD` speech trigger while speaking is genuine operator speech. `PowerConfDuplexAudio` immediately terminates the active `paplay` process (`<50 ms`), drops queued unspoken sentences, transcribes the operator's interruption via `SenseVoice-Small`, and routes it straight into `ConversationalSession`.
+* **Instant Barge-In:** Because PowerConf's hardware AEC cancels its own speaker output at the mic array, any `Silero VAD` speech trigger while speaking is genuine operator speech. `InterruptibleKokoroMouth.barge_in()` immediately terminates the active `paplay` process (`<50 ms`) and drops queued sentences.
