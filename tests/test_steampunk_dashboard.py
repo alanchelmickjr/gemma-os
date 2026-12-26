@@ -301,12 +301,40 @@ class SteampunkDashboardAndTelemetryTest(unittest.TestCase):
             self.assertEqual(hid_writes[-1], b"\x02\x11\x00")
             self.assertEqual(pa_mutes[-1], ("gemma_powerconf_in", False))
 
-            # Even when voice daemon is OFF (no PID), clicking MUTE turns both Anker (0x03) and Dashboard RED!
+            # Even when voice daemon is OFF (no PID), clicking MUTE turns both Anker (0x03) and Dashboard RED,
+            # and unmuting while OFF returns cleanly to OFF (0x00), NEVER LISTENING!
             os.remove(controller.voice_mgr.pid_file)
-            idle_mute = _http_post_json(f"{srv.url}/api/voice", {"action": "mute"})
+            idle_mute = _http_post_json(f"{srv.url}/api/voice", {"action": "toggle_mute"})
+            self.assertFalse(idle_mute["result"]["running"])
             self.assertTrue(idle_mute["result"]["muted"])
             self.assertEqual(idle_mute["result"]["phase"], "MUTED")
             self.assertEqual(hid_writes[-1], b"\x02\x03\x00")
+
+            idle_unmute = _http_post_json(f"{srv.url}/api/voice", {"action": "toggle_mute"})
+            self.assertFalse(idle_unmute["result"]["running"])
+            self.assertFalse(idle_unmute["result"]["muted"])
+            self.assertEqual(idle_unmute["result"]["phase"], "OFF")
+            self.assertEqual(hid_writes[-1], b"\x02\x00\x00")
+
+            self.assertIn("VOICE: OFF", html)
+            self.assertIn("VOICE: ON", html)
+            self.assertIn("MUTE: OFF", html)
+            self.assertIn("MUTE: ON", html)
+
+            # Verify a dead/zombie child PID in pid_file is reaped immediately and NEVER reported as LISTENING
+            import subprocess
+            import time
+
+            dead_child = subprocess.Popen(["/bin/true"])
+            time.sleep(0.05)  # dead_child is now an unreaped zombie until waitpid/poll!
+            with open(controller.voice_mgr.pid_file, "w", encoding="utf-8") as pfh:
+                pfh.write(f"{dead_child.pid}\n")
+            with open(controller.voice_mgr.state_file, "w", encoding="utf-8") as sfh:
+                json.dump({"phase": "LISTENING", "muted": False}, sfh)
+            z_status = controller.voice_mgr.get_status()
+            dead_child.wait()
+            self.assertFalse(z_status["running"])
+            self.assertEqual(z_status["phase"], "OFF")
 
             # And if hidraw is unavailable, sysfs fallback still works
             fallback_leds = PowerConfLedController(

@@ -782,6 +782,7 @@ class VoiceDaemonManager:
         self.cfg = cfg
         self.gate = StorageBoundaryGate(cfg)
         self._leds = led_controller
+        self._proc: Optional[subprocess.Popen] = None
         self._set_pa_mute = set_pa_mute_fn or _set_pulseaudio_source_mute_best_effort
         os.makedirs(cfg.data_dir, exist_ok=True)
         os.makedirs(cfg.log_dir, exist_ok=True)
@@ -793,17 +794,58 @@ class VoiceDaemonManager:
         self.gate.assert_allowed_storage_path(self.log_file, purpose="voice duplex log")
 
     def _get_leds(self) -> PowerConfLedController:
-        return self._leds if self._leds is not None else PowerConfLedController(self.cfg)
+        if self._leds is None:
+            self._leds = PowerConfLedController(self.cfg)
+        return self._leds
+
+    @staticmethod
+    def _is_linux_zombie(pid: int) -> bool:
+        stat_path = f"/proc/{pid}/stat"
+        if not os.path.isfile(stat_path):
+            return False
+        try:
+            with open(stat_path, "r", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+            rparen = raw.rfind(")")
+            if rparen != -1 and len(raw) > rparen + 2:
+                state_ch = raw[rparen + 2]
+                return state_ch in ("Z", "X")
+        except OSError:
+            return True
+        return False
+
+    def _cleanup_stale_pid_files(self) -> None:
+        for fpath in (self.pid_file, self.state_file):
+            if os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
 
     def _read_live_pid(self) -> Optional[int]:
+        if self._proc is not None and self._proc.poll() is not None:
+            self._proc = None
         if not os.path.isfile(self.pid_file):
             return None
         try:
             with open(self.pid_file, "r", encoding="utf-8") as fh:
                 pid = int(fh.read().strip())
+            try:
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    self._proc = None
+                    self._cleanup_stale_pid_files()
+                    return None
+            except (ChildProcessError, OSError):
+                pass
+            if self._is_linux_zombie(pid):
+                self._proc = None
+                self._cleanup_stale_pid_files()
+                return None
             os.kill(pid, 0)
             return pid
         except (OSError, ValueError):
+            self._cleanup_stale_pid_files()
             return None
 
     def get_status(self) -> Dict[str, Any]:
@@ -821,6 +863,8 @@ class VoiceDaemonManager:
             }
         st = _read_json_if_exists(self.state_file)
         raw_phase = str(st.get("phase") or "STARTING").upper()
+        if raw_phase == "OFF":
+            raw_phase = "LISTENING"
         eff_phase = "MUTED" if muted else ("LISTENING" if raw_phase == "MUTED" else raw_phase)
         return {
             "running": True,
@@ -869,6 +913,7 @@ class VoiceDaemonManager:
                 env=env,
                 start_new_session=True,
             )
+        self._proc = proc
         with open(self.pid_file, "w", encoding="utf-8") as pfh:
             pfh.write(f"{proc.pid}\n")
         return self.get_status()
@@ -880,21 +925,32 @@ class VoiceDaemonManager:
                 os.kill(pid, signal.SIGTERM)
                 deadline = time.monotonic() + 3.0
                 while time.monotonic() < deadline:
+                    if self._proc is not None and self._proc.poll() is not None:
+                        break
+                    try:
+                        wpid, _ = os.waitpid(pid, os.WNOHANG)
+                        if wpid == pid:
+                            break
+                    except (ChildProcessError, OSError):
+                        pass
+                    if self._is_linux_zombie(pid):
+                        break
                     try:
                         os.kill(pid, 0)
-                        time.sleep(0.1)
+                        time.sleep(0.05)
                     except OSError:
                         break
                 else:
                     os.kill(pid, signal.SIGKILL)
+                    if self._proc is not None:
+                        try:
+                            self._proc.wait(timeout=0.5)
+                        except subprocess.SubprocessError:
+                            pass
             except OSError:
                 pass
-        for fpath in (self.pid_file, self.state_file):
-            if os.path.exists(fpath):
-                try:
-                    os.remove(fpath)
-                except OSError:
-                    pass
+        self._proc = None
+        self._cleanup_stale_pid_files()
         _atomic_write_json(self.control_file, {"muted": False, "shush_seq": 0, "updated_at_epoch": time.time()})
         self._set_pa_mute("gemma_powerconf_in", False)
         self._get_leds().close()

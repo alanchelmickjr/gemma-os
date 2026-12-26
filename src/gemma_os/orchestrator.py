@@ -280,10 +280,17 @@ class MasterOrchestrator:
                 if now_m >= next_consol:
                     res = self.consolidator.maybe_consolidate()
                     if res is not None:
-                        self._log(
-                            f"Consolidation cycle #{res['cycle']} | pruned={res['pruned_nodes']} | "
-                            f"lora_exported={res['exported_lora_records']}"
-                        )
+                        replayed = int((res.get("cuda_replay") or {}).get("replayed_triplets", 0))
+                        if (
+                            res["cycle"] == 1
+                            or res["pruned_nodes"] > 0
+                            or res["exported_lora_records"] > 0
+                            or replayed > 0
+                        ):
+                            self._log(
+                                f"Consolidation cycle #{res['cycle']} | pruned={res['pruned_nodes']} | "
+                                f"lora_exported={res['exported_lora_records']}"
+                            )
                     self.write_state_snapshot()
                     next_consol = now_m + self.cfg.consolidation_check_interval_seconds
         finally:

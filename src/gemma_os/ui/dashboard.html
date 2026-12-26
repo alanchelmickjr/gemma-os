@@ -989,8 +989,8 @@
             <span class="ring-halo" id="chatRingHalo"></span>
             <span id="chatStateLabel">VOICE OFF</span>
           </div>
-          <button class="brass-btn ghost" id="btnVoiceToggle" onclick="triggerVoice('toggle')" title="Turn Anker PowerConf Full-Duplex Voice On or Off">VOICE ON</button>
-          <button class="brass-btn ghost" id="btnVoiceMute" onclick="triggerVoice('toggle_mute')" title="Mute or Unmute PowerConf Microphone (Red Ring LED)">MUTE</button>
+          <button class="brass-btn ghost" id="btnVoiceToggle" onclick="triggerVoice('toggle')" title="Turn Anker PowerConf Full-Duplex Voice On or Off">VOICE: OFF</button>
+          <button class="brass-btn ghost" id="btnVoiceMute" onclick="triggerVoice('toggle_mute')" title="Mute or Unmute PowerConf Microphone (Red Ring LED)">MUTE: OFF</button>
           <button class="brass-btn ghost" id="btnVoiceShush" onclick="triggerVoice('shush')" style="display:none;" title="Interrupt active Kokoro TTS playback">SHUSH</button>
         </div>
       </div>
@@ -1576,6 +1576,8 @@
     setTimeout(() => banner.classList.remove("visible"), 9500);
   }
 
+  let voiceMutationSeq = 0;
+
   function renderVoiceState(v) {
     if (!v) return;
     lastVoiceState = v;
@@ -1588,12 +1590,14 @@
 
     const running = Boolean(v.running);
     const muted = Boolean(v.muted);
-    const phase = String(v.phase || (running ? "LISTENING" : "OFF")).toUpperCase();
+    const phase = running
+      ? String(v.phase || "LISTENING").toUpperCase()
+      : (muted ? "MUTED" : "OFF");
 
-    btnToggle.textContent = running ? "VOICE OFF" : "VOICE ON";
+    btnToggle.textContent = running ? "VOICE: ON" : "VOICE: OFF";
     btnToggle.className = running ? "brass-btn voice-on" : "brass-btn ghost";
 
-    btnMute.textContent = muted ? "UNMUTE" : "MUTE";
+    btnMute.textContent = muted ? "MUTE: ON" : "MUTE: OFF";
     btnMute.className = muted ? "brass-btn danger-active" : "brass-btn ghost";
     btnShush.style.display = (running && phase === "SPEAKING") ? "inline-block" : "none";
 
@@ -1601,14 +1605,20 @@
       badge.className = "powerconf-ring-badge thinking";
       halo.className = "ring-halo thinking";
       lbl.textContent = "THINKING...";
+    } else if (!running) {
+      if (muted) {
+        badge.className = "powerconf-ring-badge muted";
+        halo.className = "ring-halo muted";
+        lbl.textContent = "VOICE OFF \u2022 MUTED";
+      } else {
+        badge.className = "powerconf-ring-badge";
+        halo.className = "ring-halo";
+        lbl.textContent = "VOICE OFF";
+      }
     } else if (muted || phase === "MUTED") {
       badge.className = "powerconf-ring-badge muted";
       halo.className = "ring-halo muted";
       lbl.textContent = "MIC MUTED";
-    } else if (!running) {
-      badge.className = "powerconf-ring-badge";
-      halo.className = "ring-halo";
-      lbl.textContent = "VOICE OFF";
     } else if (phase === "SPEAKING") {
       badge.className = "powerconf-ring-badge speaking";
       halo.className = "ring-halo speaking";
@@ -1656,6 +1666,7 @@
   }
 
   async function triggerVoice(action) {
+    voiceMutationSeq += 1;
     try {
       const resp = await fetch("/api/voice", {
         method: "POST",
@@ -1663,6 +1674,7 @@
         body: JSON.stringify({ action })
       });
       const data = await resp.json();
+      voiceMutationSeq += 1;
       if (data.ok && data.result) {
         if (action === "start" || (action === "toggle" && data.result.running)) {
           lastRenderedVoiceSeq = Number(data.result.turn_seq || 0);
@@ -1675,6 +1687,7 @@
   }
 
   async function refreshTelemetry() {
+    const reqVoiceSeq = voiceMutationSeq;
     try {
       const resp = await fetch("/api/telemetry", { cache: "no-store" });
       const data = await resp.json();
@@ -1690,23 +1703,26 @@
 
       document.getElementById("lampSteward").className = "lamp-jewel " + (eng.steward_healthy ? "online" : "amber");
       document.getElementById("lampExec").className = "lamp-jewel " + (eng.executive_healthy ? "online" : "amber");
-      const pcOk = hw.powerconf && hw.powerconf.alsa_present;
-      const vRun = t.voice && t.voice.running;
-      const vMute = t.voice && t.voice.muted;
-      const vPhase = String((t.voice && t.voice.phase) || "").toUpperCase();
-      document.getElementById("lampPowerConf").className = "lamp-jewel " + (
-        !pcOk ? "" : (vMute ? "red" : (vPhase === "SPEAKING" ? "online" : (vRun ? "cyan" : "")))
-      );
-      document.getElementById("lblPowerConf").textContent = !pcOk
-        ? "NO AUDIO"
-        : (vMute ? "AEC MUTED" : (vRun ? (vPhase === "SPEAKING" ? "SPEAKING" : "LISTENING") : "AEC IDLE"));
+
+      if (reqVoiceSeq === voiceMutationSeq) {
+        const pcOk = hw.powerconf && hw.powerconf.alsa_present;
+        const vRun = Boolean(t.voice && t.voice.running);
+        const vMute = Boolean(t.voice && t.voice.muted);
+        const vPhase = vRun ? String((t.voice && t.voice.phase) || "LISTENING").toUpperCase() : "OFF";
+        document.getElementById("lampPowerConf").className = "lamp-jewel " + (
+          !pcOk ? "" : (vMute ? "red" : (vRun ? (vPhase === "SPEAKING" ? "online" : "cyan") : ""))
+        );
+        document.getElementById("lblPowerConf").textContent = !pcOk
+          ? "NO AUDIO"
+          : (vMute ? (vRun ? "AEC MUTED" : "OFF \u2022 MUTED") : (vRun ? (vPhase === "SPEAKING" ? "SPEAKING" : "LISTENING") : "AEC IDLE"));
+
+        renderVoiceState(t.voice);
+      }
 
       const btnIgnite = document.getElementById("btnIgnite");
       btnIgnite.textContent = (eng.steward_healthy && eng.executive_healthy)
         ? "ONLINE"
         : (eng.orchestrator_running ? "WARMING..." : "IGNITE");
-
-      renderVoiceState(t.voice);
 
       // 5 Gauges + 1 Mechanical Rolling-Drum Retrievals Odometer
       setDialRatio("svgGpu", hw.gpu_pct / 100.0);
