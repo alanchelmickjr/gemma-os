@@ -327,6 +327,19 @@ class MasterOrchestrator:
         except Exception as exc:
             self._log(f"Voice auto-resume skipped: {exc}")
 
+        # Pre-warm Executive-26B Slot-0 SWA KV prefix so the operator's very first turn is instant
+        try:
+            t_w0 = time.monotonic()
+            self.service.coordinator.run_executive_turn(
+                "standby",
+                persist_to_stream=False,
+                async_steward_digest=False,
+                max_tokens=1,
+            )
+            self._log(f"Pre-warmed Executive-26B Slot-0 KV prefix in {(time.monotonic() - t_w0):.1f}s")
+        except Exception as exc:
+            self._log(f"Executive KV pre-warm skipped: {exc}")
+
     def start(self) -> None:
         with open(self.pid_file, "w", encoding="utf-8") as pfh:
             pfh.write(f"{os.getpid()}\n")

@@ -9,6 +9,7 @@ Implements docs/CONTINUOUS_RAM_CONTEXT_SPEC.md:
   since previous turn, and timestamped continuous TEXT + VOICE turns) into every Executive turn.
 """
 
+import math
 import re
 import threading
 import time
@@ -18,6 +19,31 @@ from .config import GemmaOSConfig
 from .memory_graph import SalienceMemoryGraph
 
 _TOKEN_WORD_RE = re.compile(r"[a-z0-9_]{3,}")
+_SCENE_IMMEDIATE_ANCHOR_TURNS = 2
+_SCENE_WORKING_HORIZON_TURNS = 8
+_SCENE_RETENTION_WEIGHT_FLOOR = 0.34
+_SCENE_ACTIVE_FOCUS_TOKEN_CAP = 2400
+
+
+def compute_scene_retention_weight(
+    entry: Dict[str, Any],
+    *,
+    turn_age_steps: int,
+    elapsed_hours: float,
+) -> float:
+    """Computes active-scene retention weight where salience weight dominates time.
+
+    High-weight memories (w >= 0.75 or Steward-pinned) experience near-zero scene decay
+    ((1 - w)^2 ~ 0) and stay in the active scene focus across dozens of turns/hours;
+    Steward-culled low-weight chatter (w <= 0.25) fades rapidly once >= 2 newer turns pass.
+    """
+    raw_sal = float(entry.get("salience_score", 0.25))
+    if entry.get("pinned_high_value") or entry.get("digest_node_id"):
+        raw_sal = max(raw_sal, 0.82)
+    w = max(0.05, min(1.0, raw_sal))
+    damping = (1.0 - w) * (1.0 - w)
+    exponent = damping * (0.45 * max(0, int(turn_age_steps)) + 0.12 * max(0.0, float(elapsed_hours)))
+    return round(w * math.exp(-exponent), 4)
 
 
 def approx_tokens(text: str) -> int:
@@ -209,8 +235,8 @@ class FreeRamContextManager:
         with self._lock:
             budgets = self._compute_budgets_locked()
             total_budget = budgets["dynamic_prompt_tokens"]
-            verbatim_budget = int(total_budget * 0.62)
-            pinned_budget = max(256, total_budget - verbatim_budget)
+            verbatim_budget = min(_SCENE_ACTIVE_FOCUS_TOKEN_CAP, int(total_budget * 0.62))
+            pinned_budget = min(1400, max(256, total_budget - verbatim_budget))
 
             last_turn_ts = (
                 float(self._recent_stream[-1]["created_at_epoch"])
@@ -223,16 +249,42 @@ class FreeRamContextManager:
                 else "first turn in stream"
             )
 
-            # 1. Select block-anchored chronological verbatim recent tail fitting verbatim_budget.
-            # Anchoring the window start on 6-turn block boundaries keeps the multi-thousand-token
-            # prefix 100% byte-for-byte identical across 6 consecutive turns (maximizing KV cache hits!).
+            # 1. Weight-over-time Steward scene filtering:
+            # Keep the immediate 2 continuity turns unconditionally; every older turn MUST earn
+            # its seat in the active scene page by Steward salience weight (W_scene >= 0.34),
+            # causing low-weight chatter ("what's 2+2", "testing 123") to fade out automatically!
+            n_stream = len(self._recent_stream)
+            weighted_survivors: List[Dict[str, Any]] = []
+            faded_low_weight_count = 0
+            for s_idx, item in enumerate(self._recent_stream):
+                age_steps = (n_stream - 1) - s_idx
+                elapsed_hr = max(0.0, (ts - float(item["created_at_epoch"])) / 3600.0)
+                w_ret = compute_scene_retention_weight(
+                    item,
+                    turn_age_steps=age_steps,
+                    elapsed_hours=elapsed_hr,
+                )
+                if age_steps < _SCENE_IMMEDIATE_ANCHOR_TURNS:
+                    weighted_survivors.append(item)
+                elif age_steps < _SCENE_WORKING_HORIZON_TURNS and w_ret >= _SCENE_RETENTION_WEIGHT_FLOOR:
+                    weighted_survivors.append(item)
+                elif w_ret < _SCENE_RETENTION_WEIGHT_FLOOR:
+                    faded_low_weight_count += 1
+                # High-weight turns older than _SCENE_WORKING_HORIZON_TURNS graduate to HIGH_VALUE_RAM_PINNED_HISTORY!
+
+            # 2. Select block-anchored chronological verbatim recent tail fitting verbatim_budget.
             formatted_all: List[Dict[str, Any]] = []
-            for item in self._recent_stream:
+            n_surv = len(weighted_survivors)
+            for surv_idx, item in enumerate(weighted_survivors):
                 stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(item["created_at_epoch"])))
+                reply_txt = str(item.get("reply_text", ""))
+                # Compact older surviving turns slightly while keeping the latest 3 verbatim
+                if (n_surv - 1 - surv_idx) >= 3 and len(reply_txt) > 520:
+                    reply_txt = reply_txt[:520] + "..."
                 snippet = (
                     f"[{stamp} | {item.get('channel', 'TEXT')}]\n"
                     f"Operator: {item.get('user_text', '')}\n"
-                    f"GemmaOS: {item.get('reply_text', '')}"
+                    f"GemmaOS: {reply_txt}"
                 )
                 formatted_all.append(
                     {
@@ -267,15 +319,20 @@ class FreeRamContextManager:
             tail_ids: Set[int] = {int(t["turn_id"]) for t in tail_selected}
             used_verbatim_tokens = sum(int(t["tokens"]) for t in tail_selected)
 
-            # 2. Select older RAM-pinned high-value episodes outside the immediate tail!
+            # 3. Select older RAM-pinned high-value episodes outside the immediate tail, ranked by WEIGHT over time!
             q_words = set(_TOKEN_WORD_RE.findall((current_user_text or "").lower()))
             candidates = [
                 e for tid, e in self._hot_bank.items() if tid not in tail_ids
             ]
             candidates.sort(
                 key=lambda e: (
-                    float(e.get("salience_score", 0.5)) + 0.55 * self._lexical_overlap(q_words, e),
-                    float(e.get("created_at_epoch", 0.0)),
+                    compute_scene_retention_weight(
+                        e,
+                        turn_age_steps=max(0, n_stream - int(e.get("turn_id", 0))),
+                        elapsed_hours=max(0.0, (ts - float(e.get("created_at_epoch", ts))) / 3600.0),
+                    )
+                    + 0.55 * self._lexical_overlap(q_words, e),
+                    float(e.get("salience_score", 0.5)),
                 ),
                 reverse=True,
             )
@@ -326,6 +383,7 @@ class FreeRamContextManager:
                 "dynamic_prompt_tokens": total_budget,
                 "used_context_tokens": used_verbatim_tokens + used_pinned_tokens,
                 "verbatim_turns_included": len(tail_selected),
+                "faded_low_weight_turns": faded_low_weight_count,
                 "pinned_episodes_included": len(pinned_selected),
                 "hot_bank_count": len(self._hot_bank),
                 "hot_bank_bytes": self._hot_bank_bytes,

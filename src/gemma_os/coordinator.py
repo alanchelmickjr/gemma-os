@@ -561,13 +561,17 @@ class CooperativeCoordinator:
             except Exception:
                 pass
 
-        sal_est = round(
-            min(
-                1.0,
-                0.25 * pred_err + 0.25 * conseq + 0.25 * u_corr + 0.15 * c_loop + 0.10 * r_touch + (0.25 if pin_hv else 0.0),
-            ),
-            4,
-        )
+        if not should_store and not pin_hv:
+            # Steward judged this exchange trivial/ephemeral: down-weight so it fades from active scene focus
+            sal_est = round(min(0.12, 0.25 * pred_err), 4)
+        else:
+            sal_est = round(
+                min(
+                    1.0,
+                    0.25 * pred_err + 0.25 * conseq + 0.25 * u_corr + 0.15 * c_loop + 0.10 * r_touch + (0.25 if pin_hv else 0.0),
+                ),
+                4,
+            )
         if turn_id > 0:
             try:
                 self.graph.update_dialogue_turn_digest(

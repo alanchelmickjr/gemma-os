@@ -11,7 +11,7 @@ from typing import Any, Dict
 from gemma_os.config import GemmaOSConfig
 from gemma_os.dashboard import DashboardStateController, GemmaOSDashboardServer
 from gemma_os.memory_graph import SalienceMemoryGraph
-from gemma_os.ram_context import FreeRamContextManager
+from gemma_os.ram_context import FreeRamContextManager, compute_scene_retention_weight
 from gemma_os.socket_bridge import GemmaOSService
 
 _VERIFIED_SSD_TMP = "/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/dexter-work-20260912/tmp"
@@ -116,6 +116,32 @@ class ContinuousRamContextAndStewardTest(unittest.TestCase):
             self.assertIn("HIGH_VALUE_RAM_PINNED_HISTORY", composed["context_block"])
             self.assertIn("high-speed NVMe drive", composed["context_block"])
             self.assertIn("Time Since Operator's Previous Message:", composed["context_block"])
+
+            # 4. Verify Weight-Over-Time Active Scene Focus: even with abundant 20K RAM budget,
+            # older high-weight turns STAY in active scene focus while Steward-culled low-weight chatter FADES!
+            abundant_mgr.record_turn(hv_turn)
+            for idx in range(10):
+                low_chatter = graph.append_dialogue_turn(
+                    user_text=f"What is 2 plus 2 check #{idx}?",
+                    reply_text="It is 4.",
+                    channel="VOICE",
+                    salience_score=0.10,
+                    pinned_high_value=False,
+                    now_epoch=t0 + 3000.0 + 15.0 * idx,
+                )
+                abundant_mgr.record_turn(low_chatter)
+
+            w_high_old = compute_scene_retention_weight(hv_turn, turn_age_steps=10, elapsed_hours=2.0)
+            w_low_recent = compute_scene_retention_weight(low_chatter, turn_age_steps=3, elapsed_hours=0.02)
+            self.assertGreater(w_high_old, 0.70)
+            self.assertLess(w_low_recent, 0.25)
+
+            scene_ctx = abundant_mgr.compose_temporal_context("Give me our current status", now_epoch=t0 + 3800.0)
+            self.assertGreaterEqual(scene_ctx["faded_low_weight_turns"], 7)
+            self.assertIn("high-speed NVMe drive", scene_ctx["context_block"])
+            self.assertNotIn("check #1?", scene_ctx["context_block"])
+            # Immediate last 2 continuity turns still stay for conversational pronoun resolution
+            self.assertIn("check #9?", scene_ctx["context_block"])
         finally:
             graph.close()
 
