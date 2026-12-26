@@ -11,16 +11,20 @@ Implements Section 4 of docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md:
   sentence playback in <50 ms the moment the operator speaks.
 """
 
+import json
 import os
 import re
 import signal
 import subprocess
 import sys
 import threading
-from typing import Callable, Dict, List, Optional, Tuple
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .chat_session import ConversationalSession
 from .config import GemmaOSConfig
+from .gates import StorageBoundaryGate
+from .vault import scrub_potential_secrets
 
 _KOKORO_VOICES: Dict[str, int] = {
     "af_heart": 3,
@@ -77,13 +81,35 @@ def discover_powerconf_hidraw(
     return None
 
 
+def discover_powerconf_mute_sysfs(
+    vendor_hex: str = "291a",
+    product_hex: str = "3301",
+    sysfs_leds_root: str = "/sys/class/leds",
+) -> Optional[str]:
+    """Discovers Anker PowerConf /sys/class/leds/input*::mute/brightness node dynamically."""
+    if not os.path.isdir(sysfs_leds_root):
+        return None
+    vid_token = f":{int(vendor_hex.strip(), 16):04X}:{int(product_hex.strip(), 16):04X}."
+    for entry in sorted(os.listdir(sysfs_leds_root)):
+        if "mute" not in entry.lower():
+            continue
+        entry_dir = os.path.join(sysfs_leds_root, entry)
+        real_dir = os.path.realpath(entry_dir).upper()
+        if vid_token in real_dir:
+            b_path = os.path.join(entry_dir, "brightness")
+            if os.path.isfile(b_path):
+                return b_path
+    return None
+
+
 class PowerConfLedController:
-    """Drives Anker PowerConf USB HID Telephony LEDs (Report ID 0x02, 3-byte Output Report)."""
+    """Drives Anker PowerConf USB HID Telephony LEDs (Report ID 0x02 + sysfs mute LED)."""
 
     def __init__(
         self,
         cfg: GemmaOSConfig,
         hidraw_path: Optional[str] = None,
+        mute_brightness_path: Optional[str] = None,
         write_report_fn: Optional[Callable[[str, bytes], int]] = None,
     ) -> None:
         self.cfg = cfg
@@ -91,6 +117,18 @@ class PowerConfLedController:
         self.hidraw_path = hidraw_path or discover_powerconf_hidraw(
             vendor_hex=cfg.powerconf_usb_vendor_hex,
             product_hex=cfg.powerconf_usb_product_hex,
+        )
+        self.mute_brightness_path = (
+            mute_brightness_path
+            if mute_brightness_path is not None
+            else (
+                discover_powerconf_mute_sysfs(
+                    vendor_hex=cfg.powerconf_usb_vendor_hex,
+                    product_hex=cfg.powerconf_usb_product_hex,
+                )
+                if hidraw_path is None
+                else None
+            )
         )
         self._write_report_fn = write_report_fn or self._default_write_report
         self._lock = threading.Lock()
@@ -113,8 +151,20 @@ class PowerConfLedController:
             )
         return bytes([POWERCONF_TELEPHONY_REPORT_ID, POWERCONF_LED_MASKS[key], 0x00])
 
+    def _sync_sysfs_mute_locked(self, canonical_state: str) -> bool:
+        if not self.mute_brightness_path:
+            return False
+        val = "1" if canonical_state in ("MUTED", "STANDBY") else "0"
+        try:
+            with open(self.mute_brightness_path, "w", encoding="utf-8") as fh:
+                fh.write(val)
+            return True
+        except OSError:
+            return False
+
     def _write_locked(self, canonical_state: str) -> bool:
         report = self.build_report(canonical_state)
+        sysfs_ok = self._sync_sysfs_mute_locked(canonical_state)
         target = self.hidraw_path
         if target is None and self._explicit_path is None:
             target = discover_powerconf_hidraw(
@@ -123,17 +173,19 @@ class PowerConfLedController:
             )
             self.hidraw_path = target
         if target is None:
-            return False
+            if sysfs_ok:
+                self.current_state = canonical_state
+            return sysfs_ok
         try:
             written = self._write_report_fn(target, report)
             if written == len(report):
                 self.current_state = canonical_state
                 return True
-            return False
+            return sysfs_ok
         except OSError:
             if self._explicit_path is None:
                 self.hidraw_path = None
-            return False
+            return sysfs_ok
 
     def set_state(self, state: str) -> bool:
         """Sets PowerConf physical LED state; returns False gracefully if HID is unavailable."""
@@ -532,6 +584,7 @@ class AlwaysOpenPowerConfEars:
     def poll_next_utterance(
         self,
         *,
+        muted: bool = False,
         on_speech_onset: Optional[Callable[[], None]] = None,
     ) -> Optional[str]:
         """Streams continuously, triggers on_speech_onset immediately for barge-in, returns transcript."""
@@ -547,6 +600,13 @@ class AlwaysOpenPowerConfEars:
         raw = self._stream_proc.stdout.read(bytes_per_chunk)
         if not raw or len(raw) < bytes_per_chunk:
             self._ensure_stream()
+            return None
+
+        if muted:
+            while not self.vad.empty():
+                self.vad.pop()
+            if hasattr(self.vad, "reset"):
+                self.vad.reset()
             return None
 
         chunk_48k = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
@@ -580,7 +640,195 @@ class AlwaysOpenPowerConfEars:
         self._stream_proc = None
 
 
-def run_full_duplex_voice_loop(cfg: GemmaOSConfig, *, probe_only: bool = False) -> int:
+def _atomic_write_json(target_path: str, payload: Dict[str, Any]) -> None:
+    tmp_path = f"{target_path}.{os.getpid()}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, sort_keys=True)
+    os.replace(tmp_path, target_path)
+
+
+def _read_json_if_exists(target_path: str) -> Dict[str, Any]:
+    if not os.path.isfile(target_path):
+        return {}
+    try:
+        with open(target_path, "r", encoding="utf-8") as fh:
+            obj = json.load(fh)
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _set_pulseaudio_source_mute_best_effort(source_name: str, muted: bool) -> None:
+    try:
+        subprocess.run(
+            ["pactl", "set-source-mute", source_name, "1" if muted else "0"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+class VoiceDaemonManager:
+    """Supervises the detached Anker PowerConf full-duplex voice daemon & instant Mute/LED controls."""
+
+    def __init__(self, cfg: GemmaOSConfig) -> None:
+        self.cfg = cfg
+        self.gate = StorageBoundaryGate(cfg)
+        os.makedirs(cfg.data_dir, exist_ok=True)
+        os.makedirs(cfg.log_dir, exist_ok=True)
+        self.pid_file = os.path.join(cfg.data_dir, "voice_daemon.pid")
+        self.state_file = os.path.join(cfg.data_dir, "voice_state.json")
+        self.control_file = os.path.join(cfg.data_dir, "voice_control.json")
+        self.log_file = os.path.join(cfg.log_dir, "voice_duplex.log")
+        self.gate.assert_allowed_storage_path(self.state_file, purpose="voice state IPC")
+        self.gate.assert_allowed_storage_path(self.log_file, purpose="voice duplex log")
+
+    def _read_live_pid(self) -> Optional[int]:
+        if not os.path.isfile(self.pid_file):
+            return None
+        try:
+            with open(self.pid_file, "r", encoding="utf-8") as fh:
+                pid = int(fh.read().strip())
+            os.kill(pid, 0)
+            return pid
+        except (OSError, ValueError):
+            return None
+
+    def get_status(self) -> Dict[str, Any]:
+        pid = self._read_live_pid()
+        ctrl = _read_json_if_exists(self.control_file)
+        muted = bool(ctrl.get("muted", False))
+        if pid is None:
+            return {
+                "running": False,
+                "pid": None,
+                "phase": "OFF",
+                "muted": False,
+                "turn_seq": 0,
+                "recent_turns": [],
+            }
+        st = _read_json_if_exists(self.state_file)
+        raw_phase = str(st.get("phase") or "STARTING").upper()
+        eff_phase = "MUTED" if muted else ("LISTENING" if raw_phase == "MUTED" else raw_phase)
+        return {
+            "running": True,
+            "pid": pid,
+            "phase": eff_phase,
+            "muted": muted,
+            "turn_seq": int(st.get("turn_seq", 0)),
+            "recent_turns": list(st.get("recent_turns") or []),
+            "updated_at_epoch": float(st.get("updated_at_epoch", 0.0)),
+        }
+
+    def start(self) -> Dict[str, Any]:
+        existing = self._read_live_pid()
+        if existing is not None:
+            return self.set_mute(False)
+
+        ctrl = {"muted": False, "shush_seq": 0, "updated_at_epoch": time.time()}
+        _atomic_write_json(self.control_file, ctrl)
+        _atomic_write_json(
+            self.state_file,
+            {
+                "phase": "STARTING",
+                "muted": False,
+                "turn_seq": 0,
+                "recent_turns": [],
+                "updated_at_epoch": time.time(),
+            },
+        )
+        # Immediately assert physical PowerConf LISTENING LED + unmute source
+        PowerConfLedController(self.cfg).set_state("LISTENING")
+        _set_pulseaudio_source_mute_best_effort("gemma_powerconf_in", False)
+
+        py_bin = self.cfg.trainer_python_bin if os.path.isfile(self.cfg.trainer_python_bin) else sys.executable
+        src_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{src_dir}:{env.get('PYTHONPATH', '')}".rstrip(":")
+        env["TMPDIR"] = self.cfg.tmp_dir
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        with open(self.log_file, "a", encoding="utf-8") as lf:
+            proc = subprocess.Popen(
+                [py_bin, "-B", "-m", "gemma_os.cli", "voice", "--managed"],
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            )
+        with open(self.pid_file, "w", encoding="utf-8") as pfh:
+            pfh.write(f"{proc.pid}\n")
+        return self.get_status()
+
+    def stop(self) -> Dict[str, Any]:
+        pid = self._read_live_pid()
+        if pid is not None:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(pid, 0)
+                        time.sleep(0.1)
+                    except OSError:
+                        break
+                else:
+                    os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        for fpath in (self.pid_file, self.state_file):
+            if os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
+        _atomic_write_json(self.control_file, {"muted": False, "shush_seq": 0, "updated_at_epoch": time.time()})
+        _set_pulseaudio_source_mute_best_effort("gemma_powerconf_in", False)
+        PowerConfLedController(self.cfg).close()
+        return self.get_status()
+
+    def set_mute(self, muted: bool) -> Dict[str, Any]:
+        ctrl = _read_json_if_exists(self.control_file)
+        ctrl["muted"] = bool(muted)
+        ctrl["updated_at_epoch"] = time.time()
+        if muted:
+            ctrl["shush_seq"] = int(ctrl.get("shush_seq", 0)) + 1
+        _atomic_write_json(self.control_file, ctrl)
+
+        running = self._read_live_pid() is not None
+        leds = PowerConfLedController(self.cfg)
+        if muted:
+            leds.set_state("MUTED")
+            _set_pulseaudio_source_mute_best_effort("gemma_powerconf_in", True)
+        else:
+            leds.set_state("LISTENING" if running else "OFF")
+            _set_pulseaudio_source_mute_best_effort("gemma_powerconf_in", False)
+        return self.get_status()
+
+    def shush(self) -> Dict[str, Any]:
+        ctrl = _read_json_if_exists(self.control_file)
+        ctrl["shush_seq"] = int(ctrl.get("shush_seq", 0)) + 1
+        ctrl["updated_at_epoch"] = time.time()
+        _atomic_write_json(self.control_file, ctrl)
+        return self.get_status()
+
+
+def _voice_log(msg: str) -> None:
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    sys.stdout.write(f"[{stamp}] [VOICE] {scrub_potential_secrets(msg)}\n")
+    sys.stdout.flush()
+
+
+def run_full_duplex_voice_loop(
+    cfg: GemmaOSConfig,
+    *,
+    probe_only: bool = False,
+    managed: bool = False,
+) -> int:
     """Runs Anker PowerConf full-duplex voice assistant (auto-reexecs into mother env if needed)."""
     try:
         import numpy  # noqa: F401
@@ -598,6 +846,8 @@ def run_full_duplex_voice_loop(cfg: GemmaOSConfig, *, probe_only: bool = False) 
             args = [cfg.trainer_python_bin, "-B", "-m", "gemma_os.cli", "voice"]
             if probe_only:
                 args.append("--probe")
+            if managed:
+                args.append("--managed")
             os.execve(cfg.trainer_python_bin, args, env)
         raise
 
@@ -611,54 +861,161 @@ def run_full_duplex_voice_loop(cfg: GemmaOSConfig, *, probe_only: bool = False) 
         leds.close()
         sys.stdout.write(
             f"PowerConf Full-Duplex Probe OK | source={pa_source} | sink={pa_sink} | "
-            f"hidraw={leds.hidraw_path or 'none'} | led_write={led_ok} | "
-            f"rate={cfg.audio_sample_rate_hz}Hz | voice={cfg.tts_voice_name}\n"
+            f"hidraw={leds.hidraw_path or 'none'} | mute_sysfs={leds.mute_brightness_path or 'none'} | "
+            f"led_write={led_ok} | rate={cfg.audio_sample_rate_hz}Hz | voice={cfg.tts_voice_name}\n"
         )
         ears.close()
         return 0
 
+    stop_flag = threading.Event()
+    if managed:
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            stop_flag.set()
+
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        signal.signal(signal.SIGINT, _on_sigterm)
+
+    state_path = os.path.join(cfg.data_dir, "voice_state.json")
+    control_path = os.path.join(cfg.data_dir, "voice_control.json")
+    recent_turns: List[Dict[str, Any]] = []
+    turn_seq = 0
+    is_muted = False
+    seen_shush_seq = int(_read_json_if_exists(control_path).get("shush_seq", 0))
+    last_ctrl_mtime = -1
+
+    def _publish_state(phase: str) -> None:
+        if not managed:
+            return
+        _atomic_write_json(
+            state_path,
+            {
+                "pid": os.getpid(),
+                "phase": phase,
+                "muted": is_muted,
+                "turn_seq": turn_seq,
+                "recent_turns": recent_turns[-20:],
+                "updated_at_epoch": time.time(),
+            },
+        )
+
+    def _sync_control() -> None:
+        nonlocal is_muted, seen_shush_seq, last_ctrl_mtime
+        if not managed or not os.path.isfile(control_path):
+            return
+        try:
+            mtime = os.stat(control_path).st_mtime_ns
+        except OSError:
+            return
+        if mtime == last_ctrl_mtime:
+            return
+        last_ctrl_mtime = mtime
+        ctrl = _read_json_if_exists(control_path)
+        want_mute = bool(ctrl.get("muted", False))
+        want_shush = int(ctrl.get("shush_seq", 0))
+
+        if want_shush > seen_shush_seq:
+            seen_shush_seq = want_shush
+            if mouth.barge_in():
+                _voice_log("Playback interrupted by operator SHUSH/MUTE control")
+            leds.set_state("MUTED" if want_mute else "LISTENING")
+            _publish_state("MUTED" if want_mute else "LISTENING")
+
+        if want_mute != is_muted:
+            is_muted = want_mute
+            if is_muted:
+                mouth.barge_in()
+                leds.set_state("MUTED")
+                _set_pulseaudio_source_mute_best_effort(pa_source, True)
+                _voice_log("Microphone MUTED (Red LED Ring active)")
+                _publish_state("MUTED")
+            else:
+                _set_pulseaudio_source_mute_best_effort(pa_source, False)
+                leds.set_state("LISTENING")
+                _voice_log("Microphone UNMUTED (Listening LED active)")
+                _publish_state("LISTENING")
+
     session = ConversationalSession(cfg, enable_thinking=False)
+    _set_pulseaudio_source_mute_best_effort(pa_source, False)
     leds.set_state("LISTENING")
-    sys.stdout.write(
-        f"GemmaOS Full-Duplex Voice Active on Anker PowerConf ({pa_source} / {pa_sink} | "
-        f"leds={leds.hidraw_path or 'auto'}).\n"
-        "Hardware AEC enabled — speak anytime to barge in. Press Ctrl+C to stop.\n\n"
+    _sync_control()
+    if not is_muted:
+        _publish_state("LISTENING")
+
+    _voice_log(
+        f"Full-Duplex Voice Active on Anker PowerConf ({pa_source} / {pa_sink} | "
+        f"hidraw={leds.hidraw_path or 'auto'} | mute_led={leds.mute_brightness_path or 'auto'})"
     )
-    sys.stdout.flush()
 
     def _on_barge_in() -> None:
-        if mouth.barge_in():
+        if not is_muted and mouth.barge_in():
             leds.transition_if("SPEAKING", "LISTENING")
-            sys.stdout.write("  [barge-in: interrupted TTS playback]\n")
-            sys.stdout.flush()
+            _publish_state("LISTENING")
+            _voice_log("Barge-in: interrupted active Kokoro TTS playback (<50ms)")
 
     def _on_speech_complete(_interrupted: bool) -> None:
-        leds.transition_if("SPEAKING", "LISTENING")
+        if is_muted:
+            leds.set_state("MUTED")
+            _publish_state("MUTED")
+        elif leds.transition_if("SPEAKING", "LISTENING"):
+            _publish_state("LISTENING")
 
     try:
-        while True:
-            utterance = ears.poll_next_utterance(on_speech_onset=_on_barge_in)
-            if not utterance:
+        while not stop_flag.is_set():
+            _sync_control()
+            utterance = ears.poll_next_utterance(muted=is_muted, on_speech_onset=_on_barge_in)
+            if not utterance or is_muted:
                 continue
-            sys.stdout.write(f"you (voice)> {utterance}\n")
-            sys.stdout.flush()
+            safe_utt = scrub_potential_secrets(utterance)
+            _voice_log(f"Operator (voice): {safe_utt}")
             leds.set_state("THINKING")
-            turn = session.process_turn(utterance)
-            if turn["trained_realtime"]:
-                sys.stdout.write("  [real-time plasticity applied]\n")
-            reply = turn["reply"]
+            _publish_state("THINKING")
+
+            turn = session.process_turn(safe_utt)
+            if turn.get("trained_realtime"):
+                _voice_log("Real-time plasticity applied from voice correction")
+
+            reply = str(turn.get("reply") or "").strip()
+            turn_seq += 1
+            recent_turns.append(
+                {
+                    "seq": turn_seq,
+                    "timestamp_epoch": time.time(),
+                    "user_text": safe_utt,
+                    "reply_text": reply,
+                    "frame_id": turn.get("frame_id"),
+                    "recalled_count": turn.get("recalled_count", 0),
+                    "trained_realtime": bool(turn.get("trained_realtime")),
+                    "superseded_node_id": turn.get("superseded_node_id"),
+                    "correction_node_id": turn.get("correction_node_id"),
+                }
+            )
+            if len(recent_turns) > 20:
+                recent_turns = recent_turns[-20:]
+
+            _sync_control()
+            if is_muted or stop_flag.is_set():
+                _publish_state("MUTED" if is_muted else "OFF")
+                continue
+
             if reply:
-                sys.stdout.write(f"gemma> {reply}\n\n")
-                sys.stdout.flush()
+                _voice_log(f"GemmaOS (voice): {reply[:160]}")
                 leds.set_state("SPEAKING")
+                _publish_state("SPEAKING")
                 if not mouth.speak_async(reply, on_complete=_on_speech_complete):
                     leds.set_state("LISTENING")
+                    _publish_state("LISTENING")
             else:
                 leds.set_state("LISTENING")
+                _publish_state("LISTENING")
     except KeyboardInterrupt:
-        sys.stdout.write("\nStopping PowerConf full-duplex voice.\n")
+        _voice_log("Stopping PowerConf full-duplex voice.")
     finally:
         mouth.barge_in()
         leds.close()
         ears.close()
+        if managed and os.path.exists(state_path):
+            try:
+                os.remove(state_path)
+            except OSError:
+                pass
     return 0

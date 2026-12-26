@@ -24,7 +24,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .chat_session import ConversationalSession, ReplyFn
 from .config import GemmaOSConfig
-from .duplex_audio import discover_alsa_card_by_name, discover_powerconf_hidraw
+from .duplex_audio import (
+    VoiceDaemonManager,
+    discover_alsa_card_by_name,
+    discover_powerconf_hidraw,
+    discover_powerconf_mute_sysfs,
+)
 from .gates import StorageBoundaryGate
 from .orchestrator import (
     inspect_orchestrator_status,
@@ -165,6 +170,10 @@ class XavierHardwareTelemetryProbe:
             vendor_hex=self.cfg.powerconf_usb_vendor_hex,
             product_hex=self.cfg.powerconf_usb_product_hex,
         )
+        mute_sysfs = discover_powerconf_mute_sysfs(
+            vendor_hex=self.cfg.powerconf_usb_vendor_hex,
+            product_hex=self.cfg.powerconf_usb_product_hex,
+        )
         return {
             "hostname": socket.gethostname(),
             "platform": "Jetson AGX Xavier (Volta sm_72 / 64GB Unified)",
@@ -180,6 +189,7 @@ class XavierHardwareTelemetryProbe:
                 "alsa_present": alsa_card is not None,
                 "alsa_id": alsa_card[1] if alsa_card else None,
                 "hidraw_path": hidraw,
+                "mute_sysfs_path": mute_sysfs,
                 "hid_writable": bool(hidraw and os.access(hidraw, os.R_OK | os.W_OK)),
             },
         }
@@ -197,6 +207,7 @@ class DashboardStateController:
         self.cfg = cfg
         self.client = client or BridgeClient(cfg)
         self.hw_probe = XavierHardwareTelemetryProbe(cfg)
+        self.voice_mgr = VoiceDaemonManager(cfg)
         self.session = ConversationalSession(
             cfg,
             client=self.client,
@@ -239,6 +250,7 @@ class DashboardStateController:
         limit = max(5, min(int(max_lines), 200))
         mapping = {
             "orchestrator": ("ORCH", os.path.join(self.cfg.log_dir, "master_orchestrator.log")),
+            "voice": ("VOICE", os.path.join(self.cfg.log_dir, "voice_duplex.log")),
             "steward": ("STEWARD", os.path.join(self.cfg.log_dir, "steward_server.log")),
             "executive": ("EXEC", os.path.join(self.cfg.log_dir, "executive_server.log")),
         }
@@ -248,9 +260,9 @@ class DashboardStateController:
             lines = [ln if f"[{tag}]" in ln else f"[{tag}] {ln}" for ln in raw]
             return {"source": src, "log_dir": self.cfg.log_dir, "lines": lines}
 
-        per_file = max(8, limit // 3)
+        per_file = max(8, limit // 4)
         combined: List[str] = []
-        for key in ("orchestrator", "steward", "executive"):
+        for key in ("orchestrator", "voice", "steward", "executive"):
             tag, fpath = mapping[key]
             for ln in self._tail_lines(fpath, per_file):
                 combined.append(ln if f"[{tag}]" in ln or "[DASH]" in ln else f"[{tag}] {ln}")
@@ -281,6 +293,7 @@ class DashboardStateController:
             "poll_interval_ms": self.cfg.dashboard_poll_interval_ms,
             "enable_thinking": self.session.enable_thinking,
             "hardware": self.hw_probe.sample(),
+            "voice": self.voice_mgr.get_status(),
             "memory": {
                 "active_total": graph_tel["active_total"],
                 "locked_immortal_nodes": graph_tel["locked_immortal_nodes"],
@@ -367,6 +380,26 @@ class DashboardStateController:
         )
         self._append_dash_log(f"Sealed credential capability pointer VAULT_REF:{k} into 0600 SSD vault")
         return res
+
+    def handle_voice_action(self, action: str) -> Dict[str, Any]:
+        act = (action or "").strip().lower()
+        self._append_dash_log(f"Voice control triggered: {act}")
+        if act == "start":
+            return self.voice_mgr.start()
+        if act == "stop":
+            return self.voice_mgr.stop()
+        if act == "toggle":
+            return self.voice_mgr.stop() if self.voice_mgr.get_status()["running"] else self.voice_mgr.start()
+        if act == "mute":
+            return self.voice_mgr.set_mute(True)
+        if act == "unmute":
+            return self.voice_mgr.set_mute(False)
+        if act == "toggle_mute":
+            cur = self.voice_mgr.get_status()["muted"]
+            return self.voice_mgr.set_mute(not cur)
+        if act == "shush":
+            return self.voice_mgr.shush()
+        raise ValueError(f"Unknown voice action '{action}'")
 
     def handle_orchestrator_action(self, action: str) -> Dict[str, Any]:
         act = (action or "").strip().lower()
@@ -522,6 +555,11 @@ class GemmaOSDashboardServer:
 
                     if path == "/api/orchestrator":
                         res = outer.controller.handle_orchestrator_action(str(payload.get("action", "")))
+                        self._send_json(HTTPStatus.OK, {"ok": True, "result": res})
+                        return
+
+                    if path == "/api/voice":
+                        res = outer.controller.handle_voice_action(str(payload.get("action", "")))
                         self._send_json(HTTPStatus.OK, {"ok": True, "result": res})
                         return
 

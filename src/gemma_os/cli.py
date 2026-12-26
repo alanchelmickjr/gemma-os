@@ -122,6 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_voice = sub.add_parser("voice", help="Anker PowerConf hardware-AEC full-duplex voice assistant with <50ms barge-in")
     p_voice.add_argument("--probe", action="store_true", help="Verify PowerConf PulseAudio endpoints, SenseVoice, Silero VAD, and Kokoro TTS, then exit")
+    p_voice.add_argument("--managed", action="store_true", help="Run as managed background voice daemon publishing voice_state.json IPC")
 
     p_dash = sub.add_parser("dashboard", help="Launch Space-Edge Steampunk Command Deck & Telemetry Dashboard HTTP server")
     p_dash.add_argument("--host", default=None, help="Bind host (default from DASHBOARD_HOST)")
@@ -167,7 +168,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "voice":
         from .duplex_audio import run_full_duplex_voice_loop
 
-        return run_full_duplex_voice_loop(cfg, probe_only=args.probe)
+        return run_full_duplex_voice_loop(cfg, probe_only=args.probe, managed=args.managed)
 
     if args.cmd == "dashboard":
         from .dashboard import run_dashboard_cli

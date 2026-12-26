@@ -292,6 +292,12 @@ class MasterOrchestrator:
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        try:
+            from .duplex_audio import VoiceDaemonManager
+
+            VoiceDaemonManager(self.cfg).stop()
+        except Exception:
+            pass
         dash = getattr(self, "_dashboard", None)
         if dash is not None:
             try:

@@ -10,7 +10,9 @@ from .dashboard import (
 from .duplex_audio import (
     POWERCONF_LED_MASKS,
     PowerConfLedController,
+    VoiceDaemonManager,
     discover_powerconf_hidraw,
+    discover_powerconf_mute_sysfs,
 )
 from .frontier_subagent import FrontierSubagentRunner
 from .gates import (
@@ -57,9 +59,11 @@ __all__ = [
     "SubagentWorkOrderGate",
     "UnixSocketDaemon",
     "VaultIntegrityError",
+    "VoiceDaemonManager",
     "WriteLease",
     "XavierHardwareTelemetryProbe",
     "discover_powerconf_hidraw",
+    "discover_powerconf_mute_sysfs",
     "scrub_potential_secrets",
     "weighted_cosine_similarity",
 ]
