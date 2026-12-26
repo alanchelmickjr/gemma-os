@@ -243,6 +243,71 @@ class SteampunkDashboardAndTelemetryTest(unittest.TestCase):
         finally:
             daemon.shutdown()
 
+    def test_voice_mute_controls_and_sysfs_mute_led_sync(self) -> None:
+        from gemma_os.duplex_audio import PowerConfLedController, VoiceDaemonManager
+
+        fake_hidraw = os.path.join(self.test_root, "fake_hidraw6")
+        fake_mute_brightness = os.path.join(self.test_root, "fake_mute_brightness")
+        with open(fake_hidraw, "wb") as fh:
+            fh.write(b"")
+        with open(fake_mute_brightness, "w", encoding="utf-8") as fh:
+            fh.write("0")
+
+        hid_writes = []
+        pa_mutes = []
+        leds = PowerConfLedController(
+            self.cfg,
+            hidraw_path=fake_hidraw,
+            mute_brightness_path=fake_mute_brightness,
+            write_report_fn=lambda path, payload: (hid_writes.append(payload) or len(payload)),
+        )
+        controller = DashboardStateController(self.cfg)
+        controller.voice_mgr = VoiceDaemonManager(
+            self.cfg,
+            led_controller=leds,
+            set_pa_mute_fn=lambda src, m: pa_mutes.append((src, m)),
+        )
+        # Simulate an active voice daemon PID using our own test PID
+        with open(controller.voice_mgr.pid_file, "w", encoding="utf-8") as pfh:
+            pfh.write(f"{os.getpid()}\n")
+        with open(controller.voice_mgr.state_file, "w", encoding="utf-8") as sfh:
+            json.dump({"phase": "LISTENING", "muted": False, "turn_seq": 0, "recent_turns": []}, sfh)
+        with open(controller.voice_mgr.log_file, "w", encoding="utf-8") as lfh:
+            lfh.write("[VOICE] Anker PowerConf 48kHz capture active\n")
+
+        srv = GemmaOSDashboardServer(self.cfg, host="127.0.0.1", port=0, controller=controller)
+        srv.start_in_background()
+        try:
+            with urllib.request.urlopen(f"{srv.url}/", timeout=5.0) as resp:
+                html = resp.read().decode("utf-8")
+            self.assertIn("VOICE OFF", html)
+            self.assertIn("btnVoiceToggle", html)
+            self.assertIn("btnVoiceMute", html)
+
+            m_res = _http_post_json(f"{srv.url}/api/voice", {"action": "mute"})
+            self.assertTrue(m_res["ok"])
+            self.assertTrue(m_res["result"]["muted"])
+            self.assertEqual(m_res["result"]["phase"], "MUTED")
+            with open(fake_mute_brightness, "r", encoding="utf-8") as bfh:
+                self.assertEqual(bfh.read().strip(), "1")
+            self.assertEqual(hid_writes[-1], b"\x02\x02\x00")
+            self.assertEqual(pa_mutes[-1], ("gemma_powerconf_in", True))
+
+            u_res = _http_post_json(f"{srv.url}/api/voice", {"action": "unmute"})
+            self.assertTrue(u_res["ok"])
+            self.assertFalse(u_res["result"]["muted"])
+            self.assertEqual(u_res["result"]["phase"], "LISTENING")
+            with open(fake_mute_brightness, "r", encoding="utf-8") as bfh:
+                self.assertEqual(bfh.read().strip(), "0")
+            self.assertEqual(hid_writes[-1], b"\x02\x01\x00")
+            self.assertEqual(pa_mutes[-1], ("gemma_powerconf_in", False))
+
+            vlog = _http_get_json(f"{srv.url}/api/logs?source=voice&lines=10")
+            self.assertTrue(vlog["ok"])
+            self.assertIn("48kHz capture active", "\n".join(vlog["logs"]["lines"]))
+        finally:
+            srv.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

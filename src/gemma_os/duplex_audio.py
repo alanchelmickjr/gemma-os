@@ -674,9 +674,16 @@ def _set_pulseaudio_source_mute_best_effort(source_name: str, muted: bool) -> No
 class VoiceDaemonManager:
     """Supervises the detached Anker PowerConf full-duplex voice daemon & instant Mute/LED controls."""
 
-    def __init__(self, cfg: GemmaOSConfig) -> None:
+    def __init__(
+        self,
+        cfg: GemmaOSConfig,
+        led_controller: Optional[PowerConfLedController] = None,
+        set_pa_mute_fn: Optional[Callable[[str, bool], None]] = None,
+    ) -> None:
         self.cfg = cfg
         self.gate = StorageBoundaryGate(cfg)
+        self._leds = led_controller
+        self._set_pa_mute = set_pa_mute_fn or _set_pulseaudio_source_mute_best_effort
         os.makedirs(cfg.data_dir, exist_ok=True)
         os.makedirs(cfg.log_dir, exist_ok=True)
         self.pid_file = os.path.join(cfg.data_dir, "voice_daemon.pid")
@@ -685,6 +692,9 @@ class VoiceDaemonManager:
         self.log_file = os.path.join(cfg.log_dir, "voice_duplex.log")
         self.gate.assert_allowed_storage_path(self.state_file, purpose="voice state IPC")
         self.gate.assert_allowed_storage_path(self.log_file, purpose="voice duplex log")
+
+    def _get_leds(self) -> PowerConfLedController:
+        return self._leds if self._leds is not None else PowerConfLedController(self.cfg)
 
     def _read_live_pid(self) -> Optional[int]:
         if not os.path.isfile(self.pid_file):
@@ -741,8 +751,8 @@ class VoiceDaemonManager:
             },
         )
         # Immediately assert physical PowerConf LISTENING LED + unmute source
-        PowerConfLedController(self.cfg).set_state("LISTENING")
-        _set_pulseaudio_source_mute_best_effort("gemma_powerconf_in", False)
+        self._get_leds().set_state("LISTENING")
+        self._set_pa_mute("gemma_powerconf_in", False)
 
         py_bin = self.cfg.trainer_python_bin if os.path.isfile(self.cfg.trainer_python_bin) else sys.executable
         src_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -787,8 +797,8 @@ class VoiceDaemonManager:
                 except OSError:
                     pass
         _atomic_write_json(self.control_file, {"muted": False, "shush_seq": 0, "updated_at_epoch": time.time()})
-        _set_pulseaudio_source_mute_best_effort("gemma_powerconf_in", False)
-        PowerConfLedController(self.cfg).close()
+        self._set_pa_mute("gemma_powerconf_in", False)
+        self._get_leds().close()
         return self.get_status()
 
     def set_mute(self, muted: bool) -> Dict[str, Any]:
@@ -800,13 +810,13 @@ class VoiceDaemonManager:
         _atomic_write_json(self.control_file, ctrl)
 
         running = self._read_live_pid() is not None
-        leds = PowerConfLedController(self.cfg)
+        leds = self._get_leds()
         if muted:
             leds.set_state("MUTED")
-            _set_pulseaudio_source_mute_best_effort("gemma_powerconf_in", True)
+            self._set_pa_mute("gemma_powerconf_in", True)
         else:
             leds.set_state("LISTENING" if running else "OFF")
-            _set_pulseaudio_source_mute_best_effort("gemma_powerconf_in", False)
+            self._set_pa_mute("gemma_powerconf_in", False)
         return self.get_status()
 
     def shush(self) -> Dict[str, Any]:
