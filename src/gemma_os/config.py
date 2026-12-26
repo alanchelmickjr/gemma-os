@@ -106,6 +106,16 @@ class GemmaOSConfig:
     gemini_cli_bin: str
     subagent_timeout_seconds: float
 
+    # Real-time online plasticity & Volta CUDA replay / LoRA hot-swap
+    trainer_python_bin: str
+    online_learning_rate: float
+    online_contrastive_margin: float
+    online_weight_decay: float
+    online_metric_min_weight: float
+    online_metric_max_weight: float
+    lora_crystallize_threshold: int
+    lora_active_scale: float
+
     def validate(self) -> None:
         weight_sum = (
             self.salience_weight_prediction_error
@@ -128,6 +138,10 @@ class GemmaOSConfig:
             raise ValueError("AttentionFrame slot limits must be >= 1")
         if self.frontier_default_provider not in ("agy", "gemini"):
             raise ValueError("FRONTIER_DEFAULT_PROVIDER must be 'agy' or 'gemini'")
+        if self.online_learning_rate <= 0.0:
+            raise ValueError("ONLINE_LEARNING_RATE must be positive")
+        if not (0.0 < self.online_metric_min_weight < 1.0 < self.online_metric_max_weight):
+            raise ValueError("Expected 0 < ONLINE_METRIC_MIN_WEIGHT < 1.0 < ONLINE_METRIC_MAX_WEIGHT")
 
     @classmethod
     def from_env(cls, dotenv_path: Optional[str] = None) -> "GemmaOSConfig":
@@ -225,6 +239,17 @@ class GemmaOSConfig:
             agy_cli_bin=get_str("AGY_CLI_BIN", "/home/robot/.local/bin/agy"),
             gemini_cli_bin=get_str("GEMINI_CLI_BIN", "/usr/local/bin/gemini"),
             subagent_timeout_seconds=float(get_str("SUBAGENT_TIMEOUT_SECONDS", "300")),
+            trainer_python_bin=get_str(
+                "TRAINER_PYTHON_BIN",
+                os.path.join(storage_root, "miniforge3", "envs", "mother", "bin", "python"),
+            ),
+            online_learning_rate=float(get_str("ONLINE_LEARNING_RATE", "0.25")),
+            online_contrastive_margin=float(get_str("ONLINE_CONTRASTIVE_MARGIN", "0.20")),
+            online_weight_decay=float(get_str("ONLINE_WEIGHT_DECAY", "0.01")),
+            online_metric_min_weight=float(get_str("ONLINE_METRIC_MIN_WEIGHT", "0.25")),
+            online_metric_max_weight=float(get_str("ONLINE_METRIC_MAX_WEIGHT", "4.00")),
+            lora_crystallize_threshold=int(get_str("LORA_CRYSTALLIZE_THRESHOLD", "8")),
+            lora_active_scale=float(get_str("LORA_ACTIVE_SCALE", "1.00")),
         )
         cfg.validate()
         return cfg
