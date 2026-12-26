@@ -12,7 +12,11 @@ from typing import Any, Dict, List
 
 from gemma_os.config import GemmaOSConfig
 from gemma_os.coordinator import CooperativeCoordinator
-from gemma_os.duplex_audio import match_wakeword_utterance
+from gemma_os.duplex_audio import (
+    is_sleep_standby_command,
+    match_wakeword_utterance,
+    resolve_wakeword_toggle_action,
+)
 from gemma_os.memory_graph import SalienceMemoryGraph
 from gemma_os.wakeword import (
     HybridAcousticWakeWordEngine,
@@ -71,6 +75,54 @@ class MicroWakeWordAndSttPipelineTest(unittest.TestCase):
             (True, "status report."),
         )
         self.assertEqual(match_wakeword_utterance("Daatus report."), (False, ""))
+        self.assertTrue(is_sleep_standby_command("Sleep"))
+        self.assertTrue(is_sleep_standby_command("Goodnight Gemma-Prime"))
+
+        # Same-phrase ("Hello Gemma-Prime") wake/sleep toggle semantics:
+        # 1) Asleep -> wakes up ("WAKE_ACK")
+        self.assertEqual(
+            resolve_wakeword_toggle_action(
+                wakeword_enabled=True,
+                currently_engaged=False,
+                wake_matched=True,
+                wake_remainder="",
+                seconds_since_engage=999.0,
+            ),
+            "WAKE_ACK",
+        )
+        # 2) Awake + standalone "Hello Gemma-Prime" -> toggles back to sleep ("TOGGLE_SLEEP")
+        self.assertEqual(
+            resolve_wakeword_toggle_action(
+                wakeword_enabled=True,
+                currently_engaged=True,
+                wake_matched=True,
+                wake_remainder="",
+                seconds_since_engage=8.0,
+            ),
+            "TOGGLE_SLEEP",
+        )
+        # 3) Awake + "Hello Gemma-Prime, status report" -> executes command ("WAKE_AND_RUN")
+        self.assertEqual(
+            resolve_wakeword_toggle_action(
+                wakeword_enabled=True,
+                currently_engaged=True,
+                wake_matched=True,
+                wake_remainder="status report",
+                seconds_since_engage=8.0,
+            ),
+            "WAKE_AND_RUN",
+        )
+        # 4) Debounce <2.5s right after wake -> ignores accidental double trigger
+        self.assertEqual(
+            resolve_wakeword_toggle_action(
+                wakeword_enabled=True,
+                currently_engaged=True,
+                wake_matched=True,
+                wake_remainder="",
+                seconds_since_engage=0.8,
+            ),
+            "DEBOUNCE_NOOP",
+        )
         self.assertEqual(
             build_wake_bpe_phrases("Hello Gemma-Prime"),
             [

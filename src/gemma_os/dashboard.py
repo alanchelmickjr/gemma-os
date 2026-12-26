@@ -468,6 +468,8 @@ class DashboardStateController:
             return self.voice_mgr.set_wakeword(not cur_w)
         if act == "shush":
             return self.voice_mgr.shush()
+        if act == "sleep":
+            return self.voice_mgr.sleep()
         raise ValueError(f"Unknown voice action '{action}'")
 
     def handle_orchestrator_action(self, action: str) -> Dict[str, Any]:

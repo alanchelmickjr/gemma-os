@@ -1422,6 +1422,22 @@ class VoiceDaemonManager:
         _atomic_write_json(self.control_file, ctrl)
         return self.get_status()
 
+    def sleep(self) -> Dict[str, Any]:
+        """Immediately stops active TTS playback and returns voice daemon to WAKE_STANDBY sleep."""
+        ctrl = _read_json_if_exists(self.control_file)
+        ctrl["wakeword_enabled"] = True
+        ctrl["shush_seq"] = int(ctrl.get("shush_seq", 0)) + 1
+        ctrl["sleep_seq"] = int(ctrl.get("sleep_seq", 0)) + 1
+        ctrl["updated_at_epoch"] = time.time()
+        _atomic_write_json(self.control_file, ctrl)
+        if self._read_live_pid() is not None and not bool(ctrl.get("muted", False)):
+            st = _read_json_if_exists(self.state_file)
+            st["phase"] = "WAKE_STANDBY"
+            st["wakeword_enabled"] = True
+            st["updated_at_epoch"] = time.time()
+            _atomic_write_json(self.state_file, st)
+        return self.get_status()
+
     def speak_text(self, text: str) -> bool:
         """Queues text from Dashboard/CLI to be spoken aloud by the running PowerConf voice daemon."""
         cleaned = (text or "").strip()
@@ -1471,7 +1487,32 @@ _SLEEP_PATTERNS = (
     "standby",
     "go to sleep",
     "sleep mode",
+    "goodnight",
+    "good night",
 )
+
+
+def resolve_wakeword_toggle_action(
+    *,
+    wakeword_enabled: bool,
+    currently_engaged: bool,
+    wake_matched: bool,
+    wake_remainder: str,
+    seconds_since_engage: float,
+    min_toggle_debounce_sec: float = 2.5,
+) -> str:
+    """Determines whether 'Hello Gemma-Prime' wakes, runs an inline command, or toggles back to sleep."""
+    if not wake_matched:
+        return "NONE"
+    if len(re.findall(r"[A-Za-z0-9]", wake_remainder or "")) >= 2:
+        return "WAKE_AND_RUN"
+    if not currently_engaged:
+        return "WAKE_ACK"
+    if wakeword_enabled:
+        if seconds_since_engage >= min_toggle_debounce_sec:
+            return "TOGGLE_SLEEP"
+        return "DEBOUNCE_NOOP"
+    return "WAKE_ACK"
 
 
 def match_wakeword_utterance(
@@ -1547,6 +1588,8 @@ def is_sleep_standby_command(utterance: str) -> bool:
     tokens = [m.group(0).lower() for m in _WAKE_WORD_TOKEN_RE.finditer(utterance or "")]
     if not tokens or len(tokens) > 7:
         return False
+    if tokens == ["sleep"] or tokens == ["asleep"]:
+        return True
     joined = " ".join(tokens)
     return any(pat in joined for pat in _SLEEP_PATTERNS)
 
@@ -1626,8 +1669,10 @@ def run_full_duplex_voice_loop(
     is_muted = bool(init_ctrl.get("muted", False))
     wakeword_enabled = bool(init_ctrl.get("wakeword_enabled", cfg.voice_wakeword_enabled))
     engaged_until_mono = 0.0
+    last_wake_engage_mono = 0.0
     closing_to_standby = False
     seen_shush_seq = int(init_ctrl.get("shush_seq", 0))
+    seen_sleep_seq = int(init_ctrl.get("sleep_seq", 0))
     seen_speak_seq = int(init_ctrl.get("speak_seq", 0))
     last_ctrl_mtime = os.stat(control_path).st_mtime_ns if (managed and os.path.isfile(control_path)) else -1
 
@@ -1656,7 +1701,8 @@ def run_full_duplex_voice_loop(
         )
 
     def _sync_control() -> None:
-        nonlocal is_muted, wakeword_enabled, engaged_until_mono, seen_shush_seq, seen_speak_seq, last_ctrl_mtime
+        nonlocal is_muted, wakeword_enabled, engaged_until_mono, closing_to_standby
+        nonlocal seen_shush_seq, seen_sleep_seq, seen_speak_seq, last_ctrl_mtime
         if not managed or not os.path.isfile(control_path):
             return
         try:
@@ -1670,7 +1716,23 @@ def run_full_duplex_voice_loop(
         want_mute = bool(ctrl.get("muted", False))
         want_wake = bool(ctrl.get("wakeword_enabled", cfg.voice_wakeword_enabled))
         want_shush = int(ctrl.get("shush_seq", 0))
+        want_sleep = int(ctrl.get("sleep_seq", 0))
         want_speak_seq = int(ctrl.get("speak_seq", 0))
+
+        if want_sleep > seen_sleep_seq:
+            seen_sleep_seq = want_sleep
+            seen_shush_seq = max(seen_shush_seq, want_shush)
+            wakeword_enabled = True
+            engaged_until_mono = 0.0
+            closing_to_standby = False
+            stopped_tts = mouth.barge_in()
+            leds.set_state("MUTED" if want_mute else "LISTENING")
+            _publish_state("MUTED" if want_mute else "WAKE_STANDBY")
+            _voice_log(
+                "Operator STOP/SLEEP -> "
+                + ("stopped active playback and " if stopped_tts else "")
+                + f"standing by for '{cfg.voice_wakeword_phrase}'"
+            )
 
         if want_wake != wakeword_enabled:
             wakeword_enabled = want_wake
@@ -1820,21 +1882,45 @@ def run_full_duplex_voice_loop(
                 # Acoustic microWakeWord / KWS fired even if ASR clipped part of the wake prefix!
                 wake_matched = True
                 wake_remainder = ""
-            currently_engaged = (not wakeword_enabled) or (time.monotonic() < engaged_until_mono)
+            now_mono = time.monotonic()
+            currently_engaged = (not wakeword_enabled) or (now_mono < engaged_until_mono)
 
             if wakeword_enabled and not currently_engaged and not wake_matched:
                 _voice_log(f"(wake-standby ignored): {scrub_potential_secrets(utterance)[:110]}")
                 continue
 
             if wake_matched:
-                engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds
-                _publish_state("LISTENING")
                 src_tag = (
                     f"{acoustic_ev.backend} score={acoustic_ev.score:.2f}"
                     if acoustic_ev is not None
                     else "asr-phonetic"
                 )
-                if len(re.findall(r"[A-Za-z0-9]", wake_remainder)) < 2:
+                toggle_act = resolve_wakeword_toggle_action(
+                    wakeword_enabled=wakeword_enabled,
+                    currently_engaged=currently_engaged,
+                    wake_matched=wake_matched,
+                    wake_remainder=wake_remainder,
+                    seconds_since_engage=(now_mono - last_wake_engage_mono) if last_wake_engage_mono > 0.0 else 999.0,
+                )
+                if toggle_act == "DEBOUNCE_NOOP":
+                    continue
+                if toggle_act == "TOGGLE_SLEEP":
+                    closing_to_standby = True
+                    engaged_until_mono = 0.0
+                    _voice_log(
+                        f"Wakeword '{cfg.voice_wakeword_phrase}' [{src_tag}] spoken while awake -> toggling to SLEEP standby"
+                    )
+                    leds.set_state("SPEAKING")
+                    _publish_state("SPEAKING")
+                    if not mouth.speak_async("Standing by.", on_complete=_on_speech_complete):
+                        closing_to_standby = False
+                        leds.set_state("LISTENING")
+                        _publish_state("WAKE_STANDBY")
+                    continue
+                if toggle_act == "WAKE_ACK":
+                    last_wake_engage_mono = now_mono
+                    engaged_until_mono = now_mono + cfg.voice_conversation_window_seconds
+                    _publish_state("LISTENING")
                     ack = "Yes, Alan? I'm listening."
                     _voice_log(f"Wakeword '{cfg.voice_wakeword_phrase}' matched [{src_tag}] -> engaged")
                     leds.set_state("SPEAKING")
@@ -1843,6 +1929,11 @@ def run_full_duplex_voice_loop(
                         leds.set_state("LISTENING")
                         _publish_state("LISTENING")
                     continue
+                # WAKE_AND_RUN
+                if not currently_engaged:
+                    last_wake_engage_mono = now_mono
+                engaged_until_mono = now_mono + cfg.voice_conversation_window_seconds
+                _publish_state("LISTENING")
                 _voice_log(
                     f"Wakeword '{cfg.voice_wakeword_phrase}' [{src_tag}] + command -> "
                     f"{scrub_potential_secrets(wake_remainder)[:110]}"

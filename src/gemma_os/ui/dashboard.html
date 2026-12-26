@@ -989,10 +989,10 @@
             <span class="ring-halo" id="chatRingHalo"></span>
             <span id="chatStateLabel">VOICE OFF</span>
           </div>
-          <button class="brass-btn ghost" id="btnVoiceToggle" onclick="triggerVoice('toggle')" title="Turn Anker PowerConf Full-Duplex Voice On or Off">VOICE: OFF</button>
+          <button class="brass-btn ghost" id="btnVoiceToggle" onclick="triggerVoice('toggle')" title="Turn Anker PowerConf Full-Duplex Voice Daemon On or Off">VOICE: OFF</button>
           <button class="brass-btn active" id="btnVoiceWake" onclick="triggerVoice('toggle_wake')" title="Require 'Hello Gemma-Prime' wakeword before responding">WAKE: ON</button>
-          <button class="brass-btn ghost" id="btnVoiceMute" onclick="triggerVoice('toggle_mute')" title="Mute or Unmute PowerConf Microphone (Red Ring LED)">MUTE: OFF</button>
-          <button class="brass-btn ghost" id="btnVoiceShush" onclick="triggerVoice('shush')" style="display:none;" title="Interrupt active Kokoro TTS playback">SHUSH</button>
+          <button class="brass-btn ghost" id="btnVoiceShush" onclick="triggerVoice('sleep')" title="Stop active TTS speech immediately and put Gemma-Prime into WAKE_STANDBY sleep">&#9632; STOP / SLEEP</button>
+          <button class="brass-btn ghost" id="btnVoiceMute" onclick="triggerVoice('toggle_mute')" title="Hard-mute or unmute PowerConf Microphone &amp; stop audio (Red Ring LED)">MUTE: OFF</button>
         </div>
       </div>
 
@@ -1680,7 +1680,19 @@
 
     btnMute.textContent = muted ? "MUTE: ON" : "MUTE: OFF";
     btnMute.className = muted ? "brass-btn danger-active" : "brass-btn ghost";
-    btnShush.style.display = (running && phase === "SPEAKING") ? "inline-block" : "none";
+    if (btnShush) {
+      btnShush.style.display = running ? "inline-block" : "none";
+      if (phase === "SPEAKING") {
+        btnShush.textContent = "\u25A0 STOP / SLEEP";
+        btnShush.className = "brass-btn danger-active";
+      } else if (phase === "WAKE_STANDBY") {
+        btnShush.textContent = "\u263E ASLEEP";
+        btnShush.className = "brass-btn ghost";
+      } else {
+        btnShush.textContent = "\u263E SLEEP";
+        btnShush.className = "brass-btn ghost";
+      }
+    }
 
     if (textChatInFlight) {
       badge.className = "powerconf-ring-badge thinking";
