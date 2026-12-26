@@ -31,6 +31,10 @@ Licensed under **Apache 2.0**. Built and verified on a **64 GB NVIDIA Jetson AGX
 
 * [**Architecture Overview (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) — Cooperative Navigator + Driver topology, single-bus GPU heartbeat arbitration, Architect-By-Default read-only gate, and 3-tier biological memory (Working Frame $\rightarrow$ Salience Graph $\rightarrow$ Procedural LoRA Habits).
 * [**Memory & Salience Graph Specification (`docs/MEMORY_GRAPH_SPEC.md`)**](docs/MEMORY_GRAPH_SPEC.md) — Proprioceptive state snapshots, salience equations, coupled forgetting dynamics, `SUPERSEDES` belief revision, `AttentionFrame` JSON contract, and SQLite WAL DDL.
+* [**Bidirectional UNIX Socket, CLI & MCP Bridge (`docs/BIDIRECTIONAL_BRIDGE_MCP.md`)**](docs/BIDIRECTIONAL_BRIDGE_MCP.md) — `0600` UNIX domain socket, zero-daemon SQLite WAL fallback, MCP stdio tool catalog, and gated frontier subagent (`agy` / `gemini`) work orders.
+* [**Real-Time Multi-Timescale Plasticity (`docs/REALTIME_TRAINING_AND_E2E_TESTS.md`)**](docs/REALTIME_TRAINING_AND_E2E_TESTS.md) — `<5 ms` T1 online contrastive metric updates, T2 Volta `CUDA0` PyTorch AdamW batch replay, and T3 `FP16` LoRA export manifest pipeline.
+* [**Master Orchestrator, Chat & Anker PowerConf Full-Duplex Voice (`docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md`)**](docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md) — `up` / `down` / `ps` process orchestration, zero-flag conversational correction learning, and `48 kHz` hardware-AEC voice loop with `<50 ms` Silero VAD barge-in.
+* [**Encrypted Vault, Priority Tiers & PowerConf HID LEDs (`docs/VAULT_PRIORITIES_AND_LED_STATES.md`)**](docs/VAULT_PRIORITIES_AND_LED_STATES.md) — AES-256-GCM local vault + `VAULT_REF:*` capability pointers, automatic secret scrubbing, 4-tier memory retention hierarchy, and USB HID Report `0x02` LED state machine.
 * [**Configuration Template (`.env.example`)**](.env.example) — All runtime paths, ports, salience weights, decay half-lives, and gate flags (zero magic numbers in source code).
 
 ---
