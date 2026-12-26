@@ -36,8 +36,15 @@ from .salience import (
     retained_salience,
     unpack_f32,
 )
+from .vault import scrub_potential_secrets
 
 EmbedFn = Callable[[str], List[float]]
+PRIORITY_TIERS = (
+    "CRITICAL_LOCKED",
+    "OPERATIONAL_HIGH",
+    "EPISODIC_STANDARD",
+    "EPHEMERAL_NOISE",
+)
 
 _SCHEMA_DDL = """
 PRAGMA journal_mode = WAL;
@@ -177,25 +184,41 @@ class SalienceMemoryGraph:
         kind: str,
         summary: str,
         signals: SalienceSignals,
+        priority: str = "EPISODIC_STANDARD",
         detail: Optional[Dict[str, Any]] = None,
         snapshot: Optional[ProprioceptiveSnapshot] = None,
         edges: Optional[Sequence[Tuple[str, str, float, Optional[str]]]] = None,
         node_id: Optional[str] = None,
         now_epoch: Optional[float] = None,
     ) -> str:
-        """Ingests a memory node, computes clamped salience & coupled decay, and links edges.
+        """Ingests a memory node with secret scrubbing, priority-tier retention, and causal edges."""
+        prio = priority.strip().upper()
+        if prio not in PRIORITY_TIERS:
+            raise ValueError(f"Unknown priority '{priority}'; expected one of {PRIORITY_TIERS}")
 
-        `edges` items: (relation, target_node_id, weight, rationale) from new_node -> target_node_id.
-        """
         ts = now_epoch if now_epoch is not None else time.time()
         nid = node_id or f"mem_{uuid.uuid4().hex[:12]}"
         status = "OPEN_LOOP" if kind == "OPEN_LOOP" else "ACTIVE"
+        safe_summary = scrub_potential_secrets(summary.strip())
 
         salience_init = compute_initial_salience(signals, self.cfg)
         decay_lambda = compute_decay_lambda(salience_init, kind, status, self.cfg)
+
+        if prio == "CRITICAL_LOCKED":
+            salience_init = 1.0
+            decay_lambda = 0.0
+        elif prio == "OPERATIONAL_HIGH":
+            salience_init = max(salience_init, max(0.85, self.cfg.high_salience_lock_threshold))
+            decay_lambda = 0.0
+        elif prio == "EPHEMERAL_NOISE":
+            salience_init = min(salience_init, 0.15)
+            decay_lambda = max(decay_lambda * 2.0, 0.02)
+
         snap = snapshot or self.sensor.capture(now_epoch=ts)
-        emb_blob = pack_f32(self.embed_fn(summary))
-        detail_json = json.dumps(detail, sort_keys=True) if detail is not None else None
+        emb_blob = pack_f32(self.embed_fn(safe_summary))
+        merged_detail = dict(detail or {})
+        merged_detail["priority"] = prio
+        detail_json = json.dumps(merged_detail, sort_keys=True)
 
         with self._conn:
             cur = self._conn.cursor()
@@ -214,7 +237,7 @@ class SalienceMemoryGraph:
                     ts,
                     kind,
                     status,
-                    summary.strip(),
+                    safe_summary,
                     detail_json,
                     salience_init,
                     decay_lambda,
@@ -233,6 +256,54 @@ class SalienceMemoryGraph:
                 )
         return nid
 
+    def register_vault_pointer(
+        self,
+        key_name: str,
+        description: str = "",
+        now_epoch: Optional[float] = None,
+    ) -> str:
+        """Registers an immortal CRITICAL_LOCKED VAULT_REF:<key> pointer without secret values."""
+        ts = now_epoch if now_epoch is not None else time.time()
+        clean_key = key_name.strip()
+        ptr_id = f"VAULT_REF:{clean_key}"
+        desc_part = f" — {scrub_potential_secrets(description.strip())}" if description.strip() else ""
+        ptr_summary = (
+            f"{ptr_id}{desc_part} (Encrypted in GemmaOS SSD vault; invoke via gated vault API, never print secret)"
+        )
+        existing = self._conn.execute(
+            "SELECT 1 FROM memory_nodes WHERE node_id = ?",
+            (ptr_id,),
+        ).fetchone()
+        if existing:
+            emb_blob = pack_f32(self.embed_fn(ptr_summary))
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE memory_nodes
+                    SET summary = ?, status = 'ACTIVE', kind = 'PROCEDURAL',
+                        salience_init = 1.0, decay_lambda = 0.0,
+                        updated_at_epoch = ?, embedding_f32 = ?
+                    WHERE node_id = ?
+                    """,
+                    (ptr_summary, ts, emb_blob, ptr_id),
+                )
+            return ptr_id
+
+        return self.ingest_node(
+            kind="PROCEDURAL",
+            summary=ptr_summary,
+            signals=SalienceSignals(
+                prediction_error=1.0,
+                consequence=1.0,
+                user_correction=1.0,
+                commitment_loop=1.0,
+                rule_touch=1.0,
+            ),
+            priority="CRITICAL_LOCKED",
+            node_id=ptr_id,
+            now_epoch=ts,
+        )
+
     def add_rule(
         self,
         rule_id: str,
@@ -241,12 +312,13 @@ class SalienceMemoryGraph:
     ) -> str:
         """Registers or updates a hard standing rule (lambda = 0, never decays)."""
         ts = now_epoch if now_epoch is not None else time.time()
+        safe_rule = scrub_potential_secrets(rule_summary.strip())
         existing = self._conn.execute(
             "SELECT 1 FROM memory_nodes WHERE node_id = ?",
             (rule_id,),
         ).fetchone()
         if existing:
-            emb_blob = pack_f32(self.embed_fn(rule_summary))
+            emb_blob = pack_f32(self.embed_fn(safe_rule))
             with self._conn:
                 self._conn.execute(
                     """
@@ -256,7 +328,7 @@ class SalienceMemoryGraph:
                         updated_at_epoch = ?, embedding_f32 = ?
                     WHERE node_id = ?
                     """,
-                    (rule_summary.strip(), ts, emb_blob, rule_id),
+                    (safe_rule, ts, emb_blob, rule_id),
                 )
             return rule_id
 
@@ -269,8 +341,9 @@ class SalienceMemoryGraph:
         )
         return self.ingest_node(
             kind="RULE",
-            summary=rule_summary,
+            summary=safe_rule,
             signals=signals,
+            priority="CRITICAL_LOCKED",
             node_id=rule_id,
             now_epoch=ts,
         )
@@ -296,6 +369,8 @@ class SalienceMemoryGraph:
         if row is None:
             raise KeyError(f"Cannot supersede unknown node '{old_node_id}'")
 
+        safe_new = scrub_potential_secrets(new_summary.strip())
+        safe_why = scrub_potential_secrets(rationale.strip())
         target_kind = kind or str(row["kind"])
         eff_signals = signals or SalienceSignals(
             prediction_error=0.8,
@@ -308,7 +383,7 @@ class SalienceMemoryGraph:
         salience_init = compute_initial_salience(eff_signals, self.cfg)
         decay_lambda = compute_decay_lambda(salience_init, target_kind, status, self.cfg)
         snap = snapshot or self.sensor.capture(now_epoch=ts)
-        new_vec = self.embed_fn(new_summary)
+        new_vec = self.embed_fn(safe_new)
         emb_blob = pack_f32(new_vec)
 
         with self._conn:
@@ -328,8 +403,8 @@ class SalienceMemoryGraph:
                     ts,
                     target_kind,
                     status,
-                    new_summary.strip(),
-                    json.dumps({"supersedes": old_node_id, "rationale": rationale}),
+                    safe_new,
+                    json.dumps({"supersedes": old_node_id, "rationale": safe_why}),
                     salience_init,
                     decay_lambda,
                     snap_id,
@@ -346,12 +421,12 @@ class SalienceMemoryGraph:
                     src_node_id, dst_node_id, relation, weight, created_at_epoch, rationale
                 ) VALUES (?, ?, 'SUPERSEDES', 1.0, ?, ?)
                 """,
-                (nid, old_node_id, ts, rationale),
+                (nid, old_node_id, ts, safe_why),
             )
 
         old_vec = unpack_f32(row["embedding_f32"])
         if len(old_vec) == self.plasticity.dim and len(new_vec) == self.plasticity.dim:
-            q_vec = self.embed_fn(f"{rationale} {new_summary}")
+            q_vec = self.embed_fn(f"{safe_why} {safe_new}")
             self.plasticity.train_online_step(q_vec, new_vec, old_vec, now_epoch=ts)
         return nid
 

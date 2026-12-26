@@ -12,17 +12,19 @@ from .gates import (
     WriteLease,
 )
 from .mcp_server import GemmaOSMcpServer
-from .memory_graph import SalienceMemoryGraph
+from .memory_graph import PRIORITY_TIERS, SalienceMemoryGraph
 from .orchestrator import LongTermConsolidationWorker, MasterOrchestrator
 from .proprioception import ProprioceptiveSensor, ProprioceptiveSnapshot
 from .realtime_trainer import OnlinePlasticityEngine, weighted_cosine_similarity
 from .salience import SalienceSignals
 from .socket_bridge import BridgeClient, GemmaOSService, UnixSocketDaemon
+from .vault import EncryptedVault, VaultIntegrityError, scrub_potential_secrets
 
 __all__ = [
     "ArchitectReadOnlyGate",
     "BridgeClient",
     "ConversationalSession",
+    "EncryptedVault",
     "FrontierSubagentRunner",
     "GateViolationError",
     "GemmaOSConfig",
@@ -31,6 +33,7 @@ __all__ = [
     "LongTermConsolidationWorker",
     "MasterOrchestrator",
     "OnlinePlasticityEngine",
+    "PRIORITY_TIERS",
     "ProprioceptiveSensor",
     "ProprioceptiveSnapshot",
     "SalienceMemoryGraph",
@@ -39,6 +42,8 @@ __all__ = [
     "SubagentWorkOrder",
     "SubagentWorkOrderGate",
     "UnixSocketDaemon",
+    "VaultIntegrityError",
     "WriteLease",
+    "scrub_potential_secrets",
     "weighted_cosine_similarity",
 ]

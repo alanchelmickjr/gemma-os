@@ -48,6 +48,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_store.add_argument("--correction", type=float, default=0.0)
     p_store.add_argument("--loop", type=float, default=0.0)
     p_store.add_argument("--rule-touch", type=float, default=0.0)
+    p_store.add_argument(
+        "--priority",
+        default="EPISODIC_STANDARD",
+        choices=["CRITICAL_LOCKED", "OPERATIONAL_HIGH", "EPISODIC_STANDARD", "EPHEMERAL_NOISE"],
+    )
 
     p_rule = sub.add_parser("rule", help="Add or update a non-decaying standing rule")
     p_rule.add_argument("rule_id", help="Rule identifier, e.g. R-001")
@@ -94,6 +99,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--epochs", type=int, default=12)
 
     sub.add_parser("train-rollback", help="Atomically roll back latest online parameter update")
+
+    sub.add_parser("vault-list", help="List encrypted vault capability pointers (metadata only)")
+
+    p_vs = sub.add_parser("vault-set", help="Seal a secret from stdin into AES-256-GCM vault and register graph pointer")
+    p_vs.add_argument("key_name", help="Secret identifier, e.g. host_sudo_password")
+    p_vs.add_argument("--desc", default="", help="Purpose description stored in memory pointer")
+
+    p_vsudo = sub.add_parser("vault-sudo", help="Execute a command via sudo using vaulted credential over stdin")
+    p_vsudo.add_argument("--key", default="host_sudo_password", help="Vault key name")
+    p_vsudo.add_argument("sudo_argv", nargs=argparse.REMAINDER, help="Command arguments after --")
 
     p_up = sub.add_parser("up", help="Start independent 24/7 MasterOrchestrator (models + socket + consolidation)")
     p_up.add_argument("--foreground", action="store_true", help="Run supervisor in foreground")
@@ -187,6 +202,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 {
                     "kind": args.kind,
                     "summary": args.summary,
+                    "priority": args.priority,
                     "prediction_error": args.novelty,
                     "consequence": args.consequence,
                     "user_correction": args.correction,
@@ -258,6 +274,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         _print_json(client.call("train_cuda_replay", {"epochs": args.epochs}))
     elif args.cmd == "train-rollback":
         _print_json(client.call("rollback_training"))
+    elif args.cmd == "vault-list":
+        _print_json(client.call("vault_list"))
+    elif args.cmd == "vault-set":
+        secret_in = sys.stdin.read().rstrip("\r\n")
+        if not secret_in:
+            raise ValueError("Provide secret value via stdin (never on argv)")
+        _print_json(
+            client.call(
+                "vault_set",
+                {"key_name": args.key_name, "secret_value": secret_in, "description": args.desc},
+            )
+        )
+    elif args.cmd == "vault-sudo":
+        argv_clean = list(args.sudo_argv)
+        if argv_clean and argv_clean[0] == "--":
+            argv_clean = argv_clean[1:]
+        _print_json(client.call("vault_exec_sudo", {"key_name": args.key, "argv": argv_clean}))
     return 0
 
 

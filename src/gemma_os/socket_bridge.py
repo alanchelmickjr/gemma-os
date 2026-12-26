@@ -24,6 +24,7 @@ from .frontier_subagent import ExecFn, FrontierSubagentRunner
 from .gates import StorageBoundaryGate, SubagentWorkOrder, WriteLease
 from .memory_graph import SalienceMemoryGraph
 from .salience import SalienceSignals
+from .vault import EncryptedVault
 
 
 def _probe_http_health(host: str, port: int, timeout_sec: float = 0.6) -> bool:
@@ -46,6 +47,7 @@ class GemmaOSService:
         self.cfg = cfg
         self._owns_graph = graph is None
         self.graph = graph or SalienceMemoryGraph(cfg)
+        self.vault = EncryptedVault(cfg)
         self.arbiter = SingleBusGpuArbiter(cfg)
         self.coordinator = CooperativeCoordinator(cfg, self.graph, arbiter=self.arbiter)
         self.subagent_runner = FrontierSubagentRunner(
@@ -72,6 +74,7 @@ class GemmaOSService:
                     "executive_online": _probe_http_health(self.cfg.executive_host, self.cfg.executive_port),
                     "active_rules": self.graph.list_active_rules(),
                     "open_loops": self.graph.list_open_loops(),
+                    "vault_keys": self.vault.list_metadata(),
                     "proprioception": dataclasses.asdict(snap),
                 }
 
@@ -101,6 +104,7 @@ class GemmaOSService:
                 summary = str(p.get("summary") or "")
                 if not summary.strip():
                     raise ValueError("'summary' cannot be empty")
+                priority = str(p.get("priority", "EPISODIC_STANDARD")).upper()
                 signals = SalienceSignals(
                     prediction_error=float(p.get("prediction_error", 0.35)),
                     consequence=float(p.get("consequence", 0.0)),
@@ -117,11 +121,12 @@ class GemmaOSService:
                     kind=kind,
                     summary=summary,
                     signals=signals,
+                    priority=priority,
                     detail=p.get("detail"),
                     edges=edges,
                     node_id=p.get("node_id"),
                 )
-                return {"node_id": nid, "kind": kind}
+                return {"node_id": nid, "kind": kind, "priority": priority}
 
             if method == "add_rule":
                 rule_id = str(p["rule_id"])
@@ -220,6 +225,30 @@ class GemmaOSService:
             if method == "rollback_training":
                 ok = self.graph.plasticity.rollback_parameters()
                 return {"rolled_back": ok, "status": self.graph.plasticity.get_status()}
+
+            if method == "vault_list":
+                return {"vault_keys": self.vault.list_metadata()}
+
+            if method == "vault_set":
+                key_name = str(p["key_name"])
+                secret_val = str(p["secret_value"])
+                desc = str(p.get("description") or "")
+                meta = self.vault.set_secret(key_name, secret_val, description=desc)
+                ptr_id = self.graph.register_vault_pointer(key_name, desc)
+                meta["pointer_node_id"] = ptr_id
+                return meta
+
+            if method == "vault_exec_sudo":
+                argv = [str(x) for x in (p.get("argv") or [])]
+                key_name = str(p.get("key_name") or "host_sudo_password")
+                rc, out, err = self.vault.exec_sudo(argv, key_name=key_name)
+                self.graph.ingest_node(
+                    kind="DECISION" if rc == 0 else "CORRECTION",
+                    summary=f"Privileged vault exec_sudo ({'OK' if rc == 0 else 'FAIL'}): {' '.join(argv)[:120]}",
+                    signals=SalienceSignals(consequence=0.85, rule_touch=0.6),
+                    priority="OPERATIONAL_HIGH" if rc != 0 else "EPISODIC_STANDARD",
+                )
+                return {"return_code": rc, "stdout": out.strip(), "stderr": err.strip()}
 
             raise ValueError(f"Unknown GemmaOS RPC method '{method}'")
 

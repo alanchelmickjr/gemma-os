@@ -202,6 +202,27 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
         "description": "Atomically roll back the latest real-time metric parameter update in SQLite.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "gemma_vault_list",
+        "description": "List available credential capability pointers (VAULT_REF:<key>) in GemmaOS's AES-256-GCM vault (metadata only; never returns plaintext secrets).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "gemma_vault_exec_sudo",
+        "description": "Execute an authorized host administration command via sudo using the vaulted credential over stdin without exposing the password.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "argv": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Command and arguments to pass to sudo.",
+                },
+                "key_name": {"type": "string", "description": "Vault credential key (default: host_sudo_password)."},
+            },
+            "required": ["argv"],
+        },
+    },
 ]
 
 _TOOL_TO_RPC_METHOD = {
@@ -219,6 +240,8 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_train_feedback": "train_feedback",
     "gemma_train_cuda_replay": "train_cuda_replay",
     "gemma_rollback_training": "rollback_training",
+    "gemma_vault_list": "vault_list",
+    "gemma_vault_exec_sudo": "vault_exec_sudo",
 }
 
 
