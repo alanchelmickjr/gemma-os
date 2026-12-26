@@ -337,36 +337,39 @@ class FreeRamContextManager:
                 reverse=True,
             )
 
-            pinned_selected: List[str] = []
+            pinned_entries: List[Tuple[int, str]] = []
             used_pinned_tokens = 0
             for ep in candidates:
                 dt_stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ep["created_at_epoch"])))
-                age = format_elapsed_delta(ts - float(ep["created_at_epoch"]))
                 ep_reply = str(ep.get("reply_text", ""))
                 if len(ep_reply) > 700:
                     ep_reply = ep_reply[:700] + "..."
                 block = (
-                    f"• [{dt_stamp} | {age} | SAL={float(ep.get('salience_score', 0.0)):.2f}] "
+                    f"• [{dt_stamp} | SAL={float(ep.get('salience_score', 0.0)):.2f}] "
                     f"Operator: {ep.get('user_text', '')} -> GemmaOS: {ep_reply}"
                 )
                 toks = approx_tokens(block)
                 if used_pinned_tokens + toks > pinned_budget:
                     continue
                 used_pinned_tokens += toks
-                pinned_selected.append(block)
+                pinned_entries.append((int(ep.get("turn_id", 0)), block))
 
-            # KV-Cache Prefix-Stable Ordering: immutable append-only dialogue stream FIRST,
-            # followed by pinned episodes and dynamic wall-clock/RAM telemetry at the tail!
+            # Sort selected pinned episodes chronologically by turn_id and place BEFORE the
+            # append-only recent dialogue stream so appending a new turn NEVER shifts or
+            # invalidates the multi-thousand-token KV cache prefix!
+            pinned_entries.sort(key=lambda pair: pair[0])
+            pinned_selected: List[str] = [blk for _, blk in pinned_entries]
+
             sections: List[str] = []
-            if tail_selected:
-                sections.append(
-                    "CONTINUOUS_TEMPORAL_DIALOGUE_STREAM (Most recent chronological turns):\n"
-                    + "\n\n".join(t["formatted"] for t in tail_selected)
-                )
             if pinned_selected:
                 sections.append(
                     "HIGH_VALUE_RAM_PINNED_HISTORY (Older high-salience exchanges retained in RAM):\n"
                     + "\n".join(pinned_selected)
+                )
+            if tail_selected:
+                sections.append(
+                    "CONTINUOUS_TEMPORAL_DIALOGUE_STREAM (Most recent chronological turns):\n"
+                    + "\n\n".join(t["formatted"] for t in tail_selected)
                 )
             sections.append(
                 "TEMPORAL_AWARENESS_AND_RAM_BUDGET:\n"

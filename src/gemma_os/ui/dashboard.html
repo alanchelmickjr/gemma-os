@@ -155,6 +155,13 @@
     border-radius: 999px;
     font-size: 9.8px;
     white-space: nowrap;
+    transition: all 0.2s ease;
+  }
+  .pilot-lamp.asleep {
+    background: rgba(54, 32, 6, 0.94);
+    border-color: var(--nixie-amber);
+    color: #ffe2a8;
+    box-shadow: 0 0 9px rgba(255, 174, 66, 0.42);
   }
 
   .lamp-jewel {
@@ -463,6 +470,12 @@
     border-color: rgba(255, 174, 66, 0.65);
     color: var(--nixie-amber);
   }
+  .powerconf-ring-badge.asleep {
+    border-color: rgba(255, 174, 66, 0.9);
+    background: rgba(52, 31, 6, 0.94);
+    color: #ffe2a8;
+    box-shadow: 0 0 9px rgba(255, 174, 66, 0.36);
+  }
 
   .ring-halo {
     width: 8px;
@@ -489,6 +502,11 @@
     box-shadow: 0 0 8px var(--nixie-amber);
     animation: pulseHalo 0.75s ease-in-out infinite alternate;
   }
+  .ring-halo.asleep {
+    background: var(--nixie-amber);
+    border-color: #ffe8ba;
+    box-shadow: 0 0 9px var(--nixie-amber);
+  }
   @keyframes pulseHalo { from { transform: scale(0.85); opacity: 0.65; } to { transform: scale(1.2); opacity: 1; } }
 
   .brass-btn.danger-active {
@@ -502,6 +520,12 @@
     background: linear-gradient(180deg, #6ef7c8 0%, #1ea87a 100%);
     border-color: #b8ffe6;
     box-shadow: 0 0 10px rgba(46, 229, 168, 0.35);
+  }
+  .brass-btn.asleep-active {
+    color: #160900;
+    background: linear-gradient(180deg, #ffda85 0%, #f09424 56%, #a85406 100%);
+    border-color: #fff0c7;
+    box-shadow: 0 0 12px rgba(255, 174, 66, 0.72);
   }
 
   .plasticity-banner {
@@ -1992,11 +2016,26 @@
         btnShush.className = "brass-btn danger-active";
       } else if (phase === "WAKE_STANDBY") {
         btnShush.textContent = "\u263E ASLEEP";
-        btnShush.className = "brass-btn ghost";
+        btnShush.className = "brass-btn asleep-active";
       } else {
         btnShush.textContent = "\u263E SLEEP";
         btnShush.className = "brass-btn ghost";
       }
+    }
+
+    const lampPc = document.getElementById("lampPowerConf");
+    const lblPc = document.getElementById("lblPowerConf");
+    if (lampPc && lblPc && lblPc.textContent !== "NO AUDIO") {
+      const topAsleep = !muted && running && phase === "WAKE_STANDBY";
+      lampPc.className = "lamp-jewel " + (
+        muted ? "red" : (running ? (phase === "SPEAKING" ? "online" : (phase === "WAKE_STANDBY" ? "amber" : "cyan")) : "")
+      );
+      if (lampPc.parentElement) {
+        lampPc.parentElement.classList.toggle("asleep", topAsleep);
+      }
+      lblPc.textContent = muted
+        ? (running ? "AEC MUTED" : "OFF \u2022 MUTED")
+        : (running ? (phase === "SPEAKING" ? "SPEAKING" : (phase === "WAKE_STANDBY" ? "\u263E ASLEEP" : "LISTENING")) : "AEC IDLE");
     }
 
     if (textChatInFlight) {
@@ -2026,9 +2065,9 @@
       halo.className = "ring-halo thinking";
       lbl.textContent = phase === "STARTING" ? "STARTING..." : "THINKING...";
     } else if (phase === "WAKE_STANDBY") {
-      badge.className = "powerconf-ring-badge thinking";
-      halo.className = "ring-halo thinking";
-      lbl.textContent = "WAKE: GEMMA-PRIME";
+      badge.className = "powerconf-ring-badge asleep";
+      halo.className = "ring-halo asleep";
+      lbl.textContent = "ASLEEP \u2022 WAKE READY";
     } else {
       badge.className = "powerconf-ring-badge listening";
       halo.className = "ring-halo listening";
@@ -2126,12 +2165,17 @@
         const vRun = Boolean(t.voice && t.voice.running);
         const vMute = Boolean(t.voice && t.voice.muted);
         const vPhase = vRun ? String((t.voice && t.voice.phase) || "LISTENING").toUpperCase() : "OFF";
-        document.getElementById("lampPowerConf").className = "lamp-jewel " + (
+        const lampPcEl = document.getElementById("lampPowerConf");
+        const isAsleep = Boolean(pcOk && !vMute && vRun && vPhase === "WAKE_STANDBY");
+        lampPcEl.className = "lamp-jewel " + (
           !pcOk ? "" : (vMute ? "red" : (vRun ? (vPhase === "SPEAKING" ? "online" : (vPhase === "WAKE_STANDBY" ? "amber" : "cyan")) : ""))
         );
+        if (lampPcEl.parentElement) {
+          lampPcEl.parentElement.classList.toggle("asleep", isAsleep);
+        }
         document.getElementById("lblPowerConf").textContent = !pcOk
           ? "NO AUDIO"
-          : (vMute ? (vRun ? "AEC MUTED" : "OFF \u2022 MUTED") : (vRun ? (vPhase === "SPEAKING" ? "SPEAKING" : (vPhase === "WAKE_STANDBY" ? "WAKE STANDBY" : "LISTENING")) : "AEC IDLE"));
+          : (vMute ? (vRun ? "AEC MUTED" : "OFF \u2022 MUTED") : (vRun ? (vPhase === "SPEAKING" ? "SPEAKING" : (vPhase === "WAKE_STANDBY" ? "\u263E ASLEEP" : "LISTENING")) : "AEC IDLE"));
 
         renderVoiceState(t.voice);
       }

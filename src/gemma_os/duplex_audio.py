@@ -646,7 +646,12 @@ class InterruptibleKokoroMouth:
             raise ValueError("Invalid Kokoro TTS configuration")
 
         if cfg.cpu_pinning_enabled:
-            apply_thread_or_process_affinity(cfg.voice_tts_cpu_cores, pid_or_tid=0)
+            safety_set = set(parse_cpu_core_set(cfg.safety_reserved_cpu_cores))
+            tts_cores = [c for c in parse_cpu_core_set(cfg.voice_tts_cpu_cores) if c not in safety_set]
+            self.tts_cores_spec = ",".join(str(c) for c in tts_cores) or cfg.voice_tts_cpu_cores
+            apply_thread_or_process_affinity(self.tts_cores_spec, pid_or_tid=0)
+        else:
+            self.tts_cores_spec = cfg.voice_tts_cpu_cores
 
         self._sherpa = sherpa_onnx
         self.tts = sherpa_onnx.OfflineTts(tts_cfg)
@@ -1443,7 +1448,7 @@ class VoiceDaemonManager:
         env["OPENBLAS_NUM_THREADS"] = "1"
         env["MKL_NUM_THREADS"] = "1"
         env["NUMEXPR_NUM_THREADS"] = "1"
-        env["OMP_NUM_THREADS"] = str(max(self.cfg.asr_num_threads, self.cfg.voice_stt_precedence_threads))
+        env["OMP_NUM_THREADS"] = "2"
 
         with open(self.log_file, "a", encoding="utf-8") as lf:
             proc = subprocess.Popen(
@@ -1766,7 +1771,7 @@ def run_full_duplex_voice_loop(
             env["OPENBLAS_NUM_THREADS"] = "1"
             env["MKL_NUM_THREADS"] = "1"
             env["NUMEXPR_NUM_THREADS"] = "1"
-            env["OMP_NUM_THREADS"] = str(max(cfg.asr_num_threads, cfg.voice_stt_precedence_threads))
+            env["OMP_NUM_THREADS"] = "2"
             args = [cfg.trainer_python_bin, "-B", "-m", "gemma_os.cli", "voice"]
             if probe_only:
                 args.append("--probe")
@@ -1993,6 +1998,8 @@ def run_full_duplex_voice_loop(
             leds.set_state("MUTED")
             _publish_state("MUTED")
         elif leds.transition_if("SPEAKING", "LISTENING"):
+            _publish_state(_ready_phase())
+        elif not mouth.is_speaking():
             _publish_state(_ready_phase())
 
     def _poll_hardware_mute() -> None:

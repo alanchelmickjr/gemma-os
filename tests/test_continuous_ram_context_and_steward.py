@@ -250,6 +250,7 @@ class ContinuousRamContextAndStewardTest(unittest.TestCase):
             self.assertIn("foldOffscreenGemmaCards", html)
             self.assertIn("-webkit-line-clamp: 5", html)
             self.assertIn("loadChatHistory", html)
+            self.assertIn("asleep-active", html)
 
             r1 = _http_post_json(f"{srv1.url}/api/chat", {"message": "First persistent stream message"})
             self.assertTrue(r1["ok"])
