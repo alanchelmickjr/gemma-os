@@ -35,6 +35,7 @@ Licensed under **Apache 2.0**. Built and verified on a **64 GB NVIDIA Jetson AGX
 * [**Real-Time Multi-Timescale Plasticity (`docs/REALTIME_TRAINING_AND_E2E_TESTS.md`)**](docs/REALTIME_TRAINING_AND_E2E_TESTS.md) — `<5 ms` T1 online contrastive metric updates, T2 Volta `CUDA0` PyTorch AdamW batch replay, and T3 `FP16` LoRA export manifest pipeline.
 * [**Master Orchestrator, Chat & Anker PowerConf Full-Duplex Voice (`docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md`)**](docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md) — `up` / `down` / `ps` process orchestration, zero-flag conversational correction learning, and `48 kHz` hardware-AEC voice loop with `<50 ms` Silero VAD barge-in.
 * [**Encrypted Vault, Priority Tiers & PowerConf HID LEDs (`docs/VAULT_PRIORITIES_AND_LED_STATES.md`)**](docs/VAULT_PRIORITIES_AND_LED_STATES.md) — AES-256-GCM local vault + `VAULT_REF:*` capability pointers, automatic secret scrubbing, 4-tier memory retention hierarchy, and USB HID Report `0x02` LED state machine.
+* [**Space-Edge Steampunk Command Deck & Telemetry Dashboard (`docs/STEAMPUNK_DASHBOARD_SPEC.md`)**](docs/STEAMPUNK_DASHBOARD_SPEC.md) — Air-gapped brass/plasma web command console (`gemma-os dashboard`) with animated SVG hardware, salience, and retrieval gauges, Aetheric AES-256-GCM vault lockbox, and real-time plasticity chat teletype.
 * [**Configuration Template (`.env.example`)**](.env.example) — All runtime paths, ports, salience weights, decay half-lives, and gate flags (zero magic numbers in source code).
 
 ---
