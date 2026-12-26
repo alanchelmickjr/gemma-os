@@ -253,10 +253,12 @@ class VaultPrioritiesAndPowerConfLedsTest(unittest.TestCase):
             emitted.append((path, payload))
             return len(payload)
 
+        incoming_packets: List[bytes] = []
         leds = PowerConfLedController(
             self.cfg,
             hidraw_path=expected_dev,
             write_report_fn=_capture_write,
+            read_reports_fn=lambda _path: [incoming_packets.pop(0) for _ in range(len(incoming_packets))],
         )
         self.assertTrue(leds.set_state("LISTENING"))
         self.assertTrue(leds.set_state("THINKING"))
@@ -274,14 +276,23 @@ class VaultPrioritiesAndPowerConfLedsTest(unittest.TestCase):
         self.assertEqual(
             [payload for _, payload in emitted],
             [
-                b"\x02\x01\x00",  # LISTENING (Off-Hook)
-                b"\x02\x05\x00",  # THINKING (Off-Hook | Ring)
-                b"\x02\x11\x00",  # SPEAKING (Off-Hook | Mic)
-                b"\x02\x01\x00",  # transition_if SPEAKING -> LISTENING
-                b"\x02\x02\x00",  # MUTED (Red Ring)
+                b"\x02\x11\x00",  # LISTENING (Off-Hook | Mic -> Blue DOA Ring)
+                b"\x02\x09\x00",  # THINKING (Off-Hook | Hold)
+                b"\x02\x05\x00",  # SPEAKING (Off-Hook | Ring -> Green Ring)
+                b"\x02\x11\x00",  # transition_if SPEAKING -> LISTENING
+                b"\x02\x03\x00",  # MUTED (Off-Hook | Mute -> Red Ring)
                 b"\x02\x00\x00",  # OFF on close()
             ],
         )
+
+        # Physical button polling: 02 03 00 (Hook Switch + Line Busy echo) must NOT trigger mute toggle;
+        # 02 04 00 (Telephony Phone Mute) and 01 04 (Consumer Mute) MUST trigger mute toggle!
+        incoming_packets.extend([b"\x02\x03\x00"])
+        self.assertFalse(leds.poll_mute_button_pressed())
+        incoming_packets.extend([b"\x02\x03\x00", b"\x02\x07\x00"])
+        self.assertTrue(leds.poll_mute_button_pressed())
+        incoming_packets.extend([b"\x01\x04"])
+        self.assertTrue(leds.poll_mute_button_pressed())
 
         # Graceful degradation when no HID device is attached or permission fails
         def _fail_write(_path: str, _payload: bytes) -> int:

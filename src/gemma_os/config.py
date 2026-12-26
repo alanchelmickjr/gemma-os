@@ -124,6 +124,7 @@ class GemmaOSConfig:
     powerconf_usb_product_hex: str
     audio_sample_rate_hz: int
     asr_sample_rate_hz: int
+    asr_language: str
     kokoro_sample_rate_hz: int
     audio_capture_latency_ms: int
     vad_speech_threshold: float
@@ -289,6 +290,7 @@ class GemmaOSConfig:
             powerconf_usb_product_hex=get_str("POWERCONF_USB_PRODUCT_HEX", "3301"),
             audio_sample_rate_hz=int(get_str("AUDIO_SAMPLE_RATE_HZ", "48000")),
             asr_sample_rate_hz=int(get_str("ASR_SAMPLE_RATE_HZ", "16000")),
+            asr_language=get_str("ASR_LANGUAGE", "en"),
             kokoro_sample_rate_hz=int(get_str("KOKORO_SAMPLE_RATE_HZ", "24000")),
             audio_capture_latency_ms=int(get_str("AUDIO_CAPTURE_LATENCY_MS", "80")),
             vad_speech_threshold=float(get_str("VAD_SPEECH_THRESHOLD", "0.50")),

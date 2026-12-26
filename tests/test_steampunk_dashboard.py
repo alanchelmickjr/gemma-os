@@ -288,19 +288,37 @@ class SteampunkDashboardAndTelemetryTest(unittest.TestCase):
             self.assertTrue(m_res["ok"])
             self.assertTrue(m_res["result"]["muted"])
             self.assertEqual(m_res["result"]["phase"], "MUTED")
+            # Crucial: when hidraw succeeds, sysfs MUST NOT be touched (prevents kernel hidinput_led_worker hangup!)
             with open(fake_mute_brightness, "r", encoding="utf-8") as bfh:
-                self.assertEqual(bfh.read().strip(), "1")
-            self.assertEqual(hid_writes[-1], b"\x02\x02\x00")
+                self.assertEqual(bfh.read().strip(), "0")
+            self.assertEqual(hid_writes[-1], b"\x02\x03\x00")
             self.assertEqual(pa_mutes[-1], ("gemma_powerconf_in", True))
 
             u_res = _http_post_json(f"{srv.url}/api/voice", {"action": "unmute"})
             self.assertTrue(u_res["ok"])
             self.assertFalse(u_res["result"]["muted"])
             self.assertEqual(u_res["result"]["phase"], "LISTENING")
-            with open(fake_mute_brightness, "r", encoding="utf-8") as bfh:
-                self.assertEqual(bfh.read().strip(), "0")
-            self.assertEqual(hid_writes[-1], b"\x02\x01\x00")
+            self.assertEqual(hid_writes[-1], b"\x02\x11\x00")
             self.assertEqual(pa_mutes[-1], ("gemma_powerconf_in", False))
+
+            # Even when voice daemon is OFF (no PID), clicking MUTE turns both Anker (0x03) and Dashboard RED!
+            os.remove(controller.voice_mgr.pid_file)
+            idle_mute = _http_post_json(f"{srv.url}/api/voice", {"action": "mute"})
+            self.assertTrue(idle_mute["result"]["muted"])
+            self.assertEqual(idle_mute["result"]["phase"], "MUTED")
+            self.assertEqual(hid_writes[-1], b"\x02\x03\x00")
+
+            # And if hidraw is unavailable, sysfs fallback still works
+            fallback_leds = PowerConfLedController(
+                self.cfg,
+                hidraw_path=None,
+                mute_brightness_path=fake_mute_brightness,
+                write_report_fn=lambda _p, _b: (_ for _ in ()).throw(OSError("no hidraw")),
+            )
+            fallback_leds._explicit_path = "/nonexistent/hidraw"
+            self.assertTrue(fallback_leds.set_state("MUTED"))
+            with open(fake_mute_brightness, "r", encoding="utf-8") as bfh:
+                self.assertEqual(bfh.read().strip(), "1")
 
             vlog = _http_get_json(f"{srv.url}/api/logs?source=voice&lines=10")
             self.assertTrue(vlog["ok"])

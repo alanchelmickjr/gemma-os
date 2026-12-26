@@ -166,6 +166,7 @@
   .lamp-jewel.online { background: var(--verdigris); box-shadow: 0 0 7px var(--verdigris); }
   .lamp-jewel.amber { background: var(--nixie-amber); box-shadow: 0 0 7px var(--nixie-amber); }
   .lamp-jewel.cyan { background: var(--plasma-cyan); box-shadow: 0 0 7px var(--plasma-cyan); }
+  .lamp-jewel.red { background: var(--crimson); box-shadow: 0 0 8px var(--crimson); }
 
   .bridge-controls {
     display: flex;
@@ -1173,14 +1174,14 @@
       badge.className = "powerconf-ring-badge thinking";
       halo.className = "ring-halo thinking";
       lbl.textContent = "THINKING...";
-    } else if (!running) {
-      badge.className = "powerconf-ring-badge";
-      halo.className = "ring-halo";
-      lbl.textContent = "VOICE OFF";
     } else if (muted || phase === "MUTED") {
       badge.className = "powerconf-ring-badge muted";
       halo.className = "ring-halo muted";
       lbl.textContent = "MIC MUTED";
+    } else if (!running) {
+      badge.className = "powerconf-ring-badge";
+      halo.className = "ring-halo";
+      lbl.textContent = "VOICE OFF";
     } else if (phase === "SPEAKING") {
       badge.className = "powerconf-ring-badge speaking";
       halo.className = "ring-halo speaking";
@@ -1260,12 +1261,13 @@
       const pcOk = hw.powerconf && hw.powerconf.alsa_present;
       const vRun = t.voice && t.voice.running;
       const vMute = t.voice && t.voice.muted;
+      const vPhase = String((t.voice && t.voice.phase) || "").toUpperCase();
       document.getElementById("lampPowerConf").className = "lamp-jewel " + (
-        !pcOk ? "" : (vMute ? "amber" : (vRun ? "online" : "cyan"))
+        !pcOk ? "" : (vMute ? "red" : (vPhase === "SPEAKING" ? "online" : (vRun ? "cyan" : "")))
       );
       document.getElementById("lblPowerConf").textContent = !pcOk
         ? "NO AUDIO"
-        : (vRun ? (vMute ? "AEC MUTED" : "VOICE LIVE") : "AEC READY");
+        : (vMute ? "AEC MUTED" : (vRun ? (vPhase === "SPEAKING" ? "SPEAKING" : "LISTENING") : "AEC IDLE"));
 
       const btnIgnite = document.getElementById("btnIgnite");
       btnIgnite.textContent = (eng.steward_healthy && eng.executive_healthy)

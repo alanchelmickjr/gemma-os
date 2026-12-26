@@ -14,6 +14,7 @@ Implements Section 4 of docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md:
 import json
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -37,15 +38,18 @@ _KOKORO_VOICES: Dict[str, int] = {
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _CARD_HEADER_RE = re.compile(r"^\s*(\d+)\s+\[([^\]]+)\]:")
 _HID_ID_RE = re.compile(r"^HID_ID=[0-9A-Fa-f]+:([0-9A-Fa-f]+):([0-9A-Fa-f]+)\s*$")
+_WORD_CHAR_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
 
 POWERCONF_TELEPHONY_REPORT_ID = 0x02
+POWERCONF_CONSUMER_REPORT_ID = 0x01
+POWERCONF_INPUT_MUTE_BIT = 0x04  # Report 0x01 Consumer Mute (0xE2) & Report 0x02 Phone Mute (0x2F)
 POWERCONF_LED_MASKS: Dict[str, int] = {
     "OFF": 0x00,
-    "LISTENING": 0x01,  # Off-Hook (Active Call + firmware Blue Ring DOA)
-    "MUTED": 0x02,      # Mute (Red LED Ring)
-    "STANDBY": 0x02,    # Standby alias -> Red LED Ring
-    "THINKING": 0x05,   # Off-Hook | Ring (Blinking Call Indicator + Blue Ring)
-    "SPEAKING": 0x11,   # Off-Hook | Microphone (Active Call + Barge-In Armed)
+    "LISTENING": 0x11,  # Off-Hook (0x01) | Microphone (0x10) -> Active Call + Blue 6-Mic DOA Ring
+    "MUTED": 0x03,      # Off-Hook (0x01) | Mute (0x02) -> Active Call + Solid Red Top LED Ring
+    "STANDBY": 0x03,    # Standby alias -> Off-Hook | Mute (Red Top LED Ring)
+    "THINKING": 0x09,   # Off-Hook (0x01) | Hold (0x08) -> Active Call Hold
+    "SPEAKING": 0x05,   # Off-Hook (0x01) | Ring (0x04) -> Active Call + Breathing Green Top Ring
 }
 
 
@@ -86,7 +90,7 @@ def discover_powerconf_mute_sysfs(
     product_hex: str = "3301",
     sysfs_leds_root: str = "/sys/class/leds",
 ) -> Optional[str]:
-    """Discovers Anker PowerConf /sys/class/leds/input*::mute/brightness node dynamically."""
+    """Discovers Anker PowerConf /sys/class/leds/input*::mute/brightness fallback node."""
     if not os.path.isdir(sysfs_leds_root):
         return None
     vid_token = f":{int(vendor_hex.strip(), 16):04X}:{int(product_hex.strip(), 16):04X}."
@@ -103,7 +107,17 @@ def discover_powerconf_mute_sysfs(
 
 
 class PowerConfLedController:
-    """Drives Anker PowerConf USB HID Telephony LEDs (Report ID 0x02 + sysfs mute LED)."""
+    """Drives Anker PowerConf USB HID Telephony LEDs (Report ID 0x02) & polls physical Mute button.
+
+    Hardware note (verified on 291a:3301 A3321):
+    - Writing /sys/class/leds/input*::mute/brightness schedules Linux's asynchronous
+      hidinput_led_worker, which only maps LED_MUTE and sends [0x02, 0x00, 0x00]
+      (Off-Hook=0), immediately hanging up the speakerphone's active call state!
+      Therefore /dev/hidrawN is used EXCLUSIVELY whenever available; sysfs mute
+      brightness is used strictly as a fallback when hidraw is inaccessible.
+    - Off-Hook (bit 0 = 0x01) MUST stay asserted during MUTED (0x03 = Off-Hook | Mute)
+      for the firmware to light the Red Mute Ring instead of treating the call as ended.
+    """
 
     def __init__(
         self,
@@ -111,6 +125,7 @@ class PowerConfLedController:
         hidraw_path: Optional[str] = None,
         mute_brightness_path: Optional[str] = None,
         write_report_fn: Optional[Callable[[str, bytes], int]] = None,
+        read_reports_fn: Optional[Callable[[str], List[bytes]]] = None,
     ) -> None:
         self.cfg = cfg
         self._explicit_path = hidraw_path
@@ -130,17 +145,36 @@ class PowerConfLedController:
                 else None
             )
         )
-        self._write_report_fn = write_report_fn or self._default_write_report
+        self._custom_write_fn = write_report_fn
+        self._custom_read_fn = read_reports_fn
+        self._fd: Optional[int] = None
         self._lock = threading.Lock()
         self.current_state = "OFF"
 
-    @staticmethod
-    def _default_write_report(dev_path: str, payload: bytes) -> int:
-        fd = os.open(dev_path, os.O_RDWR)
+    def _ensure_fd_locked(self, dev_path: str) -> int:
+        if self._fd is not None:
+            return self._fd
+        self._fd = os.open(dev_path, os.O_RDWR | os.O_NONBLOCK)
+        return self._fd
+
+    def _close_fd_locked(self) -> None:
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+
+    def _write_hidraw_locked(self, dev_path: str, payload: bytes) -> int:
+        if self._custom_write_fn is not None:
+            return self._custom_write_fn(dev_path, payload)
         try:
+            fd = self._ensure_fd_locked(dev_path)
             return os.write(fd, payload)
-        finally:
-            os.close(fd)
+        except OSError:
+            self._close_fd_locked()
+            fd = self._ensure_fd_locked(dev_path)
+            return os.write(fd, payload)
 
     @staticmethod
     def build_report(state: str) -> bytes:
@@ -151,7 +185,7 @@ class PowerConfLedController:
             )
         return bytes([POWERCONF_TELEPHONY_REPORT_ID, POWERCONF_LED_MASKS[key], 0x00])
 
-    def _sync_sysfs_mute_locked(self, canonical_state: str) -> bool:
+    def _sync_sysfs_mute_fallback_locked(self, canonical_state: str) -> bool:
         if not self.mute_brightness_path:
             return False
         val = "1" if canonical_state in ("MUTED", "STANDBY") else "0"
@@ -164,7 +198,6 @@ class PowerConfLedController:
 
     def _write_locked(self, canonical_state: str) -> bool:
         report = self.build_report(canonical_state)
-        sysfs_ok = self._sync_sysfs_mute_locked(canonical_state)
         target = self.hidraw_path
         if target is None and self._explicit_path is None:
             target = discover_powerconf_hidraw(
@@ -172,20 +205,22 @@ class PowerConfLedController:
                 product_hex=self.cfg.powerconf_usb_product_hex,
             )
             self.hidraw_path = target
-        if target is None:
-            if sysfs_ok:
-                self.current_state = canonical_state
-            return sysfs_ok
-        try:
-            written = self._write_report_fn(target, report)
-            if written == len(report):
-                self.current_state = canonical_state
-                return True
-            return sysfs_ok
-        except OSError:
-            if self._explicit_path is None:
-                self.hidraw_path = None
-            return sysfs_ok
+        if target is not None:
+            try:
+                written = self._write_hidraw_locked(target, report)
+                if written == len(report):
+                    self.current_state = canonical_state
+                    return True
+            except OSError:
+                self._close_fd_locked()
+                if self._explicit_path is None:
+                    self.hidraw_path = None
+
+        # Fallback to sysfs LED brightness ONLY if hidraw was unavailable or failed
+        sysfs_ok = self._sync_sysfs_mute_fallback_locked(canonical_state)
+        if sysfs_ok:
+            self.current_state = canonical_state
+        return sysfs_ok
 
     def set_state(self, state: str) -> bool:
         """Sets PowerConf physical LED state; returns False gracefully if HID is unavailable."""
@@ -204,8 +239,46 @@ class PowerConfLedController:
                 return False
             return self._write_locked(nxt)
 
+    def poll_mute_button_pressed(self) -> bool:
+        """Non-blockingly drains HID input reports; returns True on odd number of physical Mute taps."""
+        with self._lock:
+            target = self.hidraw_path
+            if target is None:
+                return False
+            packets: List[bytes] = []
+            if self._custom_read_fn is not None:
+                packets = list(self._custom_read_fn(target))
+            else:
+                try:
+                    fd = self._ensure_fd_locked(target)
+                    while True:
+                        ready, _, _ = select.select([fd], [], [], 0.0)
+                        if not ready:
+                            break
+                        pkt = os.read(fd, 64)
+                        if not pkt:
+                            break
+                        packets.append(pkt)
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    self._close_fd_locked()
+                    return False
+
+            toggles = 0
+            for pkt in packets:
+                if (
+                    len(pkt) >= 2
+                    and pkt[0] in (POWERCONF_CONSUMER_REPORT_ID, POWERCONF_TELEPHONY_REPORT_ID)
+                    and (pkt[1] & POWERCONF_INPUT_MUTE_BIT) != 0
+                ):
+                    toggles += 1
+            return (toggles % 2) == 1
+
     def close(self) -> None:
         self.set_state("OFF")
+        with self._lock:
+            self._close_fd_locked()
 
 
 def discover_alsa_card_by_name(
@@ -326,6 +399,24 @@ def ensure_powerconf_pulseaudio_endpoints(
                 raise RuntimeError(f"Failed to register PulseAudio source for {alsa_dev}")
         source_name = "gemma_powerconf_in"
 
+    if run_cmd_fn is None:
+        # Keep Anker PowerConf USB Audio interface awake & ensure audible speaker playback level
+        for amixer_cmd in (
+            ["amixer", "-c", alsa_id, "cset", "name=Keep Interface", "on"],
+            ["amixer", "-c", alsa_id, "cset", "name=PCM Playback Switch", "on"],
+            ["amixer", "-c", alsa_id, "sset", "PCM", "80%"],
+        ):
+            try:
+                subprocess.run(
+                    amixer_cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
     return source_name, sink_name
 
 
@@ -414,10 +505,11 @@ class InterruptibleKokoroMouth:
         return self._speaking.is_set()
 
     def barge_in(self) -> bool:
-        """Immediately aborts active playback and queued sentences. Returns True if interrupted."""
-        was_speaking = self._speaking.is_set()
-        self._barge_in.set()
+        """Immediately aborts active playback and queued sentences. Returns True once per utterance."""
         with self._lock:
+            was_speaking = self._speaking.is_set()
+            self._barge_in.set()
+            self._speaking.clear()
             proc = self._active_paplay
             if proc is not None and proc.poll() is None:
                 try:
@@ -540,7 +632,7 @@ class AlwaysOpenPowerConfEars:
         self.recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
             model=sv_model,
             tokens=sv_tokens,
-            language="auto",
+            language=cfg.asr_language,
             use_itn=True,
             num_threads=4,
             sample_rate=cfg.asr_sample_rate_hz,
@@ -627,7 +719,10 @@ class AlwaysOpenPowerConfEars:
             stream = self.recognizer.create_stream()
             stream.accept_waveform(self.cfg.asr_sample_rate_hz, samples_16k)
             self.recognizer.decode_stream(stream)
-            return stream.result.text.strip()
+            text = stream.result.text.strip()
+            if len(_WORD_CHAR_RE.findall(text)) < 2:
+                return None
+            return text
         return None
 
     def close(self) -> None:
@@ -715,8 +810,8 @@ class VoiceDaemonManager:
             return {
                 "running": False,
                 "pid": None,
-                "phase": "OFF",
-                "muted": False,
+                "phase": "MUTED" if muted else "OFF",
+                "muted": muted,
                 "turn_seq": 0,
                 "recent_turns": [],
             }
@@ -969,9 +1064,36 @@ def run_full_duplex_voice_loop(
         elif leds.transition_if("SPEAKING", "LISTENING"):
             _publish_state("LISTENING")
 
+    def _poll_hardware_mute() -> None:
+        nonlocal is_muted, last_ctrl_mtime
+        if not leds.poll_mute_button_pressed():
+            return
+        is_muted = not is_muted
+        if managed:
+            ctrl = _read_json_if_exists(control_path)
+            ctrl["muted"] = is_muted
+            ctrl["updated_at_epoch"] = time.time()
+            _atomic_write_json(control_path, ctrl)
+            try:
+                last_ctrl_mtime = os.stat(control_path).st_mtime_ns
+            except OSError:
+                pass
+        if is_muted:
+            mouth.barge_in()
+            leds.set_state("MUTED")
+            _set_pulseaudio_source_mute_best_effort(pa_source, True)
+            _voice_log("Physical PowerConf button -> Microphone MUTED (Red LED Ring active)")
+            _publish_state("MUTED")
+        else:
+            _set_pulseaudio_source_mute_best_effort(pa_source, False)
+            leds.set_state("LISTENING")
+            _voice_log("Physical PowerConf button -> Microphone UNMUTED (Listening LED active)")
+            _publish_state("LISTENING")
+
     try:
         while not stop_flag.is_set():
             _sync_control()
+            _poll_hardware_mute()
             utterance = ears.poll_next_utterance(muted=is_muted, on_speech_onset=_on_barge_in)
             if not utterance or is_muted:
                 continue
