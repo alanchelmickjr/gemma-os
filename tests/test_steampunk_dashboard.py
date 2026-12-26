@@ -163,6 +163,28 @@ class SteampunkDashboardAndTelemetryTest(unittest.TestCase):
             tel = _http_get_json(f"{srv.url}/api/telemetry")["telemetry"]
             self.assertGreaterEqual(tel["retrievals"]["total_recall_hits"], 1)
             self.assertGreaterEqual(tel["retrievals"]["frames_published"], 2)
+
+            # Seed sample Steward/Executive log lines (including a synthetic leaked token) and verify /api/logs
+            os.makedirs(self.cfg.log_dir, exist_ok=True)
+            fake_log_token = "ghp_" + ("Z" * 28)
+            with open(os.path.join(self.cfg.log_dir, "steward_server.log"), "w", encoding="utf-8") as sfh:
+                sfh.write(f"Steward E4B ready on :8091 | token={fake_log_token}\n")
+            with open(os.path.join(self.cfg.log_dir, "executive_server.log"), "w", encoding="utf-8") as efh:
+                efh.write("Executive 26B-A4B MoE ready on :8090\n")
+
+            all_logs = _http_get_json(f"{srv.url}/api/logs?source=all&lines=40")
+            self.assertTrue(all_logs["ok"])
+            joined = "\n".join(all_logs["logs"]["lines"])
+            self.assertIn("[DASH]", joined)
+            self.assertIn("[STEWARD]", joined)
+            self.assertIn("[EXEC]", joined)
+            self.assertNotIn(fake_log_token, joined)
+            self.assertNotIn(accidental_pwd, joined)
+
+            exec_only = _http_get_json(f"{srv.url}/api/logs?source=executive&lines=20")
+            self.assertTrue(exec_only["ok"])
+            self.assertEqual(len(exec_only["logs"]["lines"]), 1)
+            self.assertIn("Executive 26B-A4B", exec_only["logs"]["lines"][0])
         finally:
             srv.shutdown()
 
