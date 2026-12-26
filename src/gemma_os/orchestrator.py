@@ -20,6 +20,7 @@ from typing import Any, Dict, IO, List, Optional, Tuple
 
 from .config import GemmaOSConfig
 from .gates import StorageBoundaryGate
+from .lora_hotswap import T3LoraHotSwapManager
 from .socket_bridge import GemmaOSService, UnixSocketDaemon
 
 
@@ -129,6 +130,7 @@ class MasterOrchestrator:
         self.service = _ActivityTrackingService(cfg)
         self.socket_daemon = UnixSocketDaemon(cfg, service=self.service)
         self.consolidator = LongTermConsolidationWorker(cfg, self.service)
+        self.lora_manager = T3LoraHotSwapManager(cfg)
 
         self._stop_event = threading.Event()
         self._child_lock = threading.Lock()
@@ -201,6 +203,9 @@ class MasterOrchestrator:
                     self.cfg.llm_cpu_range,
                 ]
             )
+        if role == "steward":
+            cmd.extend(self.lora_manager.build_steward_cli_args())
+
         def _child_preexec() -> None:
             try:
                 os.nice(4)
@@ -241,6 +246,12 @@ class MasterOrchestrator:
                 with self._child_lock:
                     self._children.pop(role, None)
                 self._restarts[role] += 1
+                if role == "steward" and rc != 0 and self.lora_manager.is_active():
+                    self.lora_manager.rollback(
+                        reason=f"Steward exited (rc={rc}) with active T3 LoRA adapter",
+                        apply_live=False,
+                    )
+                    self._log("Auto-rolled back active T3 LoRA adapter after non-zero Steward exit")
                 self._log(f"Child {role} exited (rc={rc}); auto-restarting (#{self._restarts[role]})")
                 self._spawn_llama_child(role)
 
@@ -258,6 +269,7 @@ class MasterOrchestrator:
             "restarts": dict(self._restarts),
             "consolidation_cycles": self.consolidator.cycles_run,
             "last_consolidation": self.consolidator.last_summary,
+            "lora_hotswap": self.lora_manager.get_status()["state"],
         }
         tmp_state = self.state_file + ".tmp"
         with open(tmp_state, "w", encoding="utf-8") as fh:

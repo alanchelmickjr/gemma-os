@@ -100,6 +100,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("train-rollback", help="Atomically roll back latest online parameter update")
 
+    sub.add_parser("lora-status", help="Inspect T3 FP16 LoRA crystallization readiness and active adapter state")
+
+    p_la = sub.add_parser("lora-activate", help="Validate FP16 GGUF LoRA adapter on SSD and hot-swap scale")
+    p_la.add_argument("adapter_gguf", help="Path to FP16 GGUF LoRA adapter on verified SSD")
+    p_la.add_argument("--scale", type=float, default=None, help="Adapter scale (default: LORA_ACTIVE_SCALE)")
+    p_la.add_argument("--no-live", action="store_true", help="Stage for next Steward start without HTTP swap")
+
+    p_lr = sub.add_parser("lora-rollback", help="Roll back active T3 LoRA adapter to previous verified state")
+    p_lr.add_argument("--reason", default="CLI operator rollback", help="Audit reason")
+
     sub.add_parser("vault-list", help="List encrypted vault capability pointers (metadata only)")
 
     p_vs = sub.add_parser("vault-set", help="Seal a secret from stdin into AES-256-GCM vault and register graph pointer")
@@ -313,6 +323,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         _print_json(client.call("train_cuda_replay", {"epochs": args.epochs}))
     elif args.cmd == "train-rollback":
         _print_json(client.call("rollback_training"))
+    elif args.cmd == "lora-status":
+        _print_json(client.call("lora_status"))
+    elif args.cmd == "lora-activate":
+        _print_json(
+            client.call(
+                "lora_activate",
+                {
+                    "adapter_gguf": args.adapter_gguf,
+                    "scale": args.scale,
+                    "apply_live": not args.no_live,
+                },
+            )
+        )
+    elif args.cmd == "lora-rollback":
+        _print_json(client.call("lora_rollback", {"reason": args.reason}))
     elif args.cmd == "vault-list":
         _print_json(client.call("vault_list"))
     elif args.cmd == "vault-set":

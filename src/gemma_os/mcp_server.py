@@ -208,6 +208,34 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "gemma_lora_status",
+        "description": "Inspect T3 FP16 LoRA adapter crystallization readiness, manifests, and active Steward adapter state.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "gemma_lora_activate",
+        "description": "Validate an FP16 GGUF LoRA adapter on SSD (rejecting BF16 on Volta sm_72) and safely hot-swap scale.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "adapter_gguf": {"type": "string", "description": "SSD path to FP16 GGUF LoRA adapter."},
+                "scale": {"type": "number", "description": "Optional adapter scale in [0.0, 4.0]."},
+                "apply_live": {"type": "boolean", "description": "Attempt live POST /lora-adapters swap."},
+            },
+            "required": ["adapter_gguf"],
+        },
+    },
+    {
+        "name": "gemma_lora_rollback",
+        "description": "Atomically roll back active T3 LoRA adapter to previous verified state or base model.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "description": "Rollback rationale."}
+            },
+        },
+    },
+    {
         "name": "gemma_vault_list",
         "description": "List available credential capability pointers (VAULT_REF:<key>) in GemmaOS's AES-256-GCM vault (metadata only; never returns plaintext secrets).",
         "inputSchema": {"type": "object", "properties": {}},
@@ -410,6 +438,9 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_train_feedback": "train_feedback",
     "gemma_train_cuda_replay": "train_cuda_replay",
     "gemma_rollback_training": "rollback_training",
+    "gemma_lora_status": "lora_status",
+    "gemma_lora_activate": "lora_activate",
+    "gemma_lora_rollback": "lora_rollback",
     "gemma_vault_list": "vault_list",
     "gemma_vault_exec_sudo": "vault_exec_sudo",
     "gemma_sandbox_exec": "sandbox_exec",

@@ -22,6 +22,7 @@ from .config import GemmaOSConfig
 from .coordinator import CooperativeCoordinator, SingleBusGpuArbiter
 from .frontier_subagent import ExecFn, FrontierSubagentRunner
 from .gates import StorageBoundaryGate, SubagentWorkOrder, WriteLease
+from .lora_hotswap import T3LoraHotSwapManager
 from .mcp_client import OutboundMcpClientHub
 from .memory_graph import SalienceMemoryGraph
 from .salience import SalienceSignals
@@ -50,6 +51,7 @@ class GemmaOSService:
         self.graph = graph or SalienceMemoryGraph(cfg)
         self.vault = EncryptedVault(cfg)
         self.arbiter = SingleBusGpuArbiter(cfg)
+        self.lora_manager = T3LoraHotSwapManager(cfg)
         self.mcp_client = OutboundMcpClientHub(cfg, vault=self.vault)
         self.coordinator = CooperativeCoordinator(
             cfg,
@@ -352,7 +354,29 @@ class GemmaOSService:
             )
 
         if method == "training_status":
-            return self.graph.plasticity.get_status()
+            st = self.graph.plasticity.get_status()
+            st["lora_hotswap"] = self.lora_manager.get_status()
+            return st
+
+        if method == "lora_status":
+            return self.lora_manager.get_status()
+
+        if method == "lora_activate":
+            return self.lora_manager.activate_adapter(
+                str(p["adapter_gguf"]),
+                scale=float(p["scale"]) if "scale" in p and p["scale"] is not None else None,
+                manifest_version=int(p["manifest_version"]) if p.get("manifest_version") is not None else None,
+                slot_id=int(p.get("slot_id", 0)),
+                apply_live=bool(p.get("apply_live", True)),
+                arbiter=self.arbiter,
+            )
+
+        if method == "lora_rollback":
+            return self.lora_manager.rollback(
+                reason=str(p.get("reason") or "Operator requested T3 LoRA rollback"),
+                apply_live=bool(p.get("apply_live", True)),
+                arbiter=self.arbiter,
+            )
 
         if method == "train_feedback":
             return self.graph.record_recall_feedback(
