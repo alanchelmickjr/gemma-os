@@ -74,6 +74,13 @@ class GemmaOSService:
                 "active_rules": self.graph.list_active_rules(),
                 "open_loops": self.graph.list_open_loops(),
                 "vault_keys": self.vault.list_metadata(),
+                "sandbox": {
+                    "bwrap_available": os.path.isfile(self.cfg.bwrap_bin),
+                    "tools_enabled": self.cfg.sandbox_tools_enabled,
+                    "net_enabled": self.cfg.sandbox_net_enabled,
+                    "workspace": self.cfg.sandbox_home_dir,
+                    "tmp_dir": self.cfg.sandbox_tmp_dir,
+                },
                 "proprioception": dataclasses.asdict(snap),
             }
 
@@ -163,13 +170,28 @@ class GemmaOSService:
         if method == "consult_architect":
             question = str(p["question"])
             pre_frame = p.get("attention_frame")
+            sb_opt = p.get("enable_sandbox_tools")
             return self.coordinator.run_executive_turn(
                 question,
                 attention_frame=pre_frame if isinstance(pre_frame, dict) else None,
                 enable_thinking=bool(p.get("enable_thinking", False)),
+                enable_sandbox_tools=bool(sb_opt) if sb_opt is not None else None,
                 max_tokens=int(p.get("max_tokens", 1024)),
                 temperature=float(p.get("temperature", 0.2)),
             )
+
+        if method in ("sandbox_exec", "repo_read", "net_fetch", "web_search"):
+            lease: Optional[WriteLease] = None
+            if method == "sandbox_exec" and bool(p.get("write_granted", False)):
+                repo_root = str(p.get("repo_root") or os.path.join(self.cfg.storage_root, "gemma-os"))
+                lease = WriteLease(
+                    lease_id=f"lease_{uuid.uuid4().hex[:8]}",
+                    repo_root=repo_root,
+                    allowed_paths=list(p.get("allowed_paths") or []),
+                    forbidden_paths=list(p.get("forbidden_paths") or ["/tmp", ".env"]),
+                    granted=True,
+                )
+            return self.coordinator.tool_harness.execute_tool(method, p, write_lease=lease)
 
         if method == "dispatch_frontier_subagent":
             frame = self.graph.get_latest_attention_frame()
@@ -181,7 +203,7 @@ class GemmaOSService:
                 frame_id = built["frame_id"]
 
             repo_root = str(p.get("repo_root") or os.path.join(self.cfg.storage_root, "gemma-os"))
-            allowed_paths: List[str] = list(p.get("allowed_paths") or [])
+            allowed_paths = list(p.get("allowed_paths") or [])
             write_granted = bool(p.get("write_granted", False))
             lease = WriteLease(
                 lease_id=f"lease_{uuid.uuid4().hex[:8]}",

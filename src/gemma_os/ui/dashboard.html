@@ -772,6 +772,7 @@
     </div>
 
     <div class="bridge-controls">
+      <button class="brass-btn ghost active" id="btnSandbox" onclick="toggleSandboxTools()" title="Enable or disable Gemma's Bubblewrap (bwrap) Sandbox + LAN &amp; Internet Tools">BWRAP: ON</button>
       <button class="brass-btn ghost" id="btnThinking" onclick="toggleThinking()">THINK: OFF</button>
       <button class="brass-btn ghost" onclick="triggerOrchestrator('consolidate')">CONSOLIDATE</button>
       <button class="brass-btn ghost" onclick="triggerOrchestrator('cuda_replay')">REPLAY</button>
@@ -966,7 +967,7 @@
         </div>
       </div>
 
-      <!-- LOWER DECK: LIVE CHRONO-LOGS (ORCHESTRATOR / VOICE / STEWARD :8091 / EXECUTIVE :8090) -->
+      <!-- LOWER DECK: LIVE CHRONO-LOGS (ORCHESTRATOR / VOICE / BWRAP / STEWARD :8091 / EXECUTIVE :8090) -->
       <div class="brass-panel sub-deck">
         <div class="panel-plaque">
           <div class="plaque-title">&#9776; Live Chrono-Logs</div>
@@ -974,6 +975,7 @@
             <button class="chip-btn active" id="logBtn_all" onclick="setLogSource('all')">ALL</button>
             <button class="chip-btn" id="logBtn_orchestrator" onclick="setLogSource('orchestrator')">ORCH</button>
             <button class="chip-btn" id="logBtn_voice" onclick="setLogSource('voice')">VOICE</button>
+            <button class="chip-btn" id="logBtn_sandbox" onclick="setLogSource('sandbox')">BWRAP</button>
             <button class="chip-btn" id="logBtn_steward" onclick="setLogSource('steward')">E4B</button>
             <button class="chip-btn" id="logBtn_executive" onclick="setLogSource('executive')">26B</button>
           </div>
@@ -1044,6 +1046,7 @@
   initDial("svgRetrieval", "#38e8ff");
 
   let enableThinking = false;
+  let enableSandboxTools = true;
   let pollTimer = null;
   let customRecallItems = null;
   let activeLogSource = "all";
@@ -1068,7 +1071,7 @@
 
   function setLogSource(src) {
     activeLogSource = src;
-    ["all", "orchestrator", "voice", "steward", "executive"].forEach(k => {
+    ["all", "orchestrator", "voice", "sandbox", "steward", "executive"].forEach(k => {
       const el = document.getElementById(`logBtn_${k}`);
       if (el) el.classList.toggle("active", k === src);
     });
@@ -1090,6 +1093,7 @@
       box.innerHTML = lines.map(ln => {
         let cls = "log-line";
         if (ln.includes("[ORCH]") || ln.includes("[DASH]")) cls += " log-orch";
+        else if (ln.includes("[SANDBOX]")) cls += " log-steward";
         else if (ln.includes("[VOICE]")) cls += " log-exec";
         else if (ln.includes("[STEWARD]")) cls += " log-steward";
         else if (ln.includes("[EXEC]")) cls += " log-exec";
@@ -1370,7 +1374,11 @@
       const resp = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, enable_thinking: enableThinking })
+        body: JSON.stringify({
+          message: text,
+          enable_thinking: enableThinking,
+          enable_sandbox_tools: enableSandboxTools
+        })
       });
       const data = await resp.json();
       if (!data.ok) {
@@ -1378,6 +1386,10 @@
       } else {
         const r = data.result;
         enableThinking = Boolean(r.enable_thinking);
+        if (r.enable_sandbox_tools !== undefined) {
+          enableSandboxTools = Boolean(r.enable_sandbox_tools);
+          updateSandboxButton();
+        }
         updateThinkingButton();
 
         if (r.trained_realtime) {
@@ -1388,7 +1400,8 @@
           banner.classList.add("visible");
         }
 
-        const metaTag = r.is_command ? "CMD" : `${r.frame_id || "FRAME"} \u2022 ${r.recalled_count ?? 0} REC`;
+        const toolCnt = (r.tool_calls && r.tool_calls.length) ? ` \u2022 ${r.tool_calls.length} BWRAP` : "";
+        const metaTag = r.is_command ? "CMD" : `${r.frame_id || "FRAME"} \u2022 ${r.recalled_count ?? 0} REC${toolCnt}`;
         appendChatMessage("gemma", metaTag, r.reply || "(empty)");
       }
     } catch (err) {
@@ -1413,6 +1426,18 @@
     const btn = document.getElementById("btnThinking");
     btn.textContent = `THINK: ${enableThinking ? "ON" : "OFF"}`;
     btn.classList.toggle("active", enableThinking);
+  }
+
+  function toggleSandboxTools() {
+    enableSandboxTools = !enableSandboxTools;
+    updateSandboxButton();
+  }
+
+  function updateSandboxButton() {
+    const btn = document.getElementById("btnSandbox");
+    if (!btn) return;
+    btn.textContent = `BWRAP: ${enableSandboxTools ? "ON" : "OFF"}`;
+    btn.classList.toggle("active", enableSandboxTools);
   }
 
   async function runRecallProbe() {

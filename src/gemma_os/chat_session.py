@@ -49,11 +49,15 @@ class ConversationalSession:
         client: Optional[BridgeClient] = None,
         reply_fn: Optional[ReplyFn] = None,
         enable_thinking: bool = False,
+        enable_sandbox_tools: Optional[bool] = None,
     ) -> None:
         self.cfg = cfg
         self.client = client or BridgeClient(cfg)
         self.reply_fn = reply_fn
         self.enable_thinking = enable_thinking
+        self.enable_sandbox_tools = (
+            cfg.sandbox_tools_enabled if enable_sandbox_tools is None else bool(enable_sandbox_tools)
+        )
         self.history: List[Tuple[str, str]] = []
         self.last_recalled_node_ids: List[str] = []
         self.last_frame: Optional[Dict[str, Any]] = None
@@ -113,6 +117,26 @@ class ConversationalSession:
                 self.enable_thinking = not self.enable_thinking
             return False, f"Executive native thinking mode: {'ON' if self.enable_thinking else 'OFF'}"
 
+        if cmd == "/sandbox":
+            arg = parts[1].lower() if len(parts) > 1 else "toggle"
+            if arg in ("on", "true", "1"):
+                self.enable_sandbox_tools = True
+            elif arg in ("off", "false", "0"):
+                self.enable_sandbox_tools = False
+            else:
+                self.enable_sandbox_tools = not self.enable_sandbox_tools
+            return False, f"Bubblewrap Sandbox & LAN/Internet tools: {'ON' if self.enable_sandbox_tools else 'OFF'}"
+
+        if cmd == "/exec" and len(parts) >= 2:
+            shell_cmd = raw_cmd.strip().split(maxsplit=1)[1]
+            res = self.client.call("sandbox_exec", {"command": shell_cmd})
+            return False, json.dumps(res, indent=2, sort_keys=True)
+
+        if cmd == "/web" and len(parts) >= 2:
+            q = raw_cmd.strip().split(maxsplit=1)[1]
+            res = self.client.call("web_search", {"query": q})
+            return False, json.dumps(res, indent=2, sort_keys=True)
+
         if cmd == "/rule" and len(parts) == 3:
             res = self.client.call("add_rule", {"rule_id": parts[1], "summary": parts[2]})
             return False, f"Registered standing rule {res['rule_id']}."
@@ -137,15 +161,16 @@ class ConversationalSession:
 
         return (
             False,
-            "Commands: /status | /frame [q] | /vault [list|set] | /rules | /rule <ID> <text> | "
-            "/loops | /loop <text> | /close <ID> [why] | /think [on|off] | /train | /consolidate | /quit",
+            "Commands: /status | /frame [q] | /sandbox [on|off] | /exec <cmd> | /web <query> | "
+            "/vault [list|set] | /rules | /rule <ID> <text> | /loops | /loop <text> | /close <ID> [why] | "
+            "/think [on|off] | /train | /consolidate | /quit",
         )
 
     def process_turn(self, user_text: str) -> Dict[str, Any]:
         """Processes one conversational turn with secret scrubbing and real-time correction plasticity."""
         raw_stripped = user_text.strip()
         if not raw_stripped:
-            return {"reply": "", "trained_realtime": False, "secret_redacted": False}
+            return {"reply": "", "trained_realtime": False, "secret_redacted": False, "tool_calls": []}
 
         cleaned = scrub_potential_secrets(raw_stripped)
         secret_redacted = cleaned != raw_stripped
@@ -154,6 +179,7 @@ class ConversationalSession:
         superseded_id: Optional[str] = None
         new_correction_id: Optional[str] = None
         executive_offline = False
+        tool_calls: List[Dict[str, Any]] = []
 
         # Zero-flag real-time learning when operator corrects prior turn!
         if is_conversational_correction(cleaned):
@@ -212,10 +238,12 @@ class ConversationalSession:
                         "question": composed_prompt,
                         "attention_frame": frame,
                         "enable_thinking": self.enable_thinking,
+                        "enable_sandbox_tools": self.enable_sandbox_tools,
                         "max_tokens": 1024,
                     },
                 )
                 reply_text = str(exec_res.get("content") or "").strip()
+                tool_calls = list(exec_res.get("tool_calls") or [])
             except Exception as exc:
                 executive_offline = True
                 recalls = frame.get("causal_recalls", [])
@@ -246,6 +274,7 @@ class ConversationalSession:
             "correction_node_id": new_correction_id,
             "secret_redacted": secret_redacted,
             "executive_offline": executive_offline,
+            "tool_calls": tool_calls,
         }
 
 

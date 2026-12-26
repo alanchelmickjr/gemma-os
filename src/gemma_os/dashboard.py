@@ -251,6 +251,7 @@ class DashboardStateController:
         mapping = {
             "orchestrator": ("ORCH", os.path.join(self.cfg.log_dir, "master_orchestrator.log")),
             "voice": ("VOICE", os.path.join(self.cfg.log_dir, "voice_duplex.log")),
+            "sandbox": ("SANDBOX", os.path.join(self.cfg.log_dir, "sandbox.log")),
             "steward": ("STEWARD", os.path.join(self.cfg.log_dir, "steward_server.log")),
             "executive": ("EXEC", os.path.join(self.cfg.log_dir, "executive_server.log")),
         }
@@ -260,9 +261,9 @@ class DashboardStateController:
             lines = [ln if f"[{tag}]" in ln else f"[{tag}] {ln}" for ln in raw]
             return {"source": src, "log_dir": self.cfg.log_dir, "lines": lines}
 
-        per_file = max(8, limit // 4)
+        per_file = max(8, limit // 5)
         combined: List[str] = []
-        for key in ("orchestrator", "voice", "steward", "executive"):
+        for key in ("orchestrator", "voice", "sandbox", "steward", "executive"):
             tag, fpath = mapping[key]
             for ln in self._tail_lines(fpath, per_file):
                 combined.append(ln if f"[{tag}]" in ln or "[DASH]" in ln else f"[{tag}] {ln}")
@@ -292,6 +293,13 @@ class DashboardStateController:
             "timestamp_epoch": time.time(),
             "poll_interval_ms": self.cfg.dashboard_poll_interval_ms,
             "enable_thinking": self.session.enable_thinking,
+            "enable_sandbox_tools": self.session.enable_sandbox_tools,
+            "sandbox": {
+                "bwrap_available": os.path.isfile(self.cfg.bwrap_bin),
+                "tools_enabled": self.session.enable_sandbox_tools,
+                "net_enabled": self.cfg.sandbox_net_enabled,
+                "workspace": self.cfg.sandbox_home_dir,
+            },
             "hardware": self.hw_probe.sample(),
             "voice": self.voice_mgr.get_status(),
             "memory": {
@@ -330,13 +338,20 @@ class DashboardStateController:
             },
         }
 
-    def handle_chat(self, message: str, enable_thinking: Optional[bool] = None) -> Dict[str, Any]:
+    def handle_chat(
+        self,
+        message: str,
+        enable_thinking: Optional[bool] = None,
+        enable_sandbox_tools: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         text = (message or "").strip()
         if not text:
             raise ValueError("Chat message cannot be empty")
         with self._chat_lock:
             if enable_thinking is not None:
                 self.session.enable_thinking = bool(enable_thinking)
+            if enable_sandbox_tools is not None:
+                self.session.enable_sandbox_tools = bool(enable_sandbox_tools)
             if text.startswith("/"):
                 cmd_token = text.split()[0]
                 self._append_dash_log(f"Slash command executed: {cmd_token}")
@@ -345,15 +360,19 @@ class DashboardStateController:
                     "is_command": True,
                     "reply": out,
                     "enable_thinking": self.session.enable_thinking,
+                    "enable_sandbox_tools": self.session.enable_sandbox_tools,
                     "trained_realtime": False,
                     "secret_redacted": False,
+                    "tool_calls": [],
                 }
             turn = self.session.process_turn(text)
             turn["is_command"] = False
             turn["enable_thinking"] = self.session.enable_thinking
+            turn["enable_sandbox_tools"] = self.session.enable_sandbox_tools
+            t_cnt = len(turn.get("tool_calls") or [])
             self._append_dash_log(
                 f"Chat turn frame={turn.get('frame_id')} recalls={turn.get('recalled_count', 0)} "
-                f"plasticity={turn.get('trained_realtime')}"
+                f"tools={t_cnt} plasticity={turn.get('trained_realtime')}"
             )
             return turn
 
@@ -532,6 +551,7 @@ class GemmaOSDashboardServer:
                         res = outer.controller.handle_chat(
                             message=str(payload.get("message", "")),
                             enable_thinking=payload.get("enable_thinking"),
+                            enable_sandbox_tools=payload.get("enable_sandbox_tools"),
                         )
                         self._send_json(HTTPStatus.OK, {"ok": True, "result": res})
                         return

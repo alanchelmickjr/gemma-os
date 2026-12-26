@@ -228,6 +228,60 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
             "required": ["argv"],
         },
     },
+    {
+        "name": "gemma_sandbox_exec",
+        "description": (
+            "Execute a shell/git/python/LAN command inside Gemma's isolated SSD-backed Linux Bubblewrap (bwrap) "
+            "sandbox (/workspace & /tmp on SSD, vault/dotfiles hidden, repos read-only unless leased, --share-net)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Shell command to run inside Bubblewrap."},
+                "cwd": {"type": "string", "description": "Optional working directory (default: /workspace)."},
+                "timeout_sec": {"type": "number", "description": "Optional per-command timeout in seconds."},
+            },
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "gemma_repo_read",
+        "description": "Read a repository file slice or list directory entries safely inside GemmaOS sandbox boundaries.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Repository file or directory path."},
+                "start_line": {"type": "integer", "description": "1-indexed start line (default: 1)."},
+                "end_line": {"type": "integer", "description": "1-indexed end line (default: 160)."},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "gemma_net_fetch",
+        "description": "Fetch any LAN (192.168.*/10.*/100.*/localhost) or Internet HTTP/HTTPS URL with HTML-to-text extraction and secret scrubbing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "HTTP or HTTPS URL to fetch."},
+                "method": {"type": "string", "enum": ["GET", "POST", "HEAD"], "description": "HTTP method."},
+                "body": {"type": "string", "description": "Optional POST body."},
+            },
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "gemma_web_search",
+        "description": "Search the live Internet (DuckDuckGo Lite + Wikipedia fallback) and return clean titles, URLs, and snippets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Web search query."},
+                "max_results": {"type": "integer", "description": "Maximum results (1-10, default: 5)."},
+            },
+            "required": ["query"],
+        },
+    },
 ]
 
 _TOOL_TO_RPC_METHOD = {
@@ -247,6 +301,10 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_rollback_training": "rollback_training",
     "gemma_vault_list": "vault_list",
     "gemma_vault_exec_sudo": "vault_exec_sudo",
+    "gemma_sandbox_exec": "sandbox_exec",
+    "gemma_repo_read": "repo_read",
+    "gemma_net_fetch": "net_fetch",
+    "gemma_web_search": "web_search",
 }
 
 

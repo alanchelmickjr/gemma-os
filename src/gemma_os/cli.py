@@ -128,6 +128,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_dash.add_argument("--host", default=None, help="Bind host (default from DASHBOARD_HOST)")
     p_dash.add_argument("--port", type=int, default=None, help="Bind port (default from DASHBOARD_PORT)")
 
+    p_sb = sub.add_parser("sandbox-exec", help="Execute a shell command inside Gemma's SSD-backed Bubblewrap sandbox")
+    p_sb.add_argument("command", help="Shell command string to execute inside bwrap")
+    p_sb.add_argument("--cwd", default=None, help="Working directory inside sandbox (default: /workspace)")
+
+    p_nf = sub.add_parser("net-fetch", help="Fetch a LAN or Internet HTTP/HTTPS URL via GemmaOS network harness")
+    p_nf.add_argument("url", help="Target http:// or https:// URL")
+    p_nf.add_argument("--method", default="GET", choices=["GET", "POST", "HEAD"])
+
+    p_ws = sub.add_parser("web-search", help="Search the live Internet via GemmaOS zero-key search harness")
+    p_ws.add_argument("query", help="Web search query")
+    p_ws.add_argument("--max-results", type=int, default=5)
+
     sub.add_parser("daemon", help="Run persistent 0600 UNIX domain socket daemon on SSD")
     sub.add_parser("mcp", help="Run Model Context Protocol (MCP) JSON-RPC 2.0 stdio server")
 
@@ -301,6 +313,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         if argv_clean and argv_clean[0] == "--":
             argv_clean = argv_clean[1:]
         _print_json(client.call("vault_exec_sudo", {"key_name": args.key, "argv": argv_clean}))
+    elif args.cmd == "sandbox-exec":
+        _print_json(client.call("sandbox_exec", {"command": args.command, "cwd": args.cwd}))
+    elif args.cmd == "net-fetch":
+        _print_json(client.call("net_fetch", {"url": args.url, "method": args.method}))
+    elif args.cmd == "web-search":
+        _print_json(client.call("web_search", {"query": args.query, "max_results": args.max_results}))
     return 0
 
 

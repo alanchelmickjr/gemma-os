@@ -20,6 +20,7 @@ from .gates import StorageBoundaryGate
 from .memory_graph import SalienceMemoryGraph
 from .proprioception import ProprioceptiveSnapshot
 from .salience import SalienceSignals
+from .sandbox import GemmaToolHarness, extract_executive_tool_call
 from .vault import scrub_potential_secrets
 
 _STEWARD_SYSTEM_PROMPT = (
@@ -29,6 +30,18 @@ _STEWARD_SYSTEM_PROMPT = (
     '"user_correction": float, "commitment_loop": float, "rule_touch": float, '
     '"kind": "EPISODE"|"DECISION"|"CORRECTION"|"OPEN_LOOP"|"CONCEPT", '
     '"should_store": bool}. Never scold; steer constructively.'
+)
+
+_EXECUTIVE_TOOLS_PROMPT = (
+    "\n\nBUBBLEWRAP SANDBOX, REPO & LAN/INTERNET TOOLS:\n"
+    "You have an isolated Linux Bubblewrap (`bwrap`) sandbox with SSD `/workspace` & `/tmp` (RW), "
+    "`/home/robot/<repo>` & SSD repos (RO), plus full LAN (`eth0` / `tailscale0` / `127.0.0.1`) & Internet access.\n"
+    "When you need live facts from the computer, repos, LAN, or web, output ONLY ONE tool block and stop:\n"
+    '  <tool_call>{"tool": "sandbox_exec", "args": {"command": "git status -sb", "cwd": "/home/robot/gemma-os"}}</tool_call>\n'
+    '  <tool_call>{"tool": "repo_read", "args": {"path": "/home/robot/gemma-os/README.md", "start_line": 1, "end_line": 80}}</tool_call>\n'
+    '  <tool_call>{"tool": "net_fetch", "args": {"url": "https://example.com", "method": "GET"}}</tool_call>\n'
+    '  <tool_call>{"tool": "web_search", "args": {"query": "topic", "max_results": 4}}</tool_call>\n'
+    "Wait for `<tool_result>` before answering. If no tool is needed, answer directly without `<tool_call>`."
 )
 
 
@@ -110,10 +123,12 @@ class CooperativeCoordinator:
         cfg: GemmaOSConfig,
         graph: SalienceMemoryGraph,
         arbiter: Optional[SingleBusGpuArbiter] = None,
+        tool_harness: Optional[GemmaToolHarness] = None,
     ) -> None:
         self.cfg = cfg
         self.graph = graph
         self.arbiter = arbiter or SingleBusGpuArbiter(cfg)
+        self.tool_harness = tool_harness or GemmaToolHarness(cfg)
 
     def _post_chat_completion(
         self,
@@ -197,8 +212,6 @@ class CooperativeCoordinator:
         if steward_parsed:
             merged["scene_summary"] = str(steward_parsed.get("scene_summary") or heur["scene_summary"])[:240]
             merged["prediction_error"] = float(steward_parsed.get("prediction_error", heur["prediction_error"]))
-            # Deterministic anchors take max() so LLM never suppresses a real fault/correction,
-            # while Invariant I inside compute_initial_salience still clamps unanchored vibes!
             for k in ("consequence", "user_correction", "commitment_loop", "rule_touch"):
                 if heur[k] > 0.0:
                     merged[k] = max(float(heur[k]), float(steward_parsed.get(k, 0.0)))
@@ -239,39 +252,81 @@ class CooperativeCoordinator:
         *,
         attention_frame: Optional[Dict[str, Any]] = None,
         enable_thinking: bool = False,
+        enable_sandbox_tools: Optional[bool] = None,
         max_tokens: int = 1024,
         temperature: float = 0.2,
     ) -> Dict[str, Any]:
-        """PHASE_EXECUTIVE: Executive 26B-A4B consumes pinned AttentionFrame with 100% of GPU bus."""
+        """PHASE_EXECUTIVE: Executive 26B-A4B consumes AttentionFrame + bounded bwrap/LAN/Web tool loop."""
         safe_message = scrub_potential_secrets(user_message)
         frame = attention_frame or self.curate_pre_turn_frame(safe_message)
+        tools_active = self.cfg.sandbox_tools_enabled if enable_sandbox_tools is None else bool(enable_sandbox_tools)
+
         system_context = (
             "You are GemmaOS (26B-A4B Executive ML & Code Architect). "
             "Operate strictly within the cooperative AttentionFrame below. "
             "Comprehend, diagnose, and architect accurately; respect mode and enforced_rules.\n\n"
             f"ATTENTION_FRAME_JSON:\n{json.dumps(frame, indent=2)}"
+            + (_EXECUTIVE_TOOLS_PROMPT if tools_active else "")
         )
-        with self.arbiter.acquire_gpu_phase("PHASE_EXECUTIVE"):
-            resp = self._post_chat_completion(
-                host=self.cfg.executive_host,
-                port=self.cfg.executive_port,
-                messages=[
-                    {"role": "system", "content": system_context},
-                    {"role": "user", "content": safe_message},
-                ],
-                enable_thinking=enable_thinking,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                timeout_sec=self.cfg.http_request_timeout_seconds,
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": system_context},
+            {"role": "user", "content": safe_message},
+        ]
+
+        tool_trace: List[Dict[str, Any]] = []
+        max_steps = self.cfg.sandbox_max_tool_steps if tools_active else 0
+        resp: Dict[str, Any] = {}
+        content_str = ""
+        reasoning_str = ""
+
+        for step_idx in range(max_steps + 1):
+            with self.arbiter.acquire_gpu_phase("PHASE_EXECUTIVE"):
+                resp = self._post_chat_completion(
+                    host=self.cfg.executive_host,
+                    port=self.cfg.executive_port,
+                    messages=messages,
+                    enable_thinking=enable_thinking,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    timeout_sec=self.cfg.http_request_timeout_seconds,
+                )
+            choice_msg = resp["choices"][0]["message"]
+            content_str = str(choice_msg.get("content") or "").strip()
+            reasoning_str = str(choice_msg.get("reasoning_content") or "").strip()
+
+            parsed_call = extract_executive_tool_call(content_str) if (tools_active and step_idx < max_steps) else None
+            if parsed_call is None:
+                break
+
+            # Execute bwrap / repo / LAN / Internet tool OUTSIDE GPU lock so telemetry & Steward never block
+            tool_name = parsed_call["tool"]
+            tool_args = parsed_call["args"]
+            tool_res = self.tool_harness.execute_tool(tool_name, tool_args)
+            tool_trace.append(
+                {
+                    "step": step_idx + 1,
+                    "tool": tool_name,
+                    "args": tool_args,
+                    "ok": bool(tool_res.get("ok")),
+                }
             )
-        choice_msg = resp["choices"][0]["message"]
-        content_str = str(choice_msg.get("content") or "").strip()
-        reasoning_str = str(choice_msg.get("reasoning_content") or "").strip()
+            messages.append({"role": "assistant", "content": content_str})
+            follow_up = (
+                f"<tool_result>\n{json.dumps(tool_res, ensure_ascii=False)}\n</tool_result>\n"
+                + (
+                    "Synthesize your final grounded answer for the operator without calling further tools."
+                    if (step_idx + 1) >= max_steps
+                    else "Use another `<tool_call>` if needed, or provide your final grounded answer."
+                )
+            )
+            messages.append({"role": "user", "content": follow_up})
+
         if not content_str and reasoning_str:
             content_str = f"[Thinking trace reached token budget before final answer]\n{reasoning_str[-800:]}"
         return {
             "frame_id": frame["frame_id"],
             "content": content_str,
             "reasoning_content": reasoning_str,
+            "tool_calls": tool_trace,
             "timings": resp.get("timings", {}),
         }
