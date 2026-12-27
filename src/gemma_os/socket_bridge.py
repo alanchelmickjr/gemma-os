@@ -827,6 +827,7 @@ class BridgeClient:
         if os.path.exists(self.cfg.socket_path):
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             cancel_done = threading.Event()
+            connected_and_sent = False
             try:
                 sock.settimeout(self.cfg.socket_request_timeout_seconds)
                 with _short_unix_socket_addr(self.cfg.socket_path) as conn_addr:
@@ -852,6 +853,7 @@ class BridgeClient:
                 if on_stream_chunk is not None:
                     req_obj["stream"] = True
                 sock.sendall((json.dumps(req_obj) + "\n").encode("utf-8"))
+                connected_and_sent = True
                 with sock.makefile("rb") as rfile:
                     final_resp: Optional[Dict[str, Any]] = None
                     for raw_line in rfile:
@@ -883,7 +885,8 @@ class BridgeClient:
             except (socket.error, OSError):
                 if cancel_event is not None and cancel_event.is_set():
                     raise StreamAbortedByClientError("Cancelled by operator barge-in")
-                if not self.allow_direct_fallback:
+                # Never re-run a request via direct fallback once the live daemon already received it!
+                if connected_and_sent or not self.allow_direct_fallback:
                     raise
             finally:
                 cancel_done.set()

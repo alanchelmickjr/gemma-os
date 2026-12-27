@@ -942,9 +942,11 @@ class AutonomousPulseEngine:
                 """
                 UPDATE autonomous_recurring_loops
                    SET claiming_until_epoch = ?, last_status = 'IN_FLIGHT', updated_at_epoch = ?
-                 WHERE loop_id = ? AND claiming_until_epoch <= ?
+                 WHERE loop_id = ?
+                   AND claiming_until_epoch <= ?
+                   AND (? = 1 OR (enabled = 1 AND next_run_epoch <= ?))
                 """,
-                (claim_lease_until, claim_now, lid, claim_now),
+                (claim_lease_until, claim_now, lid, claim_now, 1 if force else 0, claim_now),
             )
             self.graph._conn.commit()
             if claim_cur.rowcount == 0:
@@ -999,7 +1001,9 @@ class AutonomousPulseEngine:
                     should_abort=should_abort,
                 )
                 content_done = str(turn.get("content") or "").strip()
-                if content_done:
+                if turn.get("aborted_by_client"):
+                    aborted = True
+                elif content_done:
                     # Never discard an already-completed turn if client disconnected right at completion!
                     fired = True
                     status_tag = f"TURN_{turn.get('turn_id', 0)}"

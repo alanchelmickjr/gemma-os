@@ -12,6 +12,7 @@ Implements docs/SANDBOX_AND_NETWORK_SPEC.md:
 """
 
 import errno
+import fcntl
 import html as html_lib
 import ipaddress
 import json
@@ -1036,114 +1037,128 @@ class HerdrOrchestrationBridge:
                 "healed": False,
                 "error": f"Herdr binary not found at {self.herdr_bin}",
             }
+        os.makedirs(self.cfg.tmp_dir, exist_ok=True)
+        heal_lock_path = os.path.join(self.cfg.tmp_dir, "herdr_heal.lock")
+        StorageBoundaryGate(self.cfg).assert_allowed_storage_path(heal_lock_path, purpose="herdr_heal flock")
         with self._heal_lock:
-            self._avail_cache_ts = 0.0
-            sock_p = self.herdr_socket_path
-            alive, err_no, st_before = self._probe_herdr_socket_detail()
-            if alive:
-                rc_chk, _, err_chk = self._run_herdr(["status", "client"], timeout_sec=3.0)
-                if rc_chk == 0:
-                    return {
-                        "ok": True,
-                        "healed": False,
-                        "already_healthy": True,
-                        "socket": sock_p,
-                        "status": self.get_status(),
-                    }
-                return {
-                    "ok": False,
-                    "healed": False,
-                    "already_healthy": False,
-                    "socket": sock_p,
-                    "error": (
-                        f"Herdr socket {sock_p} accepted connection but `status client` returned rc={rc_chk} "
-                        f"({err_chk[:160]}); refusing to spawn a duplicate `herdr server` over a live listener."
-                    ),
-                }
-            if err_no is None:
-                # socket.timeout on Python 3.8 has err.errno == None -> server listen queue is busy, NOT dead!
-                return {
-                    "ok": False,
-                    "healed": False,
-                    "socket": sock_p,
-                    "error": f"Timed out connecting to {sock_p}; refusing to spawn a duplicate `herdr server` over a busy listener.",
-                }
-            if err_no in (errno.EACCES, errno.EPERM):
-                return {
-                    "ok": False,
-                    "healed": False,
-                    "socket": sock_p,
-                    "error": f"Permission error (errno={err_no}) probing {sock_p}; refusing to unlink potentially live socket.",
-                }
-            if err_no == errno.ENOTSOCK and st_before is not None:
-                return {
-                    "ok": False,
-                    "healed": False,
-                    "socket": sock_p,
-                    "error": f"{sock_p} exists as a non-socket file; refusing automatic deletion.",
-                }
-            if err_no not in (errno.ENOENT, errno.ECONNREFUSED):
-                return {
-                    "ok": False,
-                    "healed": False,
-                    "socket": sock_p,
-                    "error": f"Unexpected socket state (errno={err_no}) on {sock_p}; refusing unsafe server respawn.",
-                }
-            if st_before is not None and stat.S_ISSOCK(st_before.st_mode) and err_no == errno.ECONNREFUSED:
-                try:
-                    st_now = os.lstat(sock_p)
-                    if (
-                        stat.S_ISSOCK(st_now.st_mode)
-                        and (st_now.st_dev, st_now.st_ino) == (st_before.st_dev, st_before.st_ino)
-                    ):
-                        os.unlink(sock_p)
-                except OSError:
-                    pass
-
-            os.makedirs(self.cfg.log_dir, exist_ok=True)
-            heal_log = os.path.join(self.cfg.log_dir, "herdr_heal.log")
-            StorageBoundaryGate(self.cfg).assert_allowed_storage_path(heal_log, purpose="write herdr_heal.log")
-            env = self._build_clean_herdr_env()
-            log_fh = open(heal_log, "ab")
+            lock_fd = os.open(heal_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             try:
-                proc = subprocess.Popen(
-                    [self.herdr_bin, "server"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT,
-                    cwd=self.host_home_dir if os.path.isdir(self.host_home_dir) else None,
-                    env=env,
-                    start_new_session=True,
-                    close_fds=True,
-                )
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                return self._heal_server_locked(timeout_sec=timeout_sec)
             finally:
-                log_fh.close()
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
 
-            deadline = time.monotonic() + max(1.0, min(15.0, float(timeout_sec)))
-            recovered = False
-            while time.monotonic() < deadline:
-                self._avail_cache_ts = 0.0
-                if self.is_available():
-                    recovered = True
-                    break
-                if proc.poll() is not None:
-                    break
-                time.sleep(0.15)
-
-            append_sandbox_audit_log(
-                self.cfg,
-                f"herdr_heal spawned_pid={proc.pid} recovered={recovered} log={heal_log}",
-            )
+    def _heal_server_locked(self, *, timeout_sec: float = 6.0) -> Dict[str, Any]:
+        sock_p = self.herdr_socket_path
+        self._avail_cache_ts = 0.0
+        alive, err_no, st_before = self._probe_herdr_socket_detail()
+        if alive:
+            rc_chk, _, err_chk = self._run_herdr(["status", "client"], timeout_sec=3.0)
+            if rc_chk == 0:
+                return {
+                    "ok": True,
+                    "healed": False,
+                    "already_healthy": True,
+                    "socket": sock_p,
+                    "status": self.get_status(),
+                }
             return {
-                "ok": recovered,
-                "healed": recovered,
+                "ok": False,
+                "healed": False,
                 "already_healthy": False,
-                "spawned_pid": proc.pid,
                 "socket": sock_p,
-                "heal_log": heal_log,
-                "status": self.get_status() if recovered else None,
-                "error": "" if recovered else f"Herdr server did not bind {sock_p} within {timeout_sec:.1f}s (check {heal_log})",
+                "error": (
+                    f"Herdr socket {sock_p} accepted connection but `status client` returned rc={rc_chk} "
+                    f"({err_chk[:160]}); refusing to spawn a duplicate `herdr server` over a live listener."
+                ),
             }
+        if err_no is None:
+            # socket.timeout on Python 3.8 has err.errno == None -> server listen queue is busy, NOT dead!
+            return {
+                "ok": False,
+                "healed": False,
+                "socket": sock_p,
+                "error": f"Timed out connecting to {sock_p}; refusing to spawn a duplicate `herdr server` over a busy listener.",
+            }
+        if err_no in (errno.EACCES, errno.EPERM):
+            return {
+                "ok": False,
+                "healed": False,
+                "socket": sock_p,
+                "error": f"Permission error (errno={err_no}) probing {sock_p}; refusing to unlink potentially live socket.",
+            }
+        if err_no == errno.ENOTSOCK and st_before is not None:
+            return {
+                "ok": False,
+                "healed": False,
+                "socket": sock_p,
+                "error": f"{sock_p} exists as a non-socket file; refusing automatic deletion.",
+            }
+        if err_no not in (errno.ENOENT, errno.ECONNREFUSED):
+            return {
+                "ok": False,
+                "healed": False,
+                "socket": sock_p,
+                "error": f"Unexpected socket state (errno={err_no}) on {sock_p}; refusing unsafe server respawn.",
+            }
+        if st_before is not None and stat.S_ISSOCK(st_before.st_mode) and err_no == errno.ECONNREFUSED:
+            try:
+                st_now = os.lstat(sock_p)
+                if (
+                    stat.S_ISSOCK(st_now.st_mode)
+                    and (st_now.st_dev, st_now.st_ino) == (st_before.st_dev, st_before.st_ino)
+                ):
+                    os.unlink(sock_p)
+            except OSError:
+                pass
+
+        os.makedirs(self.cfg.log_dir, exist_ok=True)
+        heal_log = os.path.join(self.cfg.log_dir, "herdr_heal.log")
+        StorageBoundaryGate(self.cfg).assert_allowed_storage_path(heal_log, purpose="write herdr_heal.log")
+        env = self._build_clean_herdr_env()
+        log_fh = open(heal_log, "ab")
+        try:
+            proc = subprocess.Popen(
+                [self.herdr_bin, "server"],
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                cwd=self.host_home_dir if os.path.isdir(self.host_home_dir) else None,
+                env=env,
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            log_fh.close()
+
+        deadline = time.monotonic() + max(1.0, min(15.0, float(timeout_sec)))
+        recovered = False
+        while time.monotonic() < deadline:
+            self._avail_cache_ts = 0.0
+            if self.is_available():
+                recovered = True
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.15)
+
+        append_sandbox_audit_log(
+            self.cfg,
+            f"herdr_heal spawned_pid={proc.pid} recovered={recovered} log={heal_log}",
+        )
+        return {
+            "ok": recovered,
+            "healed": recovered,
+            "already_healthy": False,
+            "spawned_pid": proc.pid,
+            "socket": sock_p,
+            "heal_log": heal_log,
+            "status": self.get_status() if recovered else None,
+            "error": "" if recovered else f"Herdr server did not bind {sock_p} within {timeout_sec:.1f}s (check {heal_log})",
+        }
 
     @property
     def pulse_control_path(self) -> str:
@@ -1211,10 +1226,13 @@ class HerdrOrchestrationBridge:
 
     @staticmethod
     def _allowed_label_set(perms: Dict[str, Any]) -> set:
+        if "allowed_tab_labels" not in perms:
+            return {"agy", "codex", "claude"}
         raw_list = perms.get("allowed_tab_labels")
         if isinstance(raw_list, list):
             return {str(x).strip().lower() for x in raw_list if str(x).strip()}
-        return {"agy", "codex", "claude"}
+        # Fail-closed if hand-edited to a malformed non-list (e.g. string or null)
+        return set()
 
     def get_status(self) -> Dict[str, Any]:
         """Lists live Herdr workspaces, tabs/panes, and recognized coding agents with fail-closed tab isolation."""

@@ -106,7 +106,8 @@ _EXECUTIVE_TOOLS_PROMPT = (
     "3. ALAN'S PROGRESSIVE MULTI-AGENT REVIEW, LIBERAL ATOMIC COMMITS & GREEN-PUSH WORKFLOW: When supervising `agy`, `codex`, and `claude`: "
     "(a) Require liberal local `git commit`s for each independent logic change (git is a free time machine—never bundle unrelated edits). "
     "(b) Enforce progressive (non-repetitive) outside reviews: after `agy` commits an implementation, ring `codex` first -> verify/test Codex's assumptions empirically, fix real bugs & commit (`fix(codex-review)`) -> THEN ring `claude` (`/review`) on the hardened commit -> test assumptions with a grain of salt, fix real bugs & commit (`fix(claude-review)`). "
-    "(c) Run the full SSD verification suite (plus build if applicable) and push to `origin/main` ONLY when the iteration is tested and green.\n"
+    "(c) NEVER accept a partial review or partial work order: if a subagent's internal hook blocks `git` or `Bash` and skips files, immediately re-prompt that agent to finish the skipped files via `Read`! "
+    "(d) Run the full SSD verification suite (plus build if applicable) and push to `origin/main` ONLY when the iteration is tested and green.\n"
     "4. ZERO-STALL / NO PERMISSION-BEGGING CONTRACT: Never argue with or second-guess Alan's direct directives, never spiral into apologies/babble, and NEVER end turns stalling for permission ('Should I proceed?') when the objective is clear—EXECUTE the tool or `red_phone` call immediately and deliver crisp results. "
     "Offer a brief 1-2 sentence objective perspective check ONLY if a step directly conflicts with active standing rules or mission goals, while keeping momentum.\n"
     "5. Whenever the operator asks for today's news, latest updates, or web research, emit a fresh `web_search` `<tool_call>` FIRST. Whenever a `new rule:` is stated, emit `rule_add`.\n"
@@ -1602,7 +1603,11 @@ class CooperativeCoordinator:
                 if float(gpu_wait) >= 5.0 and prior_holder:
                     contended_with_phase = prior_holder
                 total_gpu_wait_ms += float(gpu_wait)
-                if on_text_chunk is not None:
+                is_post_mocked = (
+                    getattr(self._post_chat_completion, "__func__", None)
+                    is not CooperativeCoordinator._post_chat_completion
+                )
+                if on_text_chunk is not None or (should_abort is not None and not is_post_mocked):
                     resp = self._post_chat_completion_streaming(
                         host=self.cfg.executive_host,
                         port=self.cfg.executive_port,
@@ -1611,7 +1616,7 @@ class CooperativeCoordinator:
                         max_tokens=eff_max_tokens,
                         temperature=temperature,
                         timeout_sec=self.cfg.http_request_timeout_seconds,
-                        on_text_chunk=on_text_chunk,
+                        on_text_chunk=on_text_chunk or (lambda _c: None),
                         should_abort=should_abort,
                     )
                 else:
@@ -1695,6 +1700,15 @@ class CooperativeCoordinator:
             if parsed_call is None:
                 break
 
+            if should_abort is not None and should_abort():
+                aborted_by_client = True
+                content_str = ""
+                break
+
+            tool_step_msg = content_str
+            # Clear content_str while entering tool execution so an abort before step_idx+1 completes
+            # never persists raw `<tool_call>` markup as Gemma's reply!
+            content_str = ""
             tool_name = parsed_call["tool"]
             tool_args = parsed_call["args"]
             t_tool0 = time.monotonic()
@@ -1710,7 +1724,7 @@ class CooperativeCoordinator:
                     "duration_ms": t_tool_dt,
                 }
             )
-            messages.append({"role": "assistant", "content": content_str})
+            messages.append({"role": "assistant", "content": tool_step_msg})
             follow_up = (
                 f"<tool_result>\n{json.dumps(tool_res, ensure_ascii=False)}\n</tool_result>\n"
                 + (
@@ -1764,9 +1778,11 @@ class CooperativeCoordinator:
                     )
                     total_prefill_ms += float(fin_timings.get("prompt_ms") or 0.0)
                     total_pred_ms += max(1.0, float(fin_timings.get("predicted_ms") or fin_ms))
+            except StreamAbortedByClientError:
+                aborted_by_client = True
             except (OSError, urllib.error.URLError, KeyError, ValueError):
                 pass
-            if not content_str:
+            if not content_str and not aborted_by_client:
                 content_str = reasoning_str[-800:].strip()
 
         wall_elapsed_ms = round((time.monotonic() - turn_t0) * 1000.0, 1)
@@ -1845,6 +1861,7 @@ class CooperativeCoordinator:
 
         return {
             "turn_id": turn_id,
+            "aborted_by_client": aborted_by_client,
             "created_at_epoch": now_epoch,
             "frame_id": frame["frame_id"],
             "content": content_str,

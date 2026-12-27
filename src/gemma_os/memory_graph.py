@@ -417,7 +417,8 @@ class SalienceMemoryGraph:
                 "Alan's Engineering Workflow: (1) Commit locally & liberally for EACH independent logic change (git commits are a free time machine). "
                 "(2) Run progressive outside reviews: ask `codex` first -> empirically test assumptions, fix real issues & commit (`fix(codex-review)`) -> "
                 "then run `claude` (`/review`) against the already-fixed commit -> test assumptions, fix real issues & commit (`fix(claude-review)`). "
-                "(3) Run full SSD test suite (and build when applicable) and `git push origin main` ONLY when the iteration is tested and green.",
+                "(3) Never accept partial subagent/review output—if an agent's hook blocks `git`/`Bash`, redirect it to finish skipped files via `Read`. "
+                "(4) Run full SSD test suite (and build when applicable) and `git push origin main` ONLY when the iteration is tested and green.",
             ),
         )
         ensured: List[str] = []
