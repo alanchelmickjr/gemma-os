@@ -556,7 +556,7 @@
     border-color: rgba(46, 229, 168, 0.68);
     box-shadow: inset 0 0 12px rgba(46, 229, 168, 0.08);
   }
-  /* 4th Color: Gemma-Prime -> Antigravity / app-o-matic — Aetheric Amethyst Violet */
+  /* 4th Color: Gemma-Prime -> Herdr Agents (agy / codex / claude) — Aetheric Amethyst Violet */
   .msg-card.gemma-to-agy {
     align-self: flex-start;
     background: linear-gradient(155deg, rgba(36, 16, 54, 0.95), rgba(19, 9, 31, 0.97));
@@ -1648,13 +1648,13 @@
           </div>
         </div>
 
-        <!-- TAB -0.5: RUST GEMMA-PULSE AUTONOMY SWITCHBOARD & RESUME/MAIL SIEVE -->
+        <!-- TAB -0.5: RUST GEMMA-PULSE AUTONOMY SWITCHBOARD, STANDING RECURRING LOOPS & RESUME/MAIL SIEVE -->
         <div class="tab-pane" id="panePulse">
           <div class="probe-bar" style="flex-wrap:wrap;">
             <button class="brass-btn ghost" id="btnDeckPulseArm" onclick="triggerPulseAction('toggle_arm')">&#9889; PULSE: DISARMED</button>
-            <button class="brass-btn ghost active" id="btnPulseAgy" onclick="triggerPulseAction('toggle_agy')" title="Permit or block Gemma/Pulse access to Herdr 'agent 0' (AGY)">AGY: ON</button>
-            <button class="brass-btn ghost active" id="btnPulseAppOMatic" onclick="triggerPulseAction('toggle_app_o_matic')" title="Permit or block Gemma/Pulse access to Herdr 'app-o-matic' Codex Gmail/Drive bridge">APP-O-MATIC: ON</button>
-            <button class="brass-btn ghost" onclick="triggerPulseAction('poll_mail')" title="Request read-only Gmail resume/inbox delta sync via app-o-matic">SYNC MAIL</button>
+            <button class="brass-btn ghost active" id="btnPulseAgy" onclick="triggerPulseAction('toggle_agy')" title="Permit or block Gemma/Pulse access to Herdr 'agy' tab">AGY: ON</button>
+            <button class="brass-btn ghost active" id="btnPulseCodex" onclick="triggerPulseAction('toggle_codex')" title="Permit or block Gemma/Pulse access to Herdr 'codex' tab (code review &amp; hourly Gmail/Drive loops)">CODEX: ON</button>
+            <button class="brass-btn ghost active" id="btnPulseClaude" onclick="triggerPulseAction('toggle_claude')" title="Permit or block Gemma/Pulse access to Herdr 'claude' tab">CLAUDE: ON</button>
           </div>
           <div class="mini-stats-strip">
             <div class="mini-stat"><div class="v cyan" id="pulseStatPhase">DISARMED</div><div class="l">Rust Core</div></div>
@@ -2261,7 +2261,8 @@
     const cnt = pulse.counts || {};
     const armed = Boolean(ctrl.armed);
     const agyOn = ctrl.agy_enabled !== false;
-    const appOn = ctrl.app_o_matic_enabled !== false;
+    const codexOn = (ctrl.codex_enabled !== undefined) ? (ctrl.codex_enabled !== false) : (ctrl.app_o_matic_enabled !== false);
+    const claudeOn = ctrl.claude_enabled !== false;
     const phase = String(rd.phase || (armed ? "IDLE_WATCHING" : "DISARMED"));
 
     ["btnPulseArm", "btnDeckPulseArm"].forEach(id => {
@@ -2275,13 +2276,18 @@
       bAgy.textContent = `AGY: ${agyOn ? "ON" : "OFF"}`;
       bAgy.className = agyOn ? "brass-btn ghost active" : "brass-btn danger-active";
     }
-    const bApp = document.getElementById("btnPulseAppOMatic");
-    if (bApp) {
-      bApp.textContent = `APP-O-MATIC: ${appOn ? "ON" : "OFF"}`;
-      bApp.className = appOn ? "brass-btn ghost active" : "brass-btn danger-active";
+    const bCodex = document.getElementById("btnPulseCodex");
+    if (bCodex) {
+      bCodex.textContent = `CODEX: ${codexOn ? "ON" : "OFF"}`;
+      bCodex.className = codexOn ? "brass-btn ghost active" : "brass-btn danger-active";
+    }
+    const bClaude = document.getElementById("btnPulseClaude");
+    if (bClaude) {
+      bClaude.textContent = `CLAUDE: ${claudeOn ? "ON" : "OFF"}`;
+      bClaude.className = claudeOn ? "brass-btn ghost active" : "brass-btn danger-active";
     }
     const stPhase = document.getElementById("pulseStatPhase");
-    if (stPhase) stPhase.textContent = phase.replace("P0_YIELDING_TO_OPERATOR", "P0 YIELD").replace("IDLE_WATCHING", "WATCHING");
+    if (stPhase) stPhase.textContent = phase.replace("P0_YIELDING_TO_OPERATOR", "P0 YIELD").replace("IDLE_WATCHING", "WATCHING").replace("RECURRING_LOOPS_CHECK", "LOOP SYNC");
     const stQ = document.getElementById("pulseStatQueue");
     if (stQ) stQ.textContent = `${cnt.NEW || 0} / ${cnt.TRIAGED || 0}`;
     const stS = document.getElementById("pulseStatShortlist");
@@ -2293,6 +2299,27 @@
     const box = document.getElementById("pulseBoardList");
     if (!box || !Array.isArray(pulse.items)) return;
     let html = "";
+    const rLoops = pulse.recurring_loops || [];
+    for (const lp of rLoops) {
+      const en = Boolean(lp.enabled);
+      const ivMin = Math.max(1, Math.round(Number(lp.interval_sec || 3600) / 60));
+      const ivLabel = ivMin >= 60 && (ivMin % 60 === 0) ? `every ${ivMin / 60}h` : `every ${ivMin}m`;
+      const dueStr = (!armed)
+        ? "awaiting ARM"
+        : (en ? (lp.due_in_sec > 0 ? `due in ${Math.ceil(lp.due_in_sec / 60)}m` : "due next tick") : "paused");
+      html += `
+        <div class="mem-item ${en ? 'locked' : ''}">
+          <div class="mem-meta">
+            <span><strong>&#8635; ${escHtml(lp.title)}</strong> <code>${escHtml(lp.target_agent)}</code> &bull; <span class="badge cyan">${escHtml(ivLabel)}</span> <span class="badge">${escHtml(dueStr)}</span></span>
+            <span style="display:inline-flex;gap:4px;">
+              <button class="fold-btn" onclick="triggerPulseLoop('run_loop','${escHtml(lp.loop_id)}')" title="Run recurring loop immediately">&#9654; RUN</button>
+              <button class="fold-btn" onclick="triggerPulseLoop('toggle_loop','${escHtml(lp.loop_id)}')">${en ? "ON" : "OFF"}</button>
+            </span>
+          </div>
+          <div style="font-size:10.2px;color:var(--muted);">${escHtml(lp.loop_id)} &bull; runs=${Number(lp.run_count || 0)} &bull; status=${escHtml(lp.last_status || "IDLE")}</div>
+        </div>
+      `;
+    }
     for (const d of drafts) {
       html += `
         <div class="mem-item vault-ptr">
@@ -2326,7 +2353,7 @@
       `;
     }
     if (!html) {
-      html = `<div style="color:var(--muted);padding:6px;">No intake items yet — drop resumes/emails into <code>${escHtml(pulse.inbox_dir || "data/intake/inbox")}</code> or click <strong>SYNC MAIL</strong> when armed.</div>`;
+      html = `<div style="color:var(--muted);padding:6px;">No intake items yet — drop resumes/emails into <code>${escHtml(pulse.inbox_dir || "data/intake/inbox")}</code> or arm <code>gemma-pulse</code> so Gemma-Prime's hourly <code>codex</code> mail loop runs automatically.</div>`;
     }
     box.innerHTML = html;
   }
@@ -2339,12 +2366,13 @@
     } catch (_e) {}
   }
 
-  async function triggerPulseAction(action) {
+  async function triggerPulseAction(action, extra) {
     try {
+      const bodyObj = Object.assign({ action }, extra || {});
       const resp = await fetch("/api/pulse", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action })
+        body: JSON.stringify(bodyObj)
       });
       const data = await resp.json();
       if (data.ok && data.result && data.result.pulse) {
@@ -2354,6 +2382,10 @@
       }
       refreshTelemetry();
     } catch (_e) {}
+  }
+
+  function triggerPulseLoop(action, loop_id) {
+    return triggerPulseAction(action, { loop_id });
   }
 
   async function submitPulseIntake() {

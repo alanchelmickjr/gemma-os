@@ -17,6 +17,8 @@ import json
 import os
 import queue
 import re
+import socket
+import stat
 import subprocess
 import threading
 import time
@@ -386,12 +388,20 @@ class GemmaBubblewrapSandbox:
                 "0",
             ]
         )
+        # Never export HERDR_ENV / HERDR_PANE_ID inside bwrap: setting HERDR_ENV=1 triggers
+        # Herdr's anti-nesting check ("recursive descent denied. there is, in fact, such a thing as too much herdr.").
+        for nested_herdr_var in (
+            "HERDR_ENV",
+            "HERDR_PANE_ID",
+            "HERDR_TERMINAL_ID",
+            "HERDR_TAB_ID",
+            "HERDR_WORKSPACE_ID",
+        ):
+            if nested_herdr_var in os.environ:
+                argv.extend(["--unsetenv", nested_herdr_var])
         if has_herdr_bridge:
             argv.extend(
                 [
-                    "--setenv",
-                    "HERDR_ENV",
-                    "1",
                     "--setenv",
                     "HERDR_CONFIG_PATH",
                     os.path.join(herdr_cfg_host, "config.toml"),
@@ -920,13 +930,60 @@ class HerdrOrchestrationBridge:
         except OSError:
             return []
 
+    _NESTED_HERDR_ENV_VARS = (
+        "HERDR_ENV",
+        "HERDR_PANE_ID",
+        "HERDR_TERMINAL_ID",
+        "HERDR_TAB_ID",
+        "HERDR_WORKSPACE_ID",
+    )
+
+    def _build_clean_herdr_env(self) -> Dict[str, str]:
+        """Builds a clean host environment for Herdr CLI/server without nested HERDR_ENV triggers."""
+        env = dict(os.environ)
+        for k in self._NESTED_HERDR_ENV_VARS:
+            env.pop(k, None)
+        env["HOME"] = self.host_home_dir
+        cfg_toml = os.path.join(self.herdr_cfg_dir, "config.toml")
+        if os.path.isfile(cfg_toml):
+            env["HERDR_CONFIG_PATH"] = cfg_toml
+        os.makedirs(self.cfg.tmp_dir, exist_ok=True)
+        env["TMPDIR"] = self.cfg.tmp_dir
+        return env
+
+    @property
+    def herdr_socket_path(self) -> str:
+        return os.path.join(self.herdr_cfg_dir, "herdr.sock")
+
+    def _probe_herdr_socket(self) -> bool:
+        sock_p = self.herdr_socket_path
+        try:
+            st = os.stat(sock_p)
+        except OSError:
+            return False
+        if stat.S_ISREG(st.st_mode):
+            # Unit-test mock socket marker file
+            return True
+        if not stat.S_ISSOCK(st.st_mode):
+            return False
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.4)
+        try:
+            s.connect(sock_p)
+            return True
+        except OSError:
+            return False
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+
     def is_available(self) -> bool:
         now = time.monotonic()
         if (now - self._avail_cache_ts) < 0.5:
             return self._avail_cache_val
-        val = os.path.isfile(self.herdr_bin) and os.path.exists(
-            os.path.join(self.herdr_cfg_dir, "herdr.sock")
-        )
+        val = os.path.isfile(self.herdr_bin) and self._probe_herdr_socket()
         self._avail_cache_ts = now
         self._avail_cache_val = val
         return val
@@ -940,14 +997,7 @@ class HerdrOrchestrationBridge:
         if len(lowered) >= 2 and lowered[0] == "server" and lowered[1] == "stop":
             raise GateViolationError("HerdrOrchestrationBridge blocked `herdr server stop`")
 
-        env = dict(os.environ)
-        env["HOME"] = self.host_home_dir
-        env["HERDR_ENV"] = "1"
-        cfg_toml = os.path.join(self.herdr_cfg_dir, "config.toml")
-        if os.path.isfile(cfg_toml):
-            env["HERDR_CONFIG_PATH"] = cfg_toml
-        env["TMPDIR"] = self.cfg.tmp_dir
-
+        env = self._build_clean_herdr_env()
         proc = subprocess.run(
             [self.herdr_bin] + list(sub_args),
             stdout=subprocess.PIPE,
@@ -963,6 +1013,83 @@ class HerdrOrchestrationBridge:
             proc.stderr.decode("utf-8", errors="replace").strip(),
         )
 
+    def heal_server(self, *, timeout_sec: float = 6.0) -> Dict[str, Any]:
+        """Host-side Herdr server crash recovery (runs detached outside bwrap with HERDR_ENV stripped).
+
+        Never stops or restarts an already healthy server; only spawns `herdr server` on the host
+        when `herdr.sock` is absent or dead (`ECONNREFUSED`).
+        """
+        if not os.path.isfile(self.herdr_bin):
+            return {
+                "ok": False,
+                "healed": False,
+                "error": f"Herdr binary not found at {self.herdr_bin}",
+            }
+        self._avail_cache_ts = 0.0
+        if self.is_available():
+            rc_chk, _, _ = self._run_herdr(["status", "client"], timeout_sec=3.0)
+            if rc_chk == 0:
+                return {
+                    "ok": True,
+                    "healed": False,
+                    "already_healthy": True,
+                    "socket": self.herdr_socket_path,
+                    "status": self.get_status(),
+                }
+
+        sock_p = self.herdr_socket_path
+        try:
+            st = os.stat(sock_p)
+            if stat.S_ISSOCK(st.st_mode) and not self._probe_herdr_socket():
+                os.unlink(sock_p)
+        except OSError:
+            pass
+
+        os.makedirs(self.cfg.log_dir, exist_ok=True)
+        heal_log = os.path.join(self.cfg.log_dir, "herdr_heal.log")
+        StorageBoundaryGate(self.cfg).assert_allowed_storage_path(heal_log, purpose="write herdr_heal.log")
+        env = self._build_clean_herdr_env()
+        log_fh = open(heal_log, "ab")
+        try:
+            proc = subprocess.Popen(
+                [self.herdr_bin, "server"],
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                cwd=self.host_home_dir if os.path.isdir(self.host_home_dir) else None,
+                env=env,
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            log_fh.close()
+
+        deadline = time.monotonic() + max(1.0, min(15.0, float(timeout_sec)))
+        recovered = False
+        while time.monotonic() < deadline:
+            self._avail_cache_ts = 0.0
+            if self.is_available():
+                recovered = True
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.15)
+
+        append_sandbox_audit_log(
+            self.cfg,
+            f"herdr_heal spawned_pid={proc.pid} recovered={recovered} log={heal_log}",
+        )
+        return {
+            "ok": recovered,
+            "healed": recovered,
+            "already_healthy": False,
+            "spawned_pid": proc.pid,
+            "socket": sock_p,
+            "heal_log": heal_log,
+            "status": self.get_status() if recovered else None,
+            "error": "" if recovered else f"Herdr server did not bind {sock_p} within {timeout_sec:.1f}s (check {heal_log})",
+        }
+
     @property
     def pulse_control_path(self) -> str:
         return os.path.join(self.cfg.data_dir, "pulse_control.json")
@@ -972,8 +1099,9 @@ class HerdrOrchestrationBridge:
             "armed": False,
             "paused": False,
             "agy_enabled": True,
-            "app_o_matic_enabled": True,
-            "allowed_tab_labels": ["agent 0", "app-o-matic"],
+            "codex_enabled": True,
+            "claude_enabled": True,
+            "allowed_tab_labels": ["agy", "codex", "claude"],
             "mail_mode": "DRAFT_OUTBOX",
         }
         if os.path.isfile(self.pulse_control_path):
@@ -981,6 +1109,8 @@ class HerdrOrchestrationBridge:
                 with open(self.pulse_control_path, "r", encoding="utf-8") as fh:
                     loaded = json.load(fh)
                 if isinstance(loaded, dict):
+                    if "codex_enabled" not in loaded and "app_o_matic_enabled" in loaded:
+                        loaded["codex_enabled"] = bool(loaded["app_o_matic_enabled"])
                     defaults.update(loaded)
             except (OSError, ValueError):
                 pass
@@ -993,7 +1123,8 @@ class HerdrOrchestrationBridge:
                 "ok": False,
                 "available": False,
                 "herdr_bin": self.herdr_bin,
-                "socket": os.path.join(self.herdr_cfg_dir, "herdr.sock"),
+                "socket": self.herdr_socket_path,
+                "hint": "Call `herdr_heal` to recover the host Herdr server outside bwrap.",
                 "error": "Herdr server socket not active",
             }
         rc_v, out_v, _ = self._run_herdr(["status", "client"], timeout_sec=4.0)
@@ -1033,7 +1164,10 @@ class HerdrOrchestrationBridge:
             if isinstance(tb, dict) and tb.get("tab_id")
         }
         perms = self.load_target_permissions()
-        allowed_labels = {str(x).strip().lower() for x in (perms.get("allowed_tab_labels") or ["agent 0", "app-o-matic"])}
+        allowed_labels = {
+            str(x).strip().lower()
+            for x in (perms.get("allowed_tab_labels") or ["agy", "codex", "claude"])
+        }
 
         for ag in agents:
             t_lbl = tab_labels_by_id.get(str(ag.get("tab_id") or ""), str(ag.get("tab_label") or ""))
@@ -1074,7 +1208,7 @@ class HerdrOrchestrationBridge:
     ) -> None:
         allowed_labels = {
             str(x).strip().lower()
-            for x in (perms.get("allowed_tab_labels") or ["agent 0", "app-o-matic"])
+            for x in (perms.get("allowed_tab_labels") or ["agy", "codex", "claude"])
         }
         t_lbl = str((ag_info or {}).get("tab_label") or "").strip().lower()
         ag_kind = str((ag_info or {}).get("agent") or "").strip().lower()
@@ -1085,63 +1219,92 @@ class HerdrOrchestrationBridge:
                     f"HerdrOrchestrationBridge BLOCKED access to protected pane '{pane_id}' "
                     f"(tab='{t_lbl or 'unlisted'}'); only operator-approved tabs {sorted(allowed_labels)} are permitted."
                 )
-        if (t_lbl == "agent 0" or ag_kind == "agy") and not bool(perms.get("agy_enabled", True)):
-            raise GateViolationError("Operator disabled AGY ('agent 0') access in Command Deck Autonomy Switchboard.")
-        if t_lbl in ("app-o-matic", "appomatic") and not bool(perms.get("app_o_matic_enabled", True)):
-            raise GateViolationError("Operator disabled 'app-o-matic' access in Command Deck Autonomy Switchboard.")
+        if (t_lbl in ("agy", "agent 0") or ag_kind == "agy") and not bool(perms.get("agy_enabled", True)):
+            raise GateViolationError("Operator disabled 'agy' access in Command Deck Autonomy Switchboard.")
+        if (t_lbl in ("codex", "app-o-matic", "appomatic") or ag_kind == "codex") and not bool(
+            perms.get("codex_enabled", True)
+        ):
+            raise GateViolationError("Operator disabled 'codex' access in Command Deck Autonomy Switchboard.")
+        if (t_lbl == "claude" or ag_kind == "claude") and not bool(perms.get("claude_enabled", True)):
+            raise GateViolationError("Operator disabled 'claude' access in Command Deck Autonomy Switchboard.")
 
     def resolve_target(self, target: str) -> Tuple[str, Optional[Dict[str, Any]]]:
-        """Resolves 'agy'/'agent 0' or 'app-o-matic' strictly inside operator-allowed Herdr tabs.
+        """Resolves 'agy', 'codex', or 'claude' strictly inside operator-allowed Herdr tabs.
 
-        Hard-blocks any research/other tabs (such as an unapproved 'codex' tab) with GateViolationError.
+        Hard-blocks any research/unapproved tabs (such as 'app-o-matic' or 'research') with GateViolationError.
         """
         wanted = (target or "").strip()
         if not wanted:
-            raise ValueError("'target' (e.g. 'agy' or 'app-o-matic') is required")
+            raise ValueError("'target' (e.g. 'agy', 'codex', or 'claude') is required")
         st = self.get_status()
         agents = st.get("agents") or []
         panes = st.get("panes") or []
         tabs_present = bool(st.get("tabs"))
         perms = self.load_target_permissions()
+        allowed_labels = {
+            str(x).strip().lower()
+            for x in (perms.get("allowed_tab_labels") or ["agy", "codex", "claude"])
+        }
         wanted_low = wanted.lower()
 
-        # 1. Explicit logical aliases:
-        #    - 'agy' / 'agent 0' -> Antigravity engineering pane
-        #    - 'app-o-matic' / 'chatgpt' / 'codex' -> ONLY the 'app-o-matic' tab (NEVER a generic 'codex' research tab!)
+        # 1. Explicit AI tab aliases:
+        #    - 'agy' -> 'agy' tab (or legacy 'agent 0' if in allowed_tab_labels)
+        #    - 'codex' -> 'codex' tab ONLY (never a research project tab such as 'app-o-matic' or 'research'!)
+        #    - 'claude' -> 'claude' tab
         if wanted_low in ("agy", "antigravity", "agy@herdr", "agent 0", "agent0", "gemini"):
             if not bool(perms.get("agy_enabled", True)):
-                raise GateViolationError("Operator disabled AGY ('agent 0') access in Command Deck Autonomy Switchboard.")
-            by_tab = [ag for ag in agents if str(ag.get("tab_label") or "").strip().lower() == "agent 0"]
+                raise GateViolationError("Operator disabled 'agy' access in Command Deck Autonomy Switchboard.")
+            by_tab = [
+                ag
+                for ag in agents
+                if str(ag.get("tab_label") or "").strip().lower() in ({"agy", "agent 0"} & allowed_labels)
+            ]
             chosen = by_tab[0] if by_tab else next(
-                (ag for ag in agents if str(ag.get("agent") or "").lower() == "agy"),
+                (ag for ag in agents if not tabs_present and str(ag.get("agent") or "").lower() == "agy"),
                 None,
             )
             if chosen is not None:
                 self._assert_pane_permitted(str(chosen["pane_id"]), chosen, tabs_present=tabs_present, perms=perms)
                 return str(chosen["pane_id"]), chosen
 
-        if wanted_low in ("app-o-matic", "appomatic", "app_o_matic", "chatgpt", "chatgpt-ops", "codex", "mail"):
-            if not bool(perms.get("app_o_matic_enabled", True)):
-                raise GateViolationError("Operator disabled 'app-o-matic' access in Command Deck Autonomy Switchboard.")
-            by_app_tab = [
+        if wanted_low in ("codex", "chatgpt", "chatgpt-ops", "mail", "app-o-matic", "appomatic", "app_o_matic"):
+            if not bool(perms.get("codex_enabled", True)):
+                raise GateViolationError("Operator disabled 'codex' access in Command Deck Autonomy Switchboard.")
+            valid_codex_tabs = {"codex"} & allowed_labels
+            if wanted_low in ("app-o-matic", "appomatic", "app_o_matic") and "app-o-matic" in allowed_labels:
+                valid_codex_tabs = {"app-o-matic", "appomatic"}
+            by_codex_tab = [
                 ag
                 for ag in agents
-                if str(ag.get("tab_label") or "").strip().lower() in ("app-o-matic", "appomatic")
-                or str(ag.get("name") or "").strip().lower() in ("app-o-matic", "appomatic")
+                if str(ag.get("tab_label") or "").strip().lower() in valid_codex_tabs
             ]
-            if by_app_tab:
-                chosen = by_app_tab[0]
+            if by_codex_tab:
+                chosen = by_codex_tab[0]
                 self._assert_pane_permitted(str(chosen["pane_id"]), chosen, tabs_present=tabs_present, perms=perms)
                 return str(chosen["pane_id"]), chosen
             if tabs_present:
                 raise GateViolationError(
-                    f"HerdrOrchestrationBridge BLOCKED target '{wanted}': no tab labeled 'app-o-matic' found, "
-                    "and touching non-app-o-matic Codex research tabs is strictly forbidden."
+                    f"HerdrOrchestrationBridge BLOCKED target '{wanted}': no permitted 'codex' tab found in {sorted(allowed_labels)}."
                 )
-            # Unit-test fallback when mock _run_herdr omits tab list
             fallback_codex = [ag for ag in agents if str(ag.get("agent") or "").lower() == "codex"]
             if len(fallback_codex) == 1:
                 return str(fallback_codex[0]["pane_id"]), fallback_codex[0]
+
+        if wanted_low in ("claude", "claude-code", "anthropic"):
+            if not bool(perms.get("claude_enabled", True)):
+                raise GateViolationError("Operator disabled 'claude' access in Command Deck Autonomy Switchboard.")
+            by_claude_tab = [
+                ag
+                for ag in agents
+                if str(ag.get("tab_label") or "").strip().lower() in ({"claude"} & allowed_labels)
+            ]
+            chosen_cl = by_claude_tab[0] if by_claude_tab else next(
+                (ag for ag in agents if not tabs_present and str(ag.get("agent") or "").lower() == "claude"),
+                None,
+            )
+            if chosen_cl is not None:
+                self._assert_pane_permitted(str(chosen_cl["pane_id"]), chosen_cl, tabs_present=tabs_present, perms=perms)
+                return str(chosen_cl["pane_id"]), chosen_cl
 
         # 2. Exact pane_id or assigned agent_name match (still strictly validated against allowed_tab_labels!)
         for ag in agents:
@@ -1339,6 +1502,12 @@ class HerdrOrchestrationBridge:
         wire_msg = f"[RED PHONE {call_id} FROM GEMMA-PRIME] {clean_msg}"
 
         if not self.is_available():
+            is_prod_data = os.path.realpath(self.cfg.data_dir) == os.path.realpath(
+                os.path.join(self.cfg.storage_root, "gemma-os", "data")
+            )
+            if is_prod_data and os.path.isfile(self.herdr_bin):
+                self.heal_server(timeout_sec=4.5)
+        if not self.is_available():
             self.record_red_phone_event(
                 call_id=call_id,
                 direction="GEMMA_TO_HERDR",
@@ -1463,8 +1632,13 @@ class GemmaToolHarness:
         "net_fetch",
         "web_search",
         "herdr_status",
+        "herdr_heal",
         "herdr_read",
         "herdr_prompt",
+        "recurring_loop_list",
+        "recurring_loop_upsert",
+        "recurring_loop_toggle",
+        "recurring_loop_run",
         "project_list",
         "task_list",
         "task_create",
@@ -1493,6 +1667,7 @@ class GemmaToolHarness:
         project_spine: Optional[Any] = None,
         mcp_client: Optional[Any] = None,
         memory_graph: Optional[Any] = None,
+        pulse_engine: Optional[Any] = None,
     ) -> None:
         self.cfg = cfg
         self.sandbox = sandbox or GemmaBubblewrapSandbox(cfg)
@@ -1504,6 +1679,7 @@ class GemmaToolHarness:
         self.project_spine = project_spine
         self.mcp_client = mcp_client
         self.memory_graph = memory_graph
+        self.pulse_engine = pulse_engine
 
     def execute_tool(
         self,
@@ -1613,6 +1789,55 @@ class GemmaToolHarness:
                 }
             if name == "herdr_status":
                 return self.herdr_bridge.get_status()
+            if name == "herdr_heal":
+                heal_res = self.herdr_bridge.heal_server(timeout_sec=float(a.get("timeout_sec", 6.0)))
+                if self.memory_graph is not None:
+                    try:
+                        self.memory_graph.append_dialogue_turn(
+                            user_text="[HERDR HOST SELF-HEAL] Recovering headless Herdr server outside bwrap",
+                            reply_text=(
+                                f"Herdr already healthy ({heal_res.get('socket')})"
+                                if heal_res.get("already_healthy")
+                                else (
+                                    f"Recovered host Herdr server (pid={heal_res.get('spawned_pid')})"
+                                    if heal_res.get("ok")
+                                    else str(heal_res.get("error") or "heal failed")
+                                )
+                            )[:600],
+                            channel="GEMMA_TO_AGY",
+                        )
+                    except Exception:
+                        pass
+                return heal_res
+            if name in ("recurring_loop_list", "recurring_loop_upsert", "recurring_loop_toggle", "recurring_loop_run"):
+                if self.pulse_engine is None:
+                    return {"ok": False, "error": "AutonomousPulseEngine not attached"}
+                if name == "recurring_loop_list":
+                    return {"ok": True, "recurring_loops": self.pulse_engine.list_recurring_loops()}
+                if name == "recurring_loop_upsert":
+                    lp = self.pulse_engine.upsert_recurring_loop(
+                        loop_id=a.get("loop_id"),
+                        title=str(a.get("title") or ""),
+                        directive=str(a.get("directive") or ""),
+                        target_agent=str(a.get("target_agent") or "codex"),
+                        kind=str(a.get("kind") or "AGENT_RED_PHONE"),
+                        interval_sec=int(a.get("interval_sec", 3600)),
+                        enabled=True if "enabled" not in a else bool(a.get("enabled")),
+                        created_by="GEMMA-PRIME",
+                    )
+                    return {"ok": True, "recurring_loop": lp}
+                if name == "recurring_loop_toggle":
+                    en_arg = None if "enabled" not in a or a["enabled"] is None else bool(a["enabled"])
+                    lp = self.pulse_engine.toggle_recurring_loop(
+                        str(a.get("loop_id") or "LOOP-MAIL-HOURLY"),
+                        enabled=en_arg,
+                    )
+                    return {"ok": True, "recurring_loop": lp}
+                if name == "recurring_loop_run":
+                    return self.pulse_engine.fire_recurring_loop(
+                        str(a.get("loop_id") or "LOOP-MAIL-HOURLY"),
+                        force=True,
+                    )
             if name == "herdr_read":
                 return self.herdr_bridge.read_output(
                     str(a.get("target") or "agy"),

@@ -10,8 +10,8 @@
 //!      by shutting down the UNIX domain socket (`StreamAbortedByClientError` in Python daemon).
 //!    - Lane P1 (Steward E4B :8091 Sieve): high-throughput resume & email rubric triage (`pulse_triage_next`).
 //!    - Lane P2 (Executive 26B :8090 Autonomous): deep candidate dossier ranking, reply drafting into
-//!      `DRAFT_OUTBOX` (`pulse_evaluate_next`), `app-o-matic` mail polling (`pulse_poll_mail`), and
-//!      open-loop / Job Spine progression (`pulse_pace_open_loops`).
+//!      `DRAFT_OUTBOX` (`pulse_evaluate_next`), standing recurring loops (`pulse_fire_due_loops`,
+//!      e.g. hourly `codex` Gmail resume sync), and open-loop / Job Spine progression (`pulse_pace_open_loops`).
 //! 3. Continuous SSD Inbox Drop Watcher (`data/intake/inbox/`) + atomic `data/pulse_state.json` telemetry.
 
 use std::env;
@@ -90,8 +90,10 @@ pub struct PulseControl {
     pub armed: bool,
     pub paused: bool,
     pub agy_enabled: bool,
-    pub app_o_matic_enabled: bool,
+    pub codex_enabled: bool,
+    pub claude_enabled: bool,
     pub mail_poll_interval_sec: u64,
+    pub recurring_check_interval_sec: u64,
     pub open_loop_interval_sec: u64,
     pub quiet_gap_sec: f64,
     pub operator_active_until_epoch: f64,
@@ -104,8 +106,10 @@ impl Default for PulseControl {
             armed: false, // Hard operator-safety invariant: ALWAYS boots DISARMED!
             paused: false,
             agy_enabled: true,
-            app_o_matic_enabled: true,
-            mail_poll_interval_sec: 90,
+            codex_enabled: true,
+            claude_enabled: true,
+            mail_poll_interval_sec: 3600,
+            recurring_check_interval_sec: 30,
             open_loop_interval_sec: 60,
             quiet_gap_sec: 5.0,
             operator_active_until_epoch: 0.0,
@@ -205,11 +209,19 @@ pub fn load_or_init_control(path: &Path) -> PulseControl {
         if let Some(v) = extract_json_bool(&raw, "agy_enabled") {
             ctrl.agy_enabled = v;
         }
-        if let Some(v) = extract_json_bool(&raw, "app_o_matic_enabled") {
-            ctrl.app_o_matic_enabled = v;
+        if let Some(v) = extract_json_bool(&raw, "codex_enabled") {
+            ctrl.codex_enabled = v;
+        } else if let Some(v) = extract_json_bool(&raw, "app_o_matic_enabled") {
+            ctrl.codex_enabled = v;
+        }
+        if let Some(v) = extract_json_bool(&raw, "claude_enabled") {
+            ctrl.claude_enabled = v;
         }
         if let Some(v) = extract_json_f64(&raw, "mail_poll_interval_sec") {
-            ctrl.mail_poll_interval_sec = v.max(15.0) as u64;
+            ctrl.mail_poll_interval_sec = v.max(60.0) as u64;
+        }
+        if let Some(v) = extract_json_f64(&raw, "recurring_check_interval_sec") {
+            ctrl.recurring_check_interval_sec = v.max(10.0) as u64;
         }
         if let Some(v) = extract_json_f64(&raw, "open_loop_interval_sec") {
             ctrl.open_loop_interval_sec = v.max(15.0) as u64;
@@ -228,16 +240,18 @@ pub fn load_or_init_control(path: &Path) -> PulseControl {
         let init_json = concat!(
             "{\n",
             "  \"agy_enabled\": true,\n",
-            "  \"allowed_tab_labels\": [\"agent 0\", \"app-o-matic\"],\n",
-            "  \"app_o_matic_enabled\": true,\n",
+            "  \"allowed_tab_labels\": [\"agy\", \"codex\", \"claude\"],\n",
             "  \"armed\": false,\n",
+            "  \"claude_enabled\": true,\n",
+            "  \"codex_enabled\": true,\n",
             "  \"mail_mode\": \"DRAFT_OUTBOX\",\n",
-            "  \"mail_poll_interval_sec\": 90,\n",
+            "  \"mail_poll_interval_sec\": 3600,\n",
             "  \"open_loop_interval_sec\": 60,\n",
             "  \"operator_active_until_epoch\": 0.0,\n",
             "  \"paused\": false,\n",
             "  \"poll_mail_requested_seq\": 0,\n",
-            "  \"quiet_gap_sec\": 5.0\n",
+            "  \"quiet_gap_sec\": 5.0,\n",
+            "  \"recurring_check_interval_sec\": 30\n",
             "}\n"
         );
         let tmp = path.with_extension("json.tmp");
@@ -433,12 +447,12 @@ fn write_pulse_state(
         concat!(
             "{{\n",
             "  \"agy_enabled\": {},\n",
-            "  \"app_o_matic_enabled\": {},\n",
             "  \"armed\": {},\n",
-            "  \"engine\": \"gemma-pulse-rust-0.1.0\",\n",
+            "  \"claude_enabled\": {},\n",
+            "  \"codex_enabled\": {},\n",
+            "  \"engine\": \"gemma-pulse-rust-0.2.0\",\n",
             "  \"inbox_ingested\": {},\n",
             "  \"last_event\": \"{}\",\n",
-            "  \"mail_polls\": {},\n",
             "  \"open_loop_paces\": {},\n",
             "  \"p1_triaged\": {},\n",
             "  \"p2_evaluated\": {},\n",
@@ -447,16 +461,17 @@ fn write_pulse_state(
             "  \"phase\": \"{}\",\n",
             "  \"pid\": {},\n",
             "  \"preemptions\": {},\n",
+            "  \"recurring_loops_fired\": {},\n",
             "  \"ticks\": {},\n",
             "  \"updated_at_epoch\": {:.3}\n",
             "}}\n"
         ),
         ctrl.agy_enabled,
-        ctrl.app_o_matic_enabled,
         ctrl.armed,
+        ctrl.claude_enabled,
+        ctrl.codex_enabled,
         counters.inbox_ingested,
         json_escape(&counters.last_event),
-        counters.mail_polls,
         counters.open_loop_paces,
         counters.p1_triaged,
         counters.p2_evaluated,
@@ -465,6 +480,7 @@ fn write_pulse_state(
         json_escape(phase),
         process::id(),
         counters.preemptions,
+        counters.mail_polls,
         counters.ticks,
         now_epoch_sec()
     );
@@ -603,26 +619,32 @@ fn run_reactor_tick(
         RpcOutcome::TransportErr(_) => {}
     }
 
-    // 6. Real-Time Mail Sync via 'app-o-matic' when due or explicitly requested from Command Deck
+    // 6. Standing Recurring Loops (e.g. LOOP-MAIL-HOURLY every 3600s via 'codex', or custom Gemma-Prime loops)
     let explicit_mail_req = ctrl.poll_mail_requested_seq > *last_seen_mail_seq;
-    let mail_due = explicit_mail_req
+    let recurring_check_due = explicit_mail_req
         || last_mail_poll
-            .map(|t| t.elapsed() >= Duration::from_secs(ctrl.mail_poll_interval_sec))
-            .unwrap_or(false);
-    if ctrl.app_o_matic_enabled && mail_due {
+            .map(|t| t.elapsed() >= Duration::from_secs(ctrl.recurring_check_interval_sec))
+            .unwrap_or(true);
+    if recurring_check_due {
         *last_seen_mail_seq = ctrl.poll_mail_requested_seq;
         *last_mail_poll = Some(Instant::now());
-        write_pulse_state(cfg, "MAIL_SYNC_APP_O_MATIC", &ctrl, counters, 0);
+        let req_params = if explicit_mail_req {
+            "{\"force_mail\":true}"
+        } else {
+            "{\"force_mail\":false}"
+        };
+        write_pulse_state(cfg, "RECURRING_LOOPS_CHECK", &ctrl, counters, 0);
         if let RpcOutcome::Completed(resp) = call_socket_preemptible(
             &cfg.socket_path,
-            "pulse_poll_mail",
-            "{}",
+            "pulse_fire_due_loops",
+            req_params,
             Duration::from_secs(95),
             make_preempt_check(),
         ) {
-            if extract_json_bool(&resp, "polled").unwrap_or(false) {
+            if extract_json_bool(&resp, "fired").unwrap_or(false) {
                 counters.mail_polls += 1;
-                counters.last_event = "Synced Gmail resume/priority inbox via app-o-matic".to_string();
+                let lid = extract_json_str(&resp, "loop_id").unwrap_or_else(|| "LOOP".to_string());
+                counters.last_event = format!("Fired standing recurring loop {}", lid);
             }
         }
     }
@@ -656,7 +678,7 @@ fn main() {
 
     let stop = Arc::new(AtomicBool::new(false));
     let mut counters = TelemetryCounters::default();
-    let mut last_mail_poll: Option<Instant> = Some(Instant::now());
+    let mut last_mail_poll: Option<Instant> = None;
     let mut last_loop_pace: Option<Instant> = None;
     let init_ctrl = load_or_init_control(&cfg.control_path);
     let mut last_seen_mail_seq = init_ctrl.poll_mail_requested_seq;

@@ -453,6 +453,16 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "gemma_herdr_heal",
+        "description": "Recover or restart a crashed headless Herdr server cleanly on the host outside Bubblewrap (strips nested HERDR_ENV).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "timeout_sec": {"type": "number", "description": "Max seconds to wait for herdr.sock bind (default: 6.0)."}
+            },
+        },
+    },
+    {
         "name": "gemma_herdr_read",
         "description": "Read recent unwrapped terminal output from a Herdr coding agent ('agy', 'codex') or pane ID ('w7:p5').",
         "inputSchema": {
@@ -519,8 +529,25 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "gemma_pulse_status",
-        "description": "Inspect Rust gemma-pulse autonomous core state, ARM/DISARM controls, resume sieve counts, and DRAFT_OUTBOX.",
+        "description": "Inspect Rust gemma-pulse autonomous core state, ARM/DISARM controls, standing recurring loops, resume sieve counts, and DRAFT_OUTBOX.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "gemma_recurring_loops",
+        "description": "List, upsert, toggle, or immediately run Gemma-Prime's standing autonomous recurring loops (e.g. LOOP-MAIL-HOURLY every 3600s via codex).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "upsert", "toggle", "run"], "description": "Operation (default: list)."},
+                "loop_id": {"type": "string", "description": "Loop identifier (e.g. LOOP-MAIL-HOURLY)."},
+                "title": {"type": "string", "description": "Human-readable loop title (for upsert)."},
+                "kind": {"type": "string", "enum": ["MAIL_SYNC", "AGENT_RED_PHONE", "GEMMA_SELF_TASK"]},
+                "target_agent": {"type": "string", "description": "Herdr AI tab target ('codex', 'agy', 'claude')."},
+                "directive": {"type": "string", "description": "Prompt/directive executed on each cycle."},
+                "interval_sec": {"type": "integer", "description": "Recurrence interval in seconds (default: 3600 = 1 hour)."},
+                "enabled": {"type": "boolean"},
+            },
+        },
     },
 ]
 
@@ -559,12 +586,14 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_work_order_review": "work_order_review",
     "gemma_orchestrator_diagnostics": "orchestrator_diagnostics",
     "gemma_herdr_status": "herdr_status",
+    "gemma_herdr_heal": "herdr_heal",
     "gemma_herdr_read": "herdr_read",
     "gemma_herdr_prompt": "herdr_prompt",
     "gemma_consolidate_day": "consolidate_day",
     "gemma_red_phone": "red_phone_to_gemma",
     "gemma_attention_audit": "attention_audit",
     "gemma_pulse_status": "pulse_status",
+    "gemma_recurring_loops": "pulse_recurring_loops",
 }
 
 

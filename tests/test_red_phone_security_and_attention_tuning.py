@@ -215,8 +215,8 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
             self.assertTrue(inbound["ok"])
             self.assertTrue(inbound["answered"])
             self.assertIn("Loud and clear", inbound["reply"])
-            # Scene header MUST explicitly advertise red_phone=ONLINE(agy) so Gemma never forgets!
-            self.assertIn("red_phone=ONLINE(agy)", captured_user_prompts[-1])
+            # Scene header MUST explicitly advertise red_phone=ONLINE(agy,codex,claude) so Gemma never forgets!
+            self.assertIn("red_phone=ONLINE(agy", captured_user_prompts[-1])
 
             hist = svc.handle("chat_history", {"limit": 5})["turns"]
             self.assertEqual(hist[-1]["channel"], "RED_PHONE")

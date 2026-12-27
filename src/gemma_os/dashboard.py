@@ -295,7 +295,7 @@ class DashboardStateController:
         try:
             pulse_tel = self.client.call("pulse_status")
         except Exception:
-            pulse_tel = {"controls": {"armed": False, "agy_enabled": True, "app_o_matic_enabled": True}, "counts": {}}
+            pulse_tel = {"controls": {"armed": False, "agy_enabled": True, "codex_enabled": True, "claude_enabled": True}, "counts": {}}
         return {
             "timestamp_epoch": time.time(),
             "poll_interval_ms": self.cfg.dashboard_poll_interval_ms,
@@ -593,18 +593,30 @@ class DashboardStateController:
             return self.client.call("pulse_set_controls", {"armed": want, "paused": False})
         if act == "toggle_agy":
             want = not bool(cur.get("agy_enabled", True))
-            self._append_dash_log(f"Operator toggled AGY ('agent 0') access -> {want}")
+            self._append_dash_log(f"Operator toggled 'agy' Herdr tab access -> {want}")
             return self.client.call("pulse_set_controls", {"agy_enabled": want})
-        if act == "toggle_app_o_matic":
-            want = not bool(cur.get("app_o_matic_enabled", True))
-            self._append_dash_log(f"Operator toggled app-o-matic access -> {want}")
-            return self.client.call("pulse_set_controls", {"app_o_matic_enabled": want})
+        if act in ("toggle_codex", "toggle_app_o_matic"):
+            want = not bool(cur.get("codex_enabled", cur.get("app_o_matic_enabled", True)))
+            self._append_dash_log(f"Operator toggled 'codex' Herdr tab access -> {want}")
+            return self.client.call("pulse_set_controls", {"codex_enabled": want})
+        if act == "toggle_claude":
+            want = not bool(cur.get("claude_enabled", True))
+            self._append_dash_log(f"Operator toggled 'claude' Herdr tab access -> {want}")
+            return self.client.call("pulse_set_controls", {"claude_enabled": want})
         if act == "set_controls":
             self._append_dash_log("Operator updated gemma-pulse switchboard settings")
             return self.client.call("pulse_set_controls", payload)
         if act == "poll_mail":
-            self._append_dash_log("Operator triggered read-only Gmail resume/inbox sync via app-o-matic")
-            return self.client.call("pulse_set_controls", {"request_mail_poll": True})
+            self._append_dash_log("Triggered recurring LOOP-MAIL-HOURLY Gmail sync via codex")
+            return self.client.call("pulse_recurring_loops", {"action": "run", "loop_id": "LOOP-MAIL-HOURLY"})
+        if act == "toggle_loop":
+            lid = str(payload.get("loop_id") or "LOOP-MAIL-HOURLY")
+            self._append_dash_log(f"Operator toggled recurring loop {lid}")
+            return self.client.call("pulse_recurring_loops", {"action": "toggle", "loop_id": lid})
+        if act == "run_loop":
+            lid = str(payload.get("loop_id") or "LOOP-MAIL-HOURLY")
+            self._append_dash_log(f"Operator fired recurring loop {lid}")
+            return self.client.call("pulse_recurring_loops", {"action": "run", "loop_id": lid})
         if act == "submit_intake":
             raw_text = str(payload.get("raw_text") or "").strip()
             if not raw_text:

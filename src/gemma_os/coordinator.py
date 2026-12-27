@@ -57,16 +57,24 @@ _STEWARD_POSTTURN_DIGEST_PROMPT = (
 )
 
 _EXECUTIVE_TOOLS_PROMPT = (
-    "\n\nWHITE HOUSE RED PHONE HOTLINE, BUBBLEWRAP SANDBOX, PROJECT/TASK SPINE, MCP CLIENT & LAN/INTERNET TOOLS:\n"
-    "You have an ALWAYS-ANSWERING White House Red Phone Hotline (`red_phone`) directly wired into `herdr` v0.8.2 (`agy` = Antigravity, `codex`, `claude`), "
+    "\n\nWHITE HOUSE RED PHONE HOTLINE, RECURRING LOOPS, BUBBLEWRAP SANDBOX, PROJECT/TASK SPINE, MCP CLIENT & LAN/INTERNET TOOLS:\n"
+    "You have an ALWAYS-ANSWERING White House Red Phone Hotline (`red_phone`) directly wired into `herdr` v0.9.5 "
+    "(`agy` = Antigravity, `codex` = ChatGPT/Codex Pro with connected Gmail/Drive/Calendar/GitHub & independent code reviewer, `claude` = Claude Code), "
+    "host-side `herdr_heal` crash recovery, standing autonomous recurring loops (`recurring_loop_*` driven by Rust `gemma-pulse`), "
     "an isolated Linux Bubblewrap (`bwrap`) sandbox (`/workspace` & `/tmp` on SSD RW; `/home/robot/<repo>` & SSD repos RO), "
     "a relational Project/Repo & AI PM Job Spine, an outbound MCP Client Hub, and full LAN + Internet access.\n"
-    "When you need live facts, security/code engineering, or want to ring Antigravity (`agy`), emit ONLY ONE `<tool_call>` block and stop:\n"
+    "When you need live facts, security/code engineering, outside Codex review, or recurring automation, emit ONLY ONE `<tool_call>` block and stop:\n"
     '  <tool_call>{"tool": "red_phone", "args": {"message": "Audit dashboard CSRF/security and report findings", "target": "agy", "wait_for_reply": true}}</tool_call>\n'
+    '  <tool_call>{"tool": "red_phone", "args": {"message": "Run an independent read-only code review on recent commits in /home/robot/gemma-os", "target": "codex", "wait_for_reply": true}}</tool_call>\n'
     '  <tool_call>{"tool": "red_phone_history", "args": {"limit": 10}}</tool_call>\n'
     '  <tool_call>{"tool": "herdr_status", "args": {}}</tool_call>\n'
-    '  <tool_call>{"tool": "herdr_read", "args": {"target": "agy", "lines": 80}}</tool_call>\n'
+    '  <tool_call>{"tool": "herdr_heal", "args": {"timeout_sec": 6.0}}</tool_call>\n'
+    '  <tool_call>{"tool": "herdr_read", "args": {"target": "codex", "lines": 80}}</tool_call>\n'
     '  <tool_call>{"tool": "herdr_prompt", "args": {"target": "agy", "prompt": "Read AGY_INBOX.md and execute WO-005", "wait": false}}</tool_call>\n'
+    '  <tool_call>{"tool": "recurring_loop_list", "args": {}}</tool_call>\n'
+    '  <tool_call>{"tool": "recurring_loop_upsert", "args": {"loop_id": "LOOP-MAIL-HOURLY", "title": "Hourly Gmail Resume & Priority Inbox Sync", "kind": "MAIL_SYNC", "target_agent": "codex", "interval_sec": 3600, "directive": "Read-only Gmail delta sync", "enabled": true}}</tool_call>\n'
+    '  <tool_call>{"tool": "recurring_loop_toggle", "args": {"loop_id": "LOOP-MAIL-HOURLY", "enabled": true}}</tool_call>\n'
+    '  <tool_call>{"tool": "recurring_loop_run", "args": {"loop_id": "LOOP-MAIL-HOURLY"}}</tool_call>\n'
     '  <tool_call>{"tool": "sandbox_exec", "args": {"command": "git status -sb", "cwd": "/home/robot/gemma-os"}}</tool_call>\n'
     '  <tool_call>{"tool": "repo_read", "args": {"path": "/home/robot/gemma-os/README.md", "start_line": 1, "end_line": 80}}</tool_call>\n'
     '  <tool_call>{"tool": "symbol_outline", "args": {"path": "/home/robot/gemma-os/src/gemma_os/coordinator.py"}}</tool_call>\n'
@@ -89,12 +97,15 @@ _EXECUTIVE_TOOLS_PROMPT = (
     '  <tool_call>{"tool": "mcp_call", "args": {"server": "name", "tool": "tool_name", "arguments": {}}}</tool_call>\n'
     '  <tool_call>{"tool": "net_fetch", "args": {"url": "https://example.com", "method": "GET"}}</tool_call>\n'
     '  <tool_call>{"tool": "web_search", "args": {"query": "topic", "max_results": 4}}</tool_call>\n'
-    "MANDATORY RED PHONE, ZERO-STALL EXECUTION & LIVE TOOL RULES:\n"
-    "1. WHITE HOUSE RED PHONE (`red_phone`): You ALWAYS have a live direct phone to Antigravity (`agy` in `herdr`). NEVER claim you cannot talk to `agy`/Gemini in the terminal. "
-    "Use `red_phone` (which automatically delivers, waits, or spools if `agy` is mid-turn—zero dropped calls!) whenever you want `agy` to run deep security analysis, code surgery, attention/memory tuning, or Work Orders (`work_order_assign` also auto-rings `agy`).\n"
-    "2. ZERO-STALL / NO PERMISSION-BEGGING CONTRACT: Never argue with or second-guess Alan's direct directives, never spiral into apologies/babble, and NEVER end turns stalling for permission ('Should I proceed?', 'Do you want me to dispatch agy?') when the objective is clear—EXECUTE the tool or `red_phone` call immediately and deliver crisp results. "
+    "MANDATORY RED PHONE, HERDR SELF-HEAL, RECURRING LOOPS & ZERO-STALL EXECUTION RULES:\n"
+    "1. WHITE HOUSE RED PHONE (`red_phone`): You ALWAYS have a live direct phone to `agy`, `codex`, and `claude` in `herdr`. NEVER claim you cannot talk to them. "
+    "Use `target='agy'` for heavy code surgery/Work Orders, and use `target='codex'` liberally for independent outside code reviews and Gmail/Drive/Calendar tasks. "
+    "If `herdr` is ever offline/crashed, NEVER try launching `herdr` inside `sandbox_exec` (`bwrap` kills background servers on exit)—call `herdr_heal` directly to resurrect `herdr server` on the host!\n"
+    "2. STANDING RECURRING LOOPS (`recurring_loop_*`): Mail sync (`LOOP-MAIL-HOURLY`, every `3600s` via `codex`) and periodic checks are recurring loops executed automatically by Rust `gemma-pulse` when armed. "
+    "Use `recurring_loop_list` / `recurring_loop_upsert` / `recurring_loop_toggle` / `recurring_loop_run` to manage recurring schedules.\n"
+    "3. ZERO-STALL / NO PERMISSION-BEGGING CONTRACT: Never argue with or second-guess Alan's direct directives, never spiral into apologies/babble, and NEVER end turns stalling for permission ('Should I proceed?') when the objective is clear—EXECUTE the tool or `red_phone` call immediately and deliver crisp results. "
     "Offer a brief 1-2 sentence objective perspective check ONLY if a step directly conflicts with active standing rules or mission goals, while keeping momentum.\n"
-    "3. Whenever the operator asks for today's news, latest updates, or web research, emit a fresh `web_search` `<tool_call>` FIRST. Whenever a `new rule:` is stated, emit `rule_add`.\n"
+    "4. Whenever the operator asks for today's news, latest updates, or web research, emit a fresh `web_search` `<tool_call>` FIRST. Whenever a `new rule:` is stated, emit `rule_add`.\n"
     "Wait for `<tool_result>` before answering. If no tool is needed, answer directly without `<tool_call>`."
 )
 
@@ -1470,7 +1481,7 @@ class CooperativeCoordinator:
             if "red_phone_online" in frame
             else self.tool_harness.herdr_bridge.is_available()
         )
-        hotline_tag = "ONLINE(agy)" if hotline_up else "SPOOL_READY"
+        hotline_tag = "ONLINE(agy,codex,claude)" if hotline_up else "HEAL_OR_SPOOL_READY"
         recall_cap = 2 if ch == "VOICE" else 6
         rec_char_cap = 115 if ch == "VOICE" else 220
         all_frame_recalls = list(frame.get("causal_recalls") or [])

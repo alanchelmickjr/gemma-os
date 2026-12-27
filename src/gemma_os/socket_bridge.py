@@ -143,7 +143,41 @@ class GemmaOSService:
             return self.pulse.evaluate_next_item(should_abort=should_abort)
 
         if method == "pulse_poll_mail":
-            return self.pulse.poll_mail_via_app_o_matic()
+            return self.pulse.poll_mail_via_codex(force=bool(p.get("force", False)))
+
+        if method == "pulse_fire_due_loops":
+            return self.pulse.fire_due_recurring_loops(force_mail=bool(p.get("force_mail", False)))
+
+        if method == "pulse_recurring_loops":
+            act_l = str(p.get("action") or "list").strip().lower()
+            if act_l == "list":
+                return {"ok": True, "recurring_loops": self.pulse.list_recurring_loops(), "pulse": self.pulse.get_status()}
+            if act_l == "upsert":
+                lp = self.pulse.upsert_recurring_loop(
+                    loop_id=p.get("loop_id"),
+                    title=str(p.get("title") or ""),
+                    directive=str(p.get("directive") or ""),
+                    target_agent=str(p.get("target_agent") or "codex"),
+                    kind=str(p.get("kind") or "AGENT_RED_PHONE"),
+                    interval_sec=int(p.get("interval_sec", 3600)),
+                    enabled=True if "enabled" not in p else bool(p.get("enabled")),
+                    created_by=str(p.get("created_by") or "GEMMA-PRIME"),
+                )
+                return {"ok": True, "recurring_loop": lp, "pulse": self.pulse.get_status()}
+            if act_l == "toggle":
+                en_opt = None if "enabled" not in p or p["enabled"] is None else bool(p["enabled"])
+                lp = self.pulse.toggle_recurring_loop(str(p.get("loop_id") or "LOOP-MAIL-HOURLY"), enabled=en_opt)
+                return {"ok": True, "recurring_loop": lp, "pulse": self.pulse.get_status()}
+            if act_l == "run":
+                res_r = self.pulse.fire_recurring_loop(str(p.get("loop_id") or "LOOP-MAIL-HOURLY"), force=True)
+                res_r["pulse"] = self.pulse.get_status()
+                return res_r
+            raise ValueError(f"Unknown pulse_recurring_loops action '{act_l}'")
+
+        if method == "herdr_heal":
+            return self.coordinator.tool_harness.herdr_bridge.heal_server(
+                timeout_sec=float(p.get("timeout_sec", 6.0))
+            )
 
         if method == "pulse_pace_open_loops":
             return self.pulse.pace_open_loops()

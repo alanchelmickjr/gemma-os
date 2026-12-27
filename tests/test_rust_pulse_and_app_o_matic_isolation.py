@@ -1,9 +1,10 @@
-"""End-to-end tests for Native Rust `gemma-pulse`, Strict `app-o-matic` Tab Isolation, Post-Trim Reinforcement, and Resume/Email Sieve."""
+"""End-to-end tests for Native Rust `gemma-pulse`, Named AI Tab Isolation (`agy`/`codex`/`claude`), Host `herdr_heal`, Standing Hourly Recurring Loops, and Resume/Email Sieve."""
 
 import dataclasses
 import json
 import os
 import shutil
+import socket
 import subprocess
 import unittest
 import urllib.request
@@ -14,7 +15,7 @@ from gemma_os.config import GemmaOSConfig
 from gemma_os.dashboard import DashboardStateController, GemmaOSDashboardServer
 from gemma_os.gates import GateViolationError
 from gemma_os.salience import SalienceSignals
-from gemma_os.sandbox import HerdrOrchestrationBridge
+from gemma_os.sandbox import GemmaBubblewrapSandbox, HerdrOrchestrationBridge
 from gemma_os.socket_bridge import GemmaOSService, UnixSocketDaemon
 
 _VERIFIED_SSD_TMP = "/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/dexter-work-20260912/tmp"
@@ -32,7 +33,7 @@ def _write_minimal_docx(path: str, text: str) -> None:
         zf.writestr("word/document.xml", xml_doc)
 
 
-class RustPulseAndAppOMaticIsolationTest(unittest.TestCase):
+class RustPulseAndHerdrTabIsolationTest(unittest.TestCase):
     def setUp(self) -> None:
         base_tmp = _VERIFIED_SSD_TMP if os.path.isdir(_VERIFIED_SSD_TMP) else os.environ.get("TMPDIR", "")
         self.assertTrue(base_tmp and os.path.isdir(base_tmp), "Verified SSD TMPDIR must exist")
@@ -64,7 +65,7 @@ class RustPulseAndAppOMaticIsolationTest(unittest.TestCase):
         if os.path.exists(self.test_root):
             shutil.rmtree(self.test_root, ignore_errors=True)
 
-    def test_strict_herdr_tab_label_isolation_protects_pristine_research_codex_tabs(self) -> None:
+    def test_named_ai_tabs_codex_agy_claude_and_strict_research_tab_isolation(self) -> None:
         fake_home = os.path.join(self.test_root, "fh")
         os.makedirs(os.path.join(fake_home, ".local", "bin"), exist_ok=True)
         os.makedirs(os.path.join(fake_home, ".config", "herdr"), exist_ok=True)
@@ -82,9 +83,10 @@ class RustPulseAndAppOMaticIsolationTest(unittest.TestCase):
                 return 0, json.dumps({
                     "result": {
                         "tabs": [
-                            {"tab_id": "w7:t1", "label": "app-o-matic"},
-                            {"tab_id": "w7:t4", "label": "agent 0"},
-                            {"tab_id": "w7:t5", "label": "codex"},  # Alan's pristine research tab!
+                            {"tab_id": "w7:t1", "label": "codex"},
+                            {"tab_id": "w7:t4", "label": "agy"},
+                            {"tab_id": "w7:t6", "label": "claude"},
+                            {"tab_id": "w7:t8", "label": "app-o-matic"},  # Protected research project tab!
                         ]
                     }
                 }), ""
@@ -94,39 +96,120 @@ class RustPulseAndAppOMaticIsolationTest(unittest.TestCase):
                         "agents": [
                             {"agent": "codex", "pane_id": "w7:p1", "tab_id": "w7:t1", "agent_status": "idle", "focused": False},
                             {"agent": "agy", "pane_id": "w7:p5", "tab_id": "w7:t4", "agent_status": "idle", "focused": False},
-                            {"agent": "codex", "pane_id": "w7:p6", "tab_id": "w7:t5", "agent_status": "idle", "focused": True},
+                            {"agent": "claude", "pane_id": "w7:p7", "tab_id": "w7:t6", "agent_status": "idle", "focused": False},
+                            {"agent": "codex", "pane_id": "w7:p8", "tab_id": "w7:t8", "agent_status": "idle", "focused": True},
                         ]
                     }
                 }), ""
             if sub_args[:2] == ["pane", "list"]:
-                return 0, json.dumps({"result": {"panes": [{"pane_id": "w7:p6", "tab_id": "w7:t5"}]}}), ""
+                return 0, json.dumps({"result": {"panes": [{"pane_id": "w7:p8", "tab_id": "w7:t8"}]}}), ""
             return 0, '{"result":{}}', ""
 
         hb._run_herdr = _fake_herdr  # type: ignore[method-assign]
 
-        # Even though pristine research tab w7:p6 is FOCUSED and agent=='codex', 'codex' & 'app-o-matic'
-        # MUST route strictly to w7:p1 (tab 'app-o-matic'), NEVER w7:p6!
-        p_app, _ = hb.resolve_target("app-o-matic")
-        self.assertEqual(p_app, "w7:p1")
+        # Each named AI tab ('codex', 'agy', 'claude') resolves strictly to its matching tab,
+        # NEVER to the focused research project tab w7:p8 ('app-o-matic')!
         p_cdx, _ = hb.resolve_target("codex")
         self.assertEqual(p_cdx, "w7:p1")
         p_agy, _ = hb.resolve_target("agy")
         self.assertEqual(p_agy, "w7:p5")
+        p_cld, _ = hb.resolve_target("claude")
+        self.assertEqual(p_cld, "w7:p7")
 
-        # Direct access to protected research pane w7:p6 is HARD-BLOCKED on both read and prompt!
+        # Direct access to protected research project pane w7:p8 is HARD-BLOCKED on read, prompt, and Red Phone!
         with self.assertRaises(GateViolationError):
-            hb.read_output("w7:p6")
+            hb.read_output("w7:p8")
         with self.assertRaises(GateViolationError):
-            hb.prompt_agent("w7:p6", "Attempted context pollution")
+            hb.prompt_agent("w7:p8", "Attempted context pollution")
         with self.assertRaises(GateViolationError):
-            hb.call_red_phone("Attempted context pollution", target="w7:p6")
+            hb.call_red_phone("Attempted context pollution", target="w7:p8")
 
-        # Operator toggling app_o_matic_enabled=False in pulse_control.json immediately blocks w7:p1 too
+        # Per-AI Switchboard toggles block disabled AIs immediately
         os.makedirs(self.cfg.data_dir, exist_ok=True)
         with open(hb.pulse_control_path, "w", encoding="utf-8") as cfh:
-            json.dump({"armed": False, "agy_enabled": True, "app_o_matic_enabled": False}, cfh)
+            json.dump({"armed": False, "agy_enabled": True, "codex_enabled": False, "claude_enabled": False}, cfh)
         with self.assertRaises(GateViolationError):
-            hb.resolve_target("app-o-matic")
+            hb.resolve_target("codex")
+        with self.assertRaises(GateViolationError):
+            hb.resolve_target("claude")
+
+    def test_no_recursive_descent_herdr_env_and_host_side_herdr_heal_recovery(self) -> None:
+        # Short SSD path so fake_home + '/.config/herdr/herdr.sock' stays <= 92 bytes (<107 AF_UNIX limit)
+        fake_home = os.path.join(self.real_storage_root, f"gh_{os.getpid()}")
+        if os.path.exists(fake_home):
+            shutil.rmtree(fake_home, ignore_errors=True)
+        os.makedirs(os.path.join(fake_home, ".local", "bin"), exist_ok=True)
+        cfg_dir = os.path.join(fake_home, ".config", "herdr")
+        os.makedirs(cfg_dir, exist_ok=True)
+        with open(os.path.join(cfg_dir, "config.toml"), "w", encoding="utf-8") as tfh:
+            tfh.write("# mock herdr config\n")
+
+        sock_p = os.path.join(cfg_dir, "herdr.sock")
+        # Create a real dead stale UNIX domain socket (simulating crashed herdr server -> ECONNREFUSED)
+        dead_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            dead_srv.bind(sock_p)
+        finally:
+            dead_srv.close()
+        self.assertTrue(os.path.exists(sock_p))
+
+        # Mock `herdr` binary that FAILS with "recursive descent denied" if HERDR_ENV is set,
+        # and otherwise binds a live UNIX domain socket on `herdr server`!
+        hbin = os.path.join(fake_home, ".local", "bin", "herdr")
+        mock_herdr_py = f"""#!/usr/bin/python3
+import os, socket, sys, time
+if os.environ.get("HERDR_ENV"):
+    sys.stderr.write("recursive descent denied. there is, in fact, such a thing as too much herdr.\\n")
+    sys.exit(1)
+if sys.argv[1:2] == ["server"]:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind({sock_p!r})
+    s.listen(4)
+    deadline = time.time() + 3.0
+    s.settimeout(0.3)
+    while time.time() < deadline:
+        try:
+            conn, _ = s.accept()
+            conn.close()
+        except socket.timeout:
+            pass
+    s.close()
+    try:
+        os.unlink({sock_p!r})
+    except OSError:
+        pass
+    sys.exit(0)
+print('{{"result":{{}}}}')
+"""
+        with open(hbin, "w", encoding="utf-8") as fh:
+            fh.write(mock_herdr_py)
+        os.chmod(hbin, 0o755)
+
+        prev_herdr_env = os.environ.get("HERDR_ENV")
+        os.environ["HERDR_ENV"] = "1"
+        try:
+            sb = GemmaBubblewrapSandbox(self.cfg, host_home_dir=fake_home)
+            argv, _ = sb.build_bwrap_argv("echo ok")
+            joined = " ".join(argv)
+            self.assertNotIn("--setenv HERDR_ENV 1", joined)
+            self.assertIn("--unsetenv HERDR_ENV", joined)
+
+            hb = HerdrOrchestrationBridge(self.cfg, host_home_dir=fake_home)
+            self.assertNotIn("HERDR_ENV", hb._build_clean_herdr_env())
+            # Dead stale UNIX socket must NOT fool is_available()!
+            self.assertFalse(hb.is_available())
+
+            # Host-side heal_server() strips HERDR_ENV, clears dead socket, and recovers live server!
+            heal_res = hb.heal_server(timeout_sec=4.0)
+            self.assertTrue(heal_res["ok"], f"heal_server failed: {heal_res}")
+            self.assertTrue(heal_res["healed"])
+            self.assertTrue(hb.is_available())
+        finally:
+            if prev_herdr_env is None:
+                os.environ.pop("HERDR_ENV", None)
+            else:
+                os.environ["HERDR_ENV"] = prev_herdr_env
+            shutil.rmtree(fake_home, ignore_errors=True)
 
     def test_post_trimming_reinforcement_does_not_inflate_evicted_recalls(self) -> None:
         tight_cfg = dataclasses.replace(self.cfg, attention_frame_max_recall_slots=4, attention_frame_max_tokens=210)
@@ -157,11 +240,44 @@ class RustPulseAndAppOMaticIsolationTest(unittest.TestCase):
         finally:
             svc.close()
 
-    def test_rust_gemma_pulse_binary_disarmed_gate_and_autonomous_docx_eml_sieve_pipeline(self) -> None:
+    def test_rust_gemma_pulse_disarmed_gate_hourly_recurring_mail_loop_and_docx_eml_sieve(self) -> None:
         rust_bin = os.path.join(self.real_storage_root, "gemma-os", "bin", "gemma-pulse")
         self.assertTrue(os.path.isfile(rust_bin), f"Compiled Rust gemma-pulse binary missing at {rust_bin}")
 
         svc = GemmaOSService(self.cfg)
+
+        # Attach an isolated mock Herdr bridge so recurring loops test real codex dispatch safely
+        fake_home = os.path.join(self.test_root, "fh_pulse")
+        os.makedirs(os.path.join(fake_home, ".local", "bin"), exist_ok=True)
+        os.makedirs(os.path.join(fake_home, ".config", "herdr"), exist_ok=True)
+        hbin = os.path.join(fake_home, ".local", "bin", "herdr")
+        with open(hbin, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(hbin, 0o755)
+        with open(os.path.join(fake_home, ".config", "herdr", "herdr.sock"), "w", encoding="utf-8") as fh:
+            fh.write("")
+        mock_hb = HerdrOrchestrationBridge(self.cfg, host_home_dir=fake_home)
+        dispatched_prompts: List[Tuple[str, str]] = []
+
+        def _fake_herdr_pulse(sub_args: List[str], *, timeout_sec: float = 10.0) -> Tuple[int, str, str]:
+            if sub_args[:2] == ["tab", "list"]:
+                return 0, json.dumps({"result": {"tabs": [{"tab_id": "w7:t1", "label": "codex"}, {"tab_id": "w7:t4", "label": "agy"}]}}), ""
+            if sub_args[:2] == ["agent", "list"]:
+                return 0, json.dumps({
+                    "result": {
+                        "agents": [
+                            {"agent": "codex", "pane_id": "w7:p1", "tab_id": "w7:t1", "agent_status": "idle"},
+                            {"agent": "agy", "pane_id": "w7:p5", "tab_id": "w7:t4", "agent_status": "idle"},
+                        ]
+                    }
+                }), ""
+            if sub_args[:2] == ["agent", "prompt"]:
+                dispatched_prompts.append((sub_args[2], sub_args[3]))
+                return 0, '{"result":{"delivered":true}}', ""
+            return 0, '{"result":{}}', ""
+
+        mock_hb._run_herdr = _fake_herdr_pulse  # type: ignore[method-assign]
+        svc.coordinator.tool_harness.herdr_bridge = mock_hb
 
         def _mock_llm(**kwargs: Any) -> Dict[str, Any]:
             if kwargs.get("port") == self.cfg.steward_port:
@@ -197,7 +313,6 @@ class RustPulseAndAppOMaticIsolationTest(unittest.TestCase):
                         }
                     }]
                 }
-            # Executive 26B (:8090) deep dossier + reply draft
             return {
                 "choices": [{
                     "message": {
@@ -215,12 +330,34 @@ class RustPulseAndAppOMaticIsolationTest(unittest.TestCase):
             }
 
         svc.coordinator._post_chat_completion = _mock_llm  # type: ignore[method-assign]
+        svc.coordinator._post_chat_completion_streaming = lambda **kw: _mock_llm(**kw)  # type: ignore[method-assign]
         daemon = UnixSocketDaemon(self.cfg, service=svc)
         daemon.start_in_background()
         ctrl = DashboardStateController(self.cfg)
         dash = GemmaOSDashboardServer(self.cfg, host="127.0.0.1", port=0, controller=ctrl)
         dash.start_in_background()
         try:
+            # 0. Verify standing hourly recurring loop LOOP-MAIL-HOURLY (3600s -> codex) & Gemma tool access
+            loops0 = svc.coordinator.tool_harness.execute_tool("recurring_loop_list")["recurring_loops"]
+            self.assertEqual(len(loops0), 1)
+            self.assertEqual(loops0[0]["loop_id"], "LOOP-MAIL-HOURLY")
+            self.assertEqual(loops0[0]["target_agent"], "codex")
+            self.assertEqual(loops0[0]["interval_sec"], 3600)
+
+            up_res = svc.coordinator.tool_harness.execute_tool(
+                "recurring_loop_upsert",
+                {
+                    "loop_id": "LOOP-CODEX-REVIEW",
+                    "title": "Periodic Codex Diff Review",
+                    "target_agent": "codex",
+                    "interval_sec": 7200,
+                    "directive": "Review latest commits on main",
+                    "enabled": False,
+                },
+            )
+            self.assertTrue(up_res["ok"])
+            self.assertEqual(up_res["recurring_loop"]["interval_sec"], 7200)
+
             # 1. Drop a .docx resume (containing a prompt-injection payload) + a spam .eml into inbox
             docx_path = os.path.join(svc.pulse.inbox_dir, "maya_lin_resume.docx")
             _write_minimal_docx(
@@ -232,7 +369,7 @@ class RustPulseAndAppOMaticIsolationTest(unittest.TestCase):
             with open(eml_path, "w", encoding="utf-8") as efh:
                 efh.write("From: spam@promo.example\nSubject: Buy SaaS Leads\n\nLimited discount offer!\n")
 
-            # 2. Run real Rust gemma-pulse --once while DISARMED (default): must NOT touch inbox!
+            # 2. Run real Rust gemma-pulse --once while DISARMED (default): must NOT touch inbox or fire loops!
             subprocess.run(
                 [rust_bin, "--data-dir", self.cfg.data_dir, "--socket", self.cfg.socket_path, "--once"],
                 check=True,
@@ -242,6 +379,7 @@ class RustPulseAndAppOMaticIsolationTest(unittest.TestCase):
             self.assertFalse(st0["controls"]["armed"])
             self.assertEqual(st0["rust_daemon"]["phase"], "DISARMED")
             self.assertEqual(st0["counts"]["NEW"], 0)
+            self.assertEqual(len(dispatched_prompts), 0)
             self.assertTrue(os.path.isfile(docx_path))
 
             # 3. Operator explicitly ARMS Pulse via Command Deck /api/pulse
@@ -254,11 +392,12 @@ class RustPulseAndAppOMaticIsolationTest(unittest.TestCase):
             with urllib.request.urlopen(arm_req, timeout=5.0) as aresp:
                 self.assertTrue(json.loads(aresp.read().decode("utf-8"))["ok"])
 
-            # 4. Run 3 ticks of real Rust gemma-pulse binary:
+            # 4. Run 4 ticks of real Rust gemma-pulse binary:
             #    Tick 1: ingests .docx + .eml and runs P1 Steward Sieve on item #1
             #    Tick 2: runs P1 Steward Sieve on item #2
             #    Tick 3: runs P2 Gemma-Prime 26B evaluation + Draft Outbox on shortlisted Maya Lin
-            for _ in range(3):
+            #    Tick 4: fires due LOOP-MAIL-HOURLY -> codex (w7:p1) and advances next_run_epoch by +3600s!
+            for _ in range(4):
                 subprocess.run(
                     [rust_bin, "--data-dir", self.cfg.data_dir, "--socket", self.cfg.socket_path, "--once"],
                     check=True,
@@ -271,18 +410,24 @@ class RustPulseAndAppOMaticIsolationTest(unittest.TestCase):
             self.assertEqual(len(st_final["draft_outbox"]), 1)
             self.assertEqual(st_final["items"][0]["candidate_name"], "Maya Lin")
             self.assertTrue(os.path.isfile(st_final["items"][0]["dossier_path"]))
+            self.assertEqual(len(dispatched_prompts), 1)
+            self.assertEqual(dispatched_prompts[0][0], "w7:p1")
+            mail_loop = [lp for lp in st_final["recurring_loops"] if lp["loop_id"] == "LOOP-MAIL-HOURLY"][0]
+            self.assertEqual(mail_loop["run_count"], 1)
+            self.assertGreater(mail_loop["due_in_sec"], 3500)
 
-            # 5. Verify 5th-color AUTONOMOUS_PULSE cards streamed into unified chat history & UI HTML
+            # 5. Verify 5th-color AUTONOMOUS_PULSE cards & updated CODEX / CLAUDE / AGY switchboard UI
             turns = svc.handle("chat_history", {"limit": 10})["turns"]
             pulse_turns = [t for t in turns if t["channel"] == "AUTONOMOUS_PULSE"]
-            self.assertGreaterEqual(len(pulse_turns), 2)
+            self.assertGreaterEqual(len(pulse_turns), 3)
 
             with urllib.request.urlopen(f"{dash.url}/", timeout=5.0) as hresp:
                 html = hresp.read().decode("utf-8")
             self.assertIn(".msg-card.pulse {", html)
             self.assertIn("btnPulseArm", html)
-            self.assertIn("btnPulseAppOMatic", html)
-            self.assertIn("panePulse", html)
+            self.assertIn("btnPulseCodex", html)
+            self.assertIn("btnPulseClaude", html)
+            self.assertNotIn("APP-O-MATIC: ON", html)
         finally:
             dash.shutdown()
             daemon.shutdown()
