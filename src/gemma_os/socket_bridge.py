@@ -16,7 +16,7 @@ import socketserver
 import threading
 import urllib.request
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .config import GemmaOSConfig
 from .coordinator import CooperativeCoordinator, SingleBusGpuArbiter
@@ -68,8 +68,31 @@ class GemmaOSService:
         if self._owns_graph:
             self.graph.close()
 
-    def handle(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def handle(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        on_stream_chunk: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
         p = params or {}
+        if method == "orchestrator_diagnostics":
+            diag = self.coordinator.get_diagnostics_snapshot()
+            orch_state_path = os.path.join(self.cfg.data_dir, "orchestrator_state.json")
+            voice_state_path = os.path.join(self.cfg.data_dir, "voice_state.json")
+            for key_name, fpath in (("orchestrator_state", orch_state_path), ("voice_state", voice_state_path)):
+                if os.path.isfile(fpath):
+                    try:
+                        with open(fpath, "r", encoding="utf-8") as fh:
+                            diag[key_name] = json.load(fh)
+                    except (OSError, ValueError):
+                        diag[key_name] = None
+                else:
+                    diag[key_name] = None
+            diag["steward_online"] = _probe_http_health(self.cfg.steward_host, self.cfg.steward_port)
+            diag["executive_online"] = _probe_http_health(self.cfg.executive_host, self.cfg.executive_port)
+            return diag
+
         if method == "status":
             snap = self.graph.sensor.capture(
                 repo_root=p.get("repo_root") or os.path.join(self.cfg.storage_root, "gemma-os")
@@ -244,6 +267,7 @@ class GemmaOSService:
                 max_tokens=int(p.get("max_tokens", 1024)),
                 temperature=float(p.get("temperature", 0.2)),
                 upstream_timings=p.get("upstream_timings") if isinstance(p.get("upstream_timings"), dict) else None,
+                on_text_chunk=on_stream_chunk,
             )
 
         if method in (
@@ -483,10 +507,28 @@ class UnixSocketDaemon:
                 if not raw_line:
                     return
                 req_id = None
+                w_lock = threading.Lock()
                 try:
                     req = json.loads(raw_line.decode("utf-8"))
                     req_id = req.get("id")
-                    result = svc.handle(str(req["method"]), req.get("params") or {})
+                    want_stream = bool(req.get("stream", False))
+
+                    def _emit_stream_chunk(chunk_text: str) -> None:
+                        if not chunk_text:
+                            return
+                        evt = {"id": req_id, "stream_chunk": chunk_text}
+                        with w_lock:
+                            try:
+                                self.wfile.write((json.dumps(evt) + "\n").encode("utf-8"))
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, OSError):
+                                pass
+
+                    result = svc.handle(
+                        str(req["method"]),
+                        req.get("params") or {},
+                        on_stream_chunk=_emit_stream_chunk if want_stream else None,
+                    )
                     resp = {"id": req_id, "ok": True, "result": result}
                 except Exception as exc:
                     resp = {
@@ -494,11 +536,12 @@ class UnixSocketDaemon:
                         "ok": False,
                         "error": {"type": type(exc).__name__, "message": str(exc)},
                     }
-                try:
-                    self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    pass
+                with w_lock:
+                    try:
+                        self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
 
         with _short_unix_socket_addr(self.socket_path) as bind_addr:
             self._server = _ThreadedUnixStreamServer(bind_addr, Handler)
@@ -563,7 +606,13 @@ class BridgeClient:
         self.allow_direct_fallback = allow_direct_fallback
         self.subagent_exec_fn = subagent_exec_fn
 
-    def call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def call(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        on_stream_chunk: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
         req_id = f"rpc_{uuid.uuid4().hex[:8]}"
         if os.path.exists(self.cfg.socket_path):
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -571,21 +620,32 @@ class BridgeClient:
                 sock.settimeout(self.cfg.socket_request_timeout_seconds)
                 with _short_unix_socket_addr(self.cfg.socket_path) as conn_addr:
                     sock.connect(conn_addr)
-                payload = json.dumps({"id": req_id, "method": method, "params": params or {}}) + "\n"
-                sock.sendall(payload.encode("utf-8"))
-                buf = bytearray()
-                while True:
-                    chunk = sock.recv(65536)
-                    if not chunk:
+                req_obj: Dict[str, Any] = {"id": req_id, "method": method, "params": params or {}}
+                if on_stream_chunk is not None:
+                    req_obj["stream"] = True
+                sock.sendall((json.dumps(req_obj) + "\n").encode("utf-8"))
+                with sock.makefile("rb") as rfile:
+                    final_resp: Optional[Dict[str, Any]] = None
+                    for raw_line in rfile:
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        pkt = json.loads(line)
+                        if "stream_chunk" in pkt:
+                            if on_stream_chunk is not None:
+                                try:
+                                    on_stream_chunk(str(pkt["stream_chunk"]))
+                                except Exception:
+                                    pass
+                            continue
+                        final_resp = pkt
                         break
-                    buf.extend(chunk)
-                    if b"\n" in chunk:
-                        break
-                resp = json.loads(buf.decode("utf-8").splitlines()[0])
-                if not resp.get("ok"):
-                    err = resp.get("error") or {}
+                if final_resp is None:
+                    raise socket.error("Empty response from GemmaOS UNIX socket")
+                if not final_resp.get("ok"):
+                    err = final_resp.get("error") or {}
                     raise RuntimeError(f"{err.get('type', 'RpcError')}: {err.get('message', 'Unknown error')}")
-                result = dict(resp["result"])
+                result = dict(final_resp["result"])
                 result["_transport"] = "unix_socket"
                 return result
             except socket.error:
@@ -599,7 +659,7 @@ class BridgeClient:
 
         svc = GemmaOSService(self.cfg, subagent_exec_fn=self.subagent_exec_fn)
         try:
-            res = dict(svc.handle(method, params))
+            res = dict(svc.handle(method, params, on_stream_chunk=on_stream_chunk))
             res["_transport"] = "direct_sqlite_wal"
             return res
         finally:

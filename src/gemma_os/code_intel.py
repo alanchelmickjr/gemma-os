@@ -81,46 +81,60 @@ def _compact_ws(text: str) -> str:
     return " ".join(text.strip().split())
 
 
-def _format_py_args(args: ast.arguments) -> str:
+def _unparse_py_expr(node: ast.AST, source: str = "") -> str:
+    if hasattr(ast, "unparse"):
+        return str(getattr(ast, "unparse")(node))
+    if source and hasattr(ast, "get_source_segment"):
+        seg = ast.get_source_segment(source, node)
+        if seg:
+            return _compact_ws(seg)
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return f"{_unparse_py_expr(node.value, source)}.{node.attr}"
+    return "..."
+
+
+def _format_py_args(args: ast.arguments, source: str = "") -> str:
     parts: List[str] = []
     pos_args = list(args.posonlyargs) + list(args.args)
     defaults_offset = len(pos_args) - len(args.defaults)
     for idx, a in enumerate(pos_args):
         piece = a.arg
         if a.annotation is not None:
-            piece += f": {ast.unparse(a.annotation)}"
+            piece += f": {_unparse_py_expr(a.annotation, source)}"
         if idx >= defaults_offset:
             piece += "=..."
         parts.append(piece)
     if args.vararg is not None:
         va = f"*{args.vararg.arg}"
         if args.vararg.annotation is not None:
-            va += f": {ast.unparse(args.vararg.annotation)}"
+            va += f": {_unparse_py_expr(args.vararg.annotation, source)}"
         parts.append(va)
     elif args.kwonlyargs:
         parts.append("*")
     for ka, kd in zip(args.kwonlyargs, args.kw_defaults):
         piece = ka.arg
         if ka.annotation is not None:
-            piece += f": {ast.unparse(ka.annotation)}"
+            piece += f": {_unparse_py_expr(ka.annotation, source)}"
         if kd is not None:
             piece += "=..."
         parts.append(piece)
     if args.kwarg is not None:
         kw = f"**{args.kwarg.arg}"
         if args.kwarg.annotation is not None:
-            kw += f": {ast.unparse(args.kwarg.annotation)}"
+            kw += f": {_unparse_py_expr(args.kwarg.annotation, source)}"
         parts.append(kw)
     joined = ", ".join(parts)
     return joined if len(joined) <= 110 else joined[:107] + "..."
 
 
-def _format_py_func(node: ast.AST) -> Dict[str, Any]:
+def _format_py_func(node: ast.AST, source: str = "") -> Dict[str, Any]:
     assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
-    ret = f" -> {ast.unparse(node.returns)}" if node.returns is not None else ""
-    sig = f"{prefix} {node.name}({_format_py_args(node.args)}){ret}"
-    decs = [f"@{ast.unparse(d)}" for d in node.decorator_list[:3]]
+    ret = f" -> {_unparse_py_expr(node.returns, source)}" if node.returns is not None else ""
+    sig = f"{prefix} {node.name}({_format_py_args(node.args, source)}){ret}"
+    decs = [f"@{_unparse_py_expr(d, source)}" for d in node.decorator_list[:3]]
     return {
         "kind": "async_function" if isinstance(node, ast.AsyncFunctionDef) else "function",
         "name": node.name,
@@ -163,14 +177,14 @@ def analyze_python_source(source: str, path: str) -> Dict[str, Any]:
                 typed_funcs += 1
             if isinstance(node, ast.AsyncFunctionDef):
                 idioms.add("async/await")
-            f_item = _format_py_func(node)
+            f_item = _format_py_func(node, source)
             for d in f_item["decorators"]:
                 if "contextmanager" in d:
                     idioms.add("contextmanager")
             symbols.append(f_item)
         elif isinstance(node, ast.ClassDef):
-            bases = [ast.unparse(b) for b in node.bases]
-            decs = [f"@{ast.unparse(d)}" for d in node.decorator_list[:3]]
+            bases = [_unparse_py_expr(b, source) for b in node.bases]
+            decs = [f"@{_unparse_py_expr(d, source)}" for d in node.decorator_list[:3]]
             if any("dataclass" in d for d in decs):
                 idioms.add("dataclass")
             if any(b in ("Protocol", "ABC") or b.endswith((".Protocol", ".ABC")) for b in bases):
@@ -183,7 +197,7 @@ def analyze_python_source(source: str, path: str) -> Dict[str, Any]:
                         typed_funcs += 1
                     if isinstance(child, ast.AsyncFunctionDef):
                         idioms.add("async/await")
-                    m_info = _format_py_func(child)
+                    m_info = _format_py_func(child, source)
                     methods.append(
                         {
                             "name": m_info["name"],

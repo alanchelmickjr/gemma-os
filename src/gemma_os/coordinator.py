@@ -5,15 +5,17 @@ never contend simultaneously for unified LPDDR4x bandwidth), dynamic Free-RAM
 continuous temporal context, and asynchronous post-turn Steward culling & digestion.
 """
 
+import collections
 import contextlib
 import fcntl
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple
 
 from .config import GemmaOSConfig
 from .gates import StorageBoundaryGate
@@ -99,15 +101,18 @@ class SingleBusGpuArbiter:
         gate.assert_allowed_storage_path(self._lock_file_path, purpose="create GPU bus lockfile")
 
     @contextlib.contextmanager
-    def acquire_gpu_phase(self, phase_name: str) -> Iterator[str]:
+    def acquire_gpu_phase(self, phase_name: str) -> Iterator[float]:
+        """Acquires cross-process GPU phase mutex and yields lock wait duration in ms."""
+        t_wait0 = time.monotonic()
         if not self.enabled:
-            yield phase_name
+            yield 0.0
             return
         with self._thread_lock:
             fd = os.open(self._lock_file_path, os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
-                yield phase_name
+                wait_ms = round((time.monotonic() - t_wait0) * 1000.0, 2)
+                yield wait_ms
             finally:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_UN)
@@ -236,23 +241,70 @@ def build_pipeline_waterfall(
     }
 
 
+_SENTENCE_STREAM_BREAK_RE = re.compile(r"([.!?]+|\n+)\s+")
+_FIRST_CLAUSE_BREAK_RE = re.compile(r"([:;—\u2014]|,\s+|\s+-\s+)\s*")
+
+
+def pop_streamable_speech_clause(
+    buffer: str,
+    *,
+    first_clause: bool = False,
+) -> Tuple[Optional[str], str]:
+    """Extracts the next ready spoken clause from a live LLM token buffer for low-latency TTS.
+
+    For the very first clause (`first_clause=True`), splits eagerly on natural prosodic clause
+    pauses (`:`, `;`, `—`, `, `) once >= 18 chars (~4-6 words) are buffered so Kokoro TTS starts
+    synthesizing ~0.7s into LLM generation instead of waiting for a 30-word paragraph period.
+    """
+    if not buffer:
+        return None, ""
+
+    m_sent = _SENTENCE_STREAM_BREAK_RE.search(buffer)
+    if m_sent is not None:
+        cut_end = m_sent.start(0) + len(m_sent.group(1))
+        candidate = buffer[:cut_end].strip()
+        if len(candidate) >= 4:
+            return candidate, buffer[m_sent.end() :]
+
+    if first_clause and len(buffer) >= 34:
+        m_clause = _FIRST_CLAUSE_BREAK_RE.search(buffer, 18)
+        if m_clause is not None and (len(buffer) - m_clause.end()) >= 5:
+            cut_end = m_clause.start(0) + len(m_clause.group(1).rstrip())
+            candidate = buffer[:cut_end].strip()
+            if len(candidate) >= 14:
+                return candidate, buffer[m_clause.end() :]
+        if len(buffer) >= 86:
+            sp = buffer.rfind(" ", 32, 80)
+            if sp > 0:
+                return buffer[:sp].strip(), buffer[sp + 1 :]
+
+    return None, buffer
+
+
 def append_pipeline_tts_stage(
     pipeline_timings: Optional[Dict[str, Any]],
     tts_first_audio_ms: float,
+    *,
+    tts_start_ms: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Appends or updates the final `Kokoro TTS -> Audio` stage once first audio hits the speaker."""
+    """Appends or updates the final `Kokoro TTS -> Audio` stage once first audio hits the speaker.
+
+    Supports parallel overlapping `tts_start_ms` when SSE token streaming starts Kokoro synthesis
+    mid-generation before the 26B finishes trailing sentences!
+    """
     base = dict(pipeline_timings or {"channel": "VOICE", "stages": []})
     existing = [s for s in (base.get("stages") or []) if isinstance(s, dict) and s.get("id") != "tts_first_out"]
-    cursor_ms = float(existing[-1]["end_ms"]) if existing else 0.0
+    last_end_ms = float(existing[-1]["end_ms"]) if existing else 0.0
+    start_ms = round(max(0.0, float(tts_start_ms)), 1) if tts_start_ms is not None else last_end_ms
     dur = round(max(0.1, float(tts_first_audio_ms)), 1)
-    end_ms = round(cursor_ms + dur, 1)
+    audio_out_ms = round(start_ms + dur, 1)
     existing.append(
         {
             "id": "tts_first_out",
             "label": f"{len(existing) + 1}. Kokoro TTS -> Audio",
-            "start_ms": round(cursor_ms, 1),
+            "start_ms": start_ms,
             "duration_ms": dur,
-            "end_ms": end_ms,
+            "end_ms": audio_out_ms,
         }
     )
     speech_ms = 0.0
@@ -260,9 +312,11 @@ def append_pipeline_tts_stage(
         if s.get("id") == "speech_audio":
             speech_ms = float(s.get("duration_ms") or 0.0)
             break
+    max_span_ms = max([audio_out_ms] + [float(s.get("end_ms") or 0.0) for s in existing])
     base["stages"] = existing
-    base["total_span_ms"] = end_ms
-    base["response_after_speech_ms"] = round(max(0.0, end_ms - speech_ms), 1)
+    base["speak_to_audio_ms"] = audio_out_ms
+    base["total_span_ms"] = round(max_span_ms, 1)
+    base["response_after_speech_ms"] = round(max(0.0, audio_out_ms - speech_ms), 1)
     return base
 def _append_steward_audit_log(cfg: GemmaOSConfig, msg: str) -> None:
     os.makedirs(cfg.log_dir, exist_ok=True)
@@ -301,6 +355,24 @@ class CooperativeCoordinator:
             memory_graph=self.graph,
         )
         self.ram_context = ram_context or FreeRamContextManager(cfg, graph)
+        self._diag_lock = threading.Lock()
+        self._executive_diag_ring: Deque[Dict[str, Any]] = collections.deque(maxlen=30)
+        self._steward_diag_ring: Deque[Dict[str, Any]] = collections.deque(maxlen=30)
+        self._steward_inflight = 0
+
+    def get_diagnostics_snapshot(self) -> Dict[str, Any]:
+        """High-level Orchestrator, Executive KV-Cache, Steward Digest, and GPU-Arbiter X-ray telemetry."""
+        with self._diag_lock:
+            exec_events = list(self._executive_diag_ring)
+            steward_events = list(self._steward_diag_ring)
+            inflight = self._steward_inflight
+        return {
+            "timestamp_epoch": time.time(),
+            "steward_digests_inflight": inflight,
+            "executive_recent": exec_events[-12:],
+            "steward_recent": steward_events[-12:],
+            "ram_context": self.ram_context.get_status(),
+        }
 
     def _post_chat_completion(
         self,
@@ -330,6 +402,160 @@ class CooperativeCoordinator:
         )
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def _post_chat_completion_streaming(
+        self,
+        *,
+        host: str,
+        port: int,
+        messages: List[Dict[str, str]],
+        enable_thinking: bool,
+        max_tokens: int,
+        temperature: float,
+        timeout_sec: float,
+        on_text_chunk: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        """Streams SSE tokens from llama-server, emitting spoken clauses mid-generation while guarding <tool_call>."""
+        # Respect unit-test monkeypatches on self._post_chat_completion transparently
+        bound_fn = getattr(self._post_chat_completion, "__func__", None)
+        if on_text_chunk is None or bound_fn is not CooperativeCoordinator._post_chat_completion:
+            resp = self._post_chat_completion(
+                host=host,
+                port=port,
+                messages=messages,
+                enable_thinking=enable_thinking,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                timeout_sec=timeout_sec,
+            )
+            if on_text_chunk is not None:
+                txt = str((resp.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+                if txt and "<tool_call" not in txt and not txt.lstrip().startswith(("{", "```")):
+                    on_text_chunk(txt)
+            return resp
+
+        url = f"http://{host}:{port}/v1/chat/completions"
+        payload = json.dumps(
+            {
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "cache_prompt": True,
+                "stream": True,
+                "timings_per_token": True,
+                "stream_options": {"include_usage": True},
+                "chat_template_kwargs": {"enable_thinking": enable_thinking},
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+
+        content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        stream_buf = ""
+        full_so_far = ""
+        suppress_audio = False
+        emitted_clauses = 0
+        first_chunk_mono: Optional[float] = None
+        last_usage: Dict[str, Any] = {}
+        last_timings: Dict[str, Any] = {}
+
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            for raw_bytes in resp:
+                line = raw_bytes.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    pkt = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+
+                if isinstance(pkt.get("usage"), dict):
+                    last_usage = pkt["usage"]
+                if isinstance(pkt.get("timings"), dict):
+                    last_timings = pkt["timings"]
+
+                choices = pkt.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                r_tok = delta.get("reasoning_content")
+                if r_tok:
+                    reasoning_parts.append(str(r_tok))
+                c_tok = delta.get("content")
+                if not c_tok:
+                    continue
+
+                tok_str = str(c_tok)
+                content_parts.append(tok_str)
+                full_so_far += tok_str
+                if suppress_audio:
+                    continue
+
+                stream_buf += tok_str
+                lead = full_so_far.lstrip()
+                if not lead:
+                    continue
+                if lead.startswith(("<tool", "```", "{", "[TOOL")) or "<tool_call" in full_so_far:
+                    suppress_audio = True
+                    tc_pos = stream_buf.find("<tool_call")
+                    if tc_pos > 0:
+                        prefix_clean = stream_buf[:tc_pos].strip()
+                        if len(prefix_clean) >= 8:
+                            if first_chunk_mono is None:
+                                first_chunk_mono = time.monotonic()
+                            emitted_clauses += 1
+                            on_text_chunk(prefix_clean)
+                    stream_buf = ""
+                    continue
+
+                # Hold back the first ~22 non-whitespace chars (~4 tokens = 0.4s) to rule out tool JSON
+                if emitted_clauses == 0 and len(lead) < 22:
+                    continue
+
+                while True:
+                    clause, remainder = pop_streamable_speech_clause(
+                        stream_buf,
+                        first_clause=(emitted_clauses == 0),
+                    )
+                    if clause is None:
+                        break
+                    stream_buf = remainder
+                    if first_chunk_mono is None:
+                        first_chunk_mono = time.monotonic()
+                    emitted_clauses += 1
+                    on_text_chunk(clause)
+
+        if not suppress_audio and stream_buf.strip():
+            rem = stream_buf.strip()
+            if "<tool_call" in rem:
+                rem = rem.split("<tool_call", 1)[0].strip()
+            if rem and not rem.lstrip().startswith(("<tool", "```", "{", "[TOOL")):
+                if first_chunk_mono is None:
+                    first_chunk_mono = time.monotonic()
+                emitted_clauses += 1
+                on_text_chunk(rem)
+
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": "".join(content_parts),
+                        "reasoning_content": "".join(reasoning_parts),
+                    }
+                }
+            ],
+            "usage": last_usage,
+            "timings": last_timings,
+            "_first_chunk_mono": first_chunk_mono,
+            "_emitted_clauses": emitted_clauses,
+        }
 
     def curate_pre_turn_frame(
         self,
@@ -454,9 +680,15 @@ class CooperativeCoordinator:
         ]
 
         parsed: Optional[Dict[str, Any]] = None
+        steward_wait_ms = 0.0
+        steward_eval_ms = 0.0
         if self.cfg.steward_postturn_digest_enabled:
+            with self._diag_lock:
+                self._steward_inflight += 1
             try:
-                with self.arbiter.acquire_gpu_phase("PHASE_STEWARD_DIGEST"):
+                with self.arbiter.acquire_gpu_phase("PHASE_STEWARD_DIGEST") as lock_wait_ms:
+                    steward_wait_ms = float(lock_wait_ms)
+                    t_st0 = time.monotonic()
                     resp = self._post_chat_completion(
                         host=self.cfg.steward_host,
                         port=self.cfg.steward_port,
@@ -478,10 +710,14 @@ class CooperativeCoordinator:
                         temperature=0.1,
                         timeout_sec=self.cfg.steward_digest_timeout_seconds,
                     )
+                    steward_eval_ms = round((time.monotonic() - t_st0) * 1000.0, 1)
                 raw_content = str(resp["choices"][0]["message"].get("content") or "")
                 parsed = _extract_first_json_object(raw_content)
             except (OSError, urllib.error.URLError, KeyError, ValueError):
                 parsed = None
+            finally:
+                with self._diag_lock:
+                    self._steward_inflight = max(0, self._steward_inflight - 1)
 
         should_store = bool(heur["should_store"])
         kind = str(heur["kind"])
@@ -589,6 +825,20 @@ class CooperativeCoordinator:
                 digest_node_id=stored_node_id,
             )
 
+        with self._diag_lock:
+            self._steward_diag_ring.append(
+                {
+                    "timestamp_epoch": time.time(),
+                    "turn_id": turn_id,
+                    "gpu_lock_wait_ms": steward_wait_ms,
+                    "steward_eval_ms": steward_eval_ms,
+                    "should_store": should_store,
+                    "pinned_high_value": pin_hv,
+                    "salience_score": sal_est,
+                    "stored_node_id": stored_node_id,
+                }
+            )
+
         return {
             "turn_id": turn_id,
             "stored_node_id": stored_node_id,
@@ -624,6 +874,7 @@ class CooperativeCoordinator:
         max_tokens: int = 1024,
         temperature: float = 0.2,
         upstream_timings: Optional[Dict[str, Any]] = None,
+        on_text_chunk: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         """PHASE_EXECUTIVE: Executive 26B-A4B with continuous Free-RAM temporal context & bwrap tools."""
         turn_t0 = time.monotonic()
@@ -641,33 +892,70 @@ class CooperativeCoordinator:
         temporal_ctx = self.ram_context.compose_temporal_context(safe_message, now_epoch=now_epoch)
         memory_frame_ms = round((time.monotonic() - t_mem0) * 1000.0, 2)
 
-        voice_hint = (
-            "\n\nVOICE_CHANNEL_DIRECTIVE: The operator is speaking over full-duplex voice (transcribed by local acoustic STT): "
-            "reply naturally in 1-3 crisp spoken sentences without markdown tables. "
-            "DEFAULT STT-ERROR TOLERANCE: Automatically compensate for minor STT phonetic near-misses, homophones, "
-            "or clipped leading consonants using active system and project context (for example, 'daatus report' -> "
-            "'status report', 'waycor' -> 'wakeword', 'b wrap' -> 'bwrap', 'jim a prime' -> 'Gemma-Prime') "
-            "without asking pedantic clarification unless an action would be destructive."
-            if ch == "VOICE"
-            else ""
+        # 1. 100% KV-Prefix-Stable System Message:
+        # Static Identity + Unified Voice/STT Rule + Tool Schemas + Sorted Rules + Sorted Open Loops +
+        # Query-Independent RAM-Pinned History + Block-Anchored Append-Only Dialogue Stream!
+        rules_list = sorted(str(r) for r in (frame.get("enforced_rules") or []) if r)
+        loops_list = sorted(
+            (
+                f"{lp.get('loop_id', '')}: {lp.get('summary', '')}"
+                for lp in (frame.get("open_loops") or [])
+                if isinstance(lp, dict)
+            )
         )
-        # Keep static header + block-anchored temporal dialogue stream FIRST so Voice and Text
-        # turns share 100% of the multi-thousand-token KV cache prefix!
-        system_context = (
+        static_sys_parts: List[str] = [
             "You are Gemma-Prime (GemmaOS 26B-A4B Executive ML & Code Co-Architect running locally on Alan's 64 GB Jetson AGX Xavier; "
             f"voice wake-phrase: '{self.cfg.voice_wakeword_phrase}'). "
             "Speak naturally, directly, and concisely like a sharp human engineering partner—NEVER output fake sci-fi headers like "
             "'[SYSTEM STATUS: ...]' or '[MODE: ...]'. Respect enforced_rules, track open_loops & temporal context accurately, "
-            "and use your Bubblewrap tools whenever live repo, system, LAN, or web verification helps."
+            "and use your Bubblewrap tools whenever live repo, system, LAN, or web verification helps.\n"
+            "VOICE & STT CHANNEL PROTOCOL (DEFAULT STT-ERROR TOLERANCE): Whenever `[CHANNEL=VOICE` is indicated on the user turn, "
+            "reply naturally in 1-3 crisp spoken sentences without markdown tables, and automatically compensate for minor STT "
+            "phonetic near-misses or homophones ('daatus report' -> 'status report', 'waycor' -> 'wakeword', 'b wrap' -> 'bwrap', "
+            "'jim a prime' -> 'Gemma-Prime') without pedantic clarification unless an action would be destructive."
             + (_EXECUTIVE_TOOLS_PROMPT if tools_active else "")
-            + "\n\n"
-            + temporal_ctx["context_block"]
-            + voice_hint
-            + f"\n\nATTENTION_FRAME_JSON:\n{json.dumps(frame, separators=(',', ':'))}"
-        )
+        ]
+        if rules_list:
+            static_sys_parts.append("ENFORCED_STANDING_RULES:\n" + "\n".join(f"- {r}" for r in rules_list))
+        if loops_list:
+            static_sys_parts.append("OPEN_COMMITMENT_LOOPS:\n" + "\n".join(f"- {lp}" for lp in loops_list))
+        static_hist = str(temporal_ctx.get("static_prefix_block") or "").strip()
+        if static_hist:
+            static_sys_parts.append(static_hist)
+        system_context = "\n\n".join(static_sys_parts)
+
+        # 2. Compact Per-Turn User Envelope (~160-220 tokens at the very tail of KV cache):
+        prop = frame.get("proprioception") or {}
+        recall_cap = 4 if ch == "VOICE" else 6
+        recalls_raw = (frame.get("causal_recalls") or [])[:recall_cap]
+        recall_lines = [
+            f"- [{rc.get('kind', 'MEM')} {rc.get('node_id', '')} sal={float(rc.get('salience', 0.0)):.2f}] "
+            f"{str(rc.get('summary', ''))[:210]}"
+            for rc in recalls_raw
+            if isinstance(rc, dict)
+        ]
+        user_env_parts: List[str] = [
+            f"{temporal_ctx.get('dynamic_tail_block', '')} "
+            f"[CHANNEL={ch} | MODE={frame.get('mode', 'ARCHITECT_READ_ONLY')} | BRANCH={prop.get('git_branch', 'unknown')}]".strip()
+        ]
+        if recall_lines:
+            user_env_parts.append("ACTIVE_CAUSAL_RECALLS:\n" + "\n".join(recall_lines))
+        if frame.get("job_spine_active"):
+            spine_brief = "; ".join(
+                f"{t.get('task_id')}:{t.get('state')} ({str(t.get('title', ''))[:60]})"
+                for t in (frame.get("job_spine_active") or [])[:4]
+                if isinstance(t, dict)
+            )
+            if spine_brief:
+                user_env_parts.append(f"ACTIVE_JOB_SPINE: {spine_brief}")
+        if frame.get("pending_supervision"):
+            user_env_parts.append(f"PENDING_SUPERVISION: {json.dumps(frame['pending_supervision'], separators=(',', ':'))[:260]}")
+        user_env_parts.append(f"Operator: {safe_message}")
+        user_turn_content = "\n".join(user_env_parts)
+
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": system_context},
-            {"role": "user", "content": safe_message},
+            {"role": "user", "content": user_turn_content},
         ]
 
         tool_trace: List[Dict[str, Any]] = []
@@ -676,31 +964,57 @@ class CooperativeCoordinator:
         content_str = ""
         reasoning_str = ""
         total_prompt_tokens = 0
+        total_cached_tokens = 0
+        total_eval_prompt_tokens = 0
         total_completion_tokens = 0
         total_pred_ms = 0.0
         total_prefill_ms = 0.0
         total_tool_ms = 0.0
+        total_gpu_wait_ms = 0.0
+        first_chunk_ms: Optional[float] = None
 
         for step_idx in range(max_steps + 1):
             step_t0 = time.monotonic()
-            with self.arbiter.acquire_gpu_phase("PHASE_EXECUTIVE"):
-                resp = self._post_chat_completion(
-                    host=self.cfg.executive_host,
-                    port=self.cfg.executive_port,
-                    messages=messages,
-                    enable_thinking=enable_thinking,
-                    max_tokens=eff_max_tokens,
-                    temperature=temperature,
-                    timeout_sec=self.cfg.http_request_timeout_seconds,
-                )
+            with self.arbiter.acquire_gpu_phase("PHASE_EXECUTIVE") as gpu_wait:
+                total_gpu_wait_ms += float(gpu_wait)
+                if on_text_chunk is not None:
+                    resp = self._post_chat_completion_streaming(
+                        host=self.cfg.executive_host,
+                        port=self.cfg.executive_port,
+                        messages=messages,
+                        enable_thinking=enable_thinking,
+                        max_tokens=eff_max_tokens,
+                        temperature=temperature,
+                        timeout_sec=self.cfg.http_request_timeout_seconds,
+                        on_text_chunk=on_text_chunk,
+                    )
+                else:
+                    resp = self._post_chat_completion(
+                        host=self.cfg.executive_host,
+                        port=self.cfg.executive_port,
+                        messages=messages,
+                        enable_thinking=enable_thinking,
+                        max_tokens=eff_max_tokens,
+                        temperature=temperature,
+                        timeout_sec=self.cfg.http_request_timeout_seconds,
+                    )
             step_ms = (time.monotonic() - step_t0) * 1000.0
+            if first_chunk_ms is None and resp.get("_first_chunk_mono") is not None:
+                first_chunk_ms = round((float(resp["_first_chunk_mono"]) - turn_t0) * 1000.0, 1)
+
             choice_msg = resp["choices"][0]["message"]
             content_str = str(choice_msg.get("content") or "").strip()
             reasoning_str = str(choice_msg.get("reasoning_content") or "").strip()
 
             usage = resp.get("usage") or {}
             timings = resp.get("timings") or {}
-            p_tok = int(usage.get("prompt_tokens") or timings.get("prompt_n") or 0)
+            cache_n = int(
+                timings.get("cache_n")
+                or (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                or 0
+            )
+            eval_p_n = int(timings.get("prompt_n") or 0)
+            p_tok = int(usage.get("prompt_tokens") or (cache_n + eval_p_n) or 0)
             c_tok = int(
                 usage.get("completion_tokens")
                 or timings.get("predicted_n")
@@ -713,6 +1027,8 @@ class CooperativeCoordinator:
                 pref_ms = step_ms * 0.35
                 pred_ms = step_ms * 0.65
             total_prompt_tokens = max(total_prompt_tokens, p_tok)
+            total_cached_tokens = max(total_cached_tokens, cache_n)
+            total_eval_prompt_tokens += eval_p_n
             total_completion_tokens += c_tok
             total_prefill_ms += max(0.1, pref_ms)
             total_pred_ms += max(0.5, pred_ms)
@@ -777,6 +1093,10 @@ class CooperativeCoordinator:
                 fin_content = str(fin_choice.get("content") or "").strip()
                 if fin_content:
                     content_str = fin_content
+                    if on_text_chunk is not None:
+                        if first_chunk_ms is None:
+                            first_chunk_ms = round((time.monotonic() - turn_t0) * 1000.0, 1)
+                        on_text_chunk(fin_content)
                     fin_usage = fin_resp.get("usage") or {}
                     fin_timings = fin_resp.get("timings") or {}
                     total_completion_tokens += int(
@@ -834,6 +1154,29 @@ class CooperativeCoordinator:
                 else:
                     self.digest_completed_turn(turn_rec, pre_ingested_node_id=pre_node)
 
+        denom_kv = max(1, total_cached_tokens + total_eval_prompt_tokens)
+        kv_hit_ratio = round(total_cached_tokens / float(denom_kv), 4) if total_cached_tokens > 0 else 0.0
+        with self._diag_lock:
+            self._executive_diag_ring.append(
+                {
+                    "timestamp_epoch": now_epoch,
+                    "turn_id": turn_id,
+                    "channel": ch,
+                    "gpu_lock_wait_ms": round(total_gpu_wait_ms, 2),
+                    "memory_frame_ms": memory_frame_ms,
+                    "cached_tokens": total_cached_tokens,
+                    "eval_prompt_tokens": total_eval_prompt_tokens,
+                    "kv_hit_ratio": kv_hit_ratio,
+                    "prefill_ms": round(total_prefill_ms, 1),
+                    "first_chunk_ms": first_chunk_ms,
+                    "decode_ms": round(total_pred_ms, 1),
+                    "tool_exec_ms": round(total_tool_ms, 1),
+                    "completion_tokens": total_completion_tokens,
+                    "tokens_per_sec": tok_per_sec,
+                    "tool_steps": len(tool_trace),
+                }
+            )
+
         return {
             "turn_id": turn_id,
             "created_at_epoch": now_epoch,
@@ -842,6 +1185,10 @@ class CooperativeCoordinator:
             "reasoning_content": reasoning_str,
             "tool_calls": tool_trace,
             "prompt_tokens": total_prompt_tokens,
+            "cached_tokens": total_cached_tokens,
+            "eval_prompt_tokens": total_eval_prompt_tokens,
+            "kv_hit_ratio": kv_hit_ratio,
+            "first_chunk_ms": first_chunk_ms,
             "completion_tokens": total_completion_tokens,
             "elapsed_ms": wall_elapsed_ms,
             "tokens_per_sec": tok_per_sec,

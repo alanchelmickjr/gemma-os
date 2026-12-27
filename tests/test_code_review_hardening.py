@@ -8,18 +8,25 @@ from typing import Any, Dict
 
 from gemma_os.chat_session import ConversationalSession
 from gemma_os.config import GemmaOSConfig
-from gemma_os.coordinator import append_pipeline_tts_stage, build_pipeline_waterfall
+from gemma_os.coordinator import (
+    append_pipeline_tts_stage,
+    build_pipeline_waterfall,
+    pop_streamable_speech_clause,
+)
 from gemma_os.duplex_audio import (
     _KOKORO_VOICES,
     _atomic_write_json,
     _read_json_if_exists,
     _update_control_json_locked,
     should_extend_wake_window_after_tts,
+    split_sentences_for_streaming,
 )
 from gemma_os.gates import ArchitectReadOnlyGate, GateViolationError, WriteLease
+from gemma_os.memory_graph import SalienceMemoryGraph
 from gemma_os.orchestrator import LongTermConsolidationWorker, _ActivityTrackingService
+from gemma_os.ram_context import FreeRamContextManager
 from gemma_os.salience import SalienceSignals
-from gemma_os.socket_bridge import BridgeClient
+from gemma_os.socket_bridge import BridgeClient, GemmaOSService, UnixSocketDaemon
 from gemma_os.wakeword import (
     apply_thread_or_process_affinity,
     compute_background_yield_cores,
@@ -279,6 +286,76 @@ class CodeReviewHardeningTest(unittest.TestCase):
         hist = client.call("chat_history", {"limit": 5})["turns"]
         self.assertEqual(hist[-1]["pipeline_timings"]["stages"][-1]["id"], "tts_first_out")
         self.assertAlmostEqual(hist[-1]["pipeline_timings"]["stages"][-1]["duration_ms"], 290.0, places=1)
+
+    def test_kv_prefix_invariance_clause_streaming_and_orchestrator_diagnostics(self) -> None:
+        # 1. Static KV prefix must stay 100% byte-for-byte identical across arbitrary user questions
+        graph = SalienceMemoryGraph(self.cfg)
+        try:
+            tight_cfg = dataclasses.replace(self.cfg, ram_context_min_prompt_tokens=900, ram_context_max_prompt_tokens=1400)
+            mgr = FreeRamContextManager(tight_cfg, graph, ram_probe_fn=lambda: (65536, 9000))
+            base_t = 1_798_300_000.0
+            for idx in range(14):
+                tr = graph.append_dialogue_turn(
+                    user_text=f"Important architecture decision #{idx} about topic_{idx} and module_{idx}",
+                    reply_text=f"Locked architectural decision #{idx} into persistent memory.",
+                    channel="VOICE",
+                    salience_score=0.88 - (0.01 * (idx % 4)),
+                    pinned_high_value=True,
+                    now_epoch=base_t + idx * 90.0,
+                )
+                mgr.record_turn(tr)
+
+            ctx_a = mgr.compose_temporal_context("Tell me about topic_1 and module_1", now_epoch=base_t + 3600.0)
+            ctx_b = mgr.compose_temporal_context("Completely different question about weather", now_epoch=base_t + 3900.0)
+            self.assertTrue(ctx_a["static_prefix_block"])
+            self.assertEqual(ctx_a["static_prefix_block"], ctx_b["static_prefix_block"])
+        finally:
+            graph.close()
+
+        # 2. Sub-sentence lead-in clause chunking breaks long colon/comma openers into a fast first chunk
+        long_opener = (
+            "The standout story today is a significant geopolitical development: "
+            "the Taiwan Defense Ministry is actively studying AI Fusion to accelerate early warning systems."
+        )
+        chunks = split_sentences_for_streaming(long_opener, fast_first_clause=True)
+        self.assertGreaterEqual(len(chunks), 2)
+        self.assertTrue(chunks[0].endswith(":"))
+        self.assertLess(len(chunks[0]), 80)
+
+        c0, rem = pop_streamable_speech_clause(long_opener, first_clause=True)
+        self.assertIsNotNone(c0)
+        self.assertTrue(str(c0).endswith(":"))
+        self.assertIn("Taiwan Defense Ministry", rem)
+
+        # 3. Live UNIX socket streaming + parallel overlapping Gantt TTS stage + orchestrator_diagnostics
+        svc = GemmaOSService(self.cfg)
+        svc.coordinator._post_chat_completion = lambda **_kw: {  # type: ignore[method-assign]
+            "choices": [{"message": {"content": "Copy that, Alan: streaming pipeline online."}}],
+            "usage": {"prompt_tokens": 3200, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 2960}},
+            "timings": {"cache_n": 2960, "prompt_n": 240, "prompt_ms": 1350.0, "predicted_n": 9, "predicted_ms": 820.0},
+        }
+        daemon = UnixSocketDaemon(self.cfg, service=svc)
+        daemon.start_in_background()
+        try:
+            client = BridgeClient(self.cfg, allow_direct_fallback=False)
+            streamed: list = []
+            res = client.call(
+                "consult_architect",
+                {"question": "Latency check", "channel": "VOICE", "async_steward_digest": False},
+                on_stream_chunk=lambda c: streamed.append(c),
+            )
+            self.assertEqual(len(streamed), 1)
+            self.assertIn("Copy that", streamed[0])
+            self.assertGreaterEqual(res["kv_hit_ratio"], 0.90)
+
+            overlapped = append_pipeline_tts_stage(res["pipeline_timings"], 850.0, tts_start_ms=1900.0)
+            self.assertAlmostEqual(overlapped["speak_to_audio_ms"], 2750.0, places=1)
+
+            diag = client.call("orchestrator_diagnostics")
+            self.assertGreaterEqual(len(diag["executive_recent"]), 1)
+            self.assertEqual(diag["executive_recent"][-1]["cached_tokens"], 2960)
+        finally:
+            daemon.shutdown()
 
 
 if __name__ == "__main__":

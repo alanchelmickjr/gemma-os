@@ -14,6 +14,7 @@ Implements Section 4 of docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md:
 import fcntl
 import json
 import os
+import queue
 import re
 
 # Prevent OpenBLAS / MKL / NumExpr multi-thread spinlocks on 30ms streaming matrix ops
@@ -574,9 +575,25 @@ def ensure_powerconf_pulseaudio_endpoints(
     return source_name, sink_name
 
 
-def split_sentences_for_streaming(text: str) -> List[str]:
+_FIRST_CLAUSE_PROSODIC_RE = re.compile(r"([:;—\u2014]|,\s+|\s+-\s+)\s*")
+
+
+def split_sentences_for_streaming(text: str, *, fast_first_clause: bool = True) -> List[str]:
+    """Splits spoken text into streaming synthesis chunks, breaking a long opener at its first prosodic clause."""
     cleaned = re.sub(r"[`*_#>]+", " ", text).strip()
-    parts = [s.strip() for s in _SENTENCE_SPLIT_RE.split(cleaned) if s.strip()]
+    raw_lines = [ln.strip() for ln in re.split(r"\n+", cleaned) if ln.strip()]
+    parts: List[str] = []
+    for ln in raw_lines:
+        parts.extend(s.strip() for s in _SENTENCE_SPLIT_RE.split(ln) if s.strip())
+    if fast_first_clause and parts and len(parts[0]) >= 46:
+        first = parts[0]
+        m = _FIRST_CLAUSE_PROSODIC_RE.search(first, 18)
+        if m is not None and m.start(0) <= 88 and (len(first) - m.end()) >= 14:
+            cut_end = m.start(0) + len(m.group(1).rstrip())
+            head = first[:cut_end].strip()
+            tail = first[m.end() :].strip()
+            if head and tail:
+                parts = [head, tail] + parts[1:]
     return parts
 
 
@@ -663,6 +680,8 @@ class InterruptibleKokoroMouth:
         self._speaking = threading.Event()
         self._active_paplay: Optional[subprocess.Popen] = None
         self._worker: Optional[threading.Thread] = None
+        self._live_queue: Optional["queue.Queue[Optional[str]]"] = None
+        self._live_stream_id = 0
         self._pcm_cache: Dict[str, bytes] = {}
 
     def is_speaking(self) -> bool:
@@ -674,6 +693,12 @@ class InterruptibleKokoroMouth:
             was_speaking = self._speaking.is_set()
             self._barge_in.set()
             self._speaking.clear()
+            q = self._live_queue
+            if q is not None:
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
             proc = self._active_paplay
             if proc is not None and proc.poll() is None:
                 try:
@@ -698,7 +723,7 @@ class InterruptibleKokoroMouth:
     def _synthesize_48k_pcm(self, sentence: str) -> bytes:
         if self.cfg.cpu_pinning_enabled:
             apply_thread_or_process_affinity(
-                self.cfg.voice_tts_cpu_cores,
+                self.tts_cores_spec,
                 pid_or_tid=threading.get_native_id(),
             )
         cached = self._pcm_cache.get(sentence)
@@ -764,7 +789,7 @@ class InterruptibleKokoroMouth:
 
         if self.cfg.cpu_pinning_enabled:
             apply_thread_or_process_affinity(
-                self.cfg.voice_tts_cpu_cores,
+                self.tts_cores_spec,
                 pid_or_tid=threading.get_native_id(),
             )
 
@@ -825,6 +850,156 @@ class InterruptibleKokoroMouth:
         finally:
             was_interrupted = self._barge_in.is_set()
             self._speaking.clear()
+            if on_complete is not None:
+                on_complete(was_interrupted)
+
+    def begin_streaming_utterance(
+        self,
+        *,
+        on_complete: Optional[Callable[[bool], None]] = None,
+        on_first_audio: Optional[Callable[[float], None]] = None,
+        t_req_mono: Optional[float] = None,
+    ) -> int:
+        """Opens a live clause-streaming TTS session fed incrementally while 26B generates tokens."""
+        self.barge_in()
+        if self._worker is not None and self._worker.is_alive():
+            self._worker.join(timeout=1.0)
+
+        q: "queue.Queue[Optional[str]]" = queue.Queue()
+        with self._lock:
+            self._live_stream_id += 1
+            sid = self._live_stream_id
+            self._live_queue = q
+            self._barge_in.clear()
+            self._speaking.set()
+
+        t0 = t_req_mono if t_req_mono is not None else time.monotonic()
+        self._worker = threading.Thread(
+            target=self._live_queue_worker,
+            args=(sid, q, on_complete, on_first_audio, t0),
+            daemon=True,
+        )
+        self._worker.start()
+        return sid
+
+    def feed_streaming_clause(self, stream_id: int, text_chunk: str, *, is_first: bool = False) -> int:
+        """Pushes a streamed LLM clause into Kokoro synthesis immediately."""
+        with self._lock:
+            if stream_id != self._live_stream_id or self._live_queue is None or self._barge_in.is_set():
+                return 0
+            q = self._live_queue
+        sub_clauses = split_sentences_for_streaming(text_chunk, fast_first_clause=is_first)
+        fed = 0
+        for sc in sub_clauses:
+            if sc:
+                q.put(sc)
+                fed += 1
+        return fed
+
+    def end_streaming_utterance(self, stream_id: int) -> None:
+        """Signals that the LLM token stream has completed so remaining queued audio finishes cleanly."""
+        with self._lock:
+            if stream_id == self._live_stream_id and self._live_queue is not None:
+                self._live_queue.put(None)
+
+    def _live_queue_worker(
+        self,
+        stream_id: int,
+        q: "queue.Queue[Optional[str]]",
+        on_complete: Optional[Callable[[bool], None]],
+        on_first_audio: Optional[Callable[[float], None]],
+        t0_tts: float,
+    ) -> None:
+        from concurrent.futures import Future, ThreadPoolExecutor
+
+        if self.cfg.cpu_pinning_enabled:
+            apply_thread_or_process_affinity(
+                self.tts_cores_spec,
+                pid_or_tid=threading.get_native_id(),
+            )
+
+        reported_first = False
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending_future: Optional[Future] = None
+                while not self._barge_in.is_set():
+                    if pending_future is None:
+                        try:
+                            clause = q.get(timeout=45.0)
+                        except queue.Empty:
+                            break
+                        if clause is None or self._barge_in.is_set():
+                            break
+                        pending_future = pool.submit(self._synthesize_48k_pcm, clause)
+
+                    pcm_s16 = pending_future.result()
+                    pending_future = None
+
+                    # Opportunistically start prefetch-synthesizing the next already-arrived clause!
+                    if not self._barge_in.is_set():
+                        try:
+                            nxt = q.get_nowait()
+                            if nxt is None:
+                                # Sentinel seen: play current pcm_s16 then exit loop
+                                q_done = True
+                            else:
+                                q_done = False
+                                pending_future = pool.submit(self._synthesize_48k_pcm, nxt)
+                        except queue.Empty:
+                            q_done = False
+                    else:
+                        q_done = True
+
+                    if self._barge_in.is_set() or not pcm_s16:
+                        if q_done:
+                            break
+                        continue
+
+                    with self._lock:
+                        if self._barge_in.is_set():
+                            break
+                        proc = subprocess.Popen(
+                            [
+                                "paplay",
+                                "--raw",
+                                f"--device={self.pa_sink}",
+                                f"--rate={self.cfg.audio_sample_rate_hz}",
+                                "--channels=1",
+                                "--format=s16le",
+                            ],
+                            stdin=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        self._active_paplay = proc
+
+                    if not reported_first:
+                        reported_first = True
+                        first_ms = round(max(0.5, (time.monotonic() - t0_tts) * 1000.0), 1)
+                        if on_first_audio is not None:
+                            try:
+                                on_first_audio(first_ms)
+                            except Exception:
+                                pass
+
+                    try:
+                        if proc.stdin is not None:
+                            proc.stdin.write(pcm_s16)
+                            proc.stdin.close()
+                        proc.wait()
+                    except BrokenPipeError:
+                        pass
+                    finally:
+                        with self._lock:
+                            self._active_paplay = None
+
+                    if q_done:
+                        break
+        finally:
+            was_interrupted = self._barge_in.is_set()
+            with self._lock:
+                if self._live_stream_id == stream_id:
+                    self._live_queue = None
+                    self._speaking.clear()
             if on_complete is not None:
                 on_complete(was_interrupted)
 
@@ -2142,6 +2317,12 @@ def run_full_duplex_voice_loop(
 
             safe_utt = scrub_potential_secrets(utterance)
             cap_timings = dict(ears.last_capture_timings)
+            upstream_cap_ms = (
+                float(cap_timings.get("speech_audio_ms", 0.0))
+                + float(cap_timings.get("vad_endpoint_ms", 0.0))
+                + float(cap_timings.get("wakeword_ms", 0.0))
+                + float(cap_timings.get("stt_decode_ms", 0.0))
+            )
             _voice_log(
                 f"Operator (voice) [speech={cap_timings.get('speech_audio_ms', 0):.0f}ms "
                 f"vad={cap_timings.get('vad_endpoint_ms', 0):.0f}ms "
@@ -2150,7 +2331,90 @@ def run_full_duplex_voice_loop(
             leds.set_state("THINKING")
             _publish_state("THINKING")
 
-            turn = session.process_turn(safe_utt, channel="VOICE", upstream_timings=cap_timings)
+            turn_start_mono = time.monotonic()
+            stream_ctx: Dict[str, Any] = {
+                "stream_id": None,
+                "clauses_fed": 0,
+                "first_clause_mono": None,
+                "tts_first_ms": None,
+                "entry_ref": None,
+            }
+
+            def _apply_live_tts_timings() -> None:
+                entry_ref = stream_ctx.get("entry_ref")
+                tts_ms = stream_ctx.get("tts_first_ms")
+                if entry_ref is None or tts_ms is None or stream_ctx.get("persisted"):
+                    return
+                stream_ctx["persisted"] = True
+                fc_mono = stream_ctx.get("first_clause_mono")
+                tts_start_ms = (
+                    round(upstream_cap_ms + max(0.0, (float(fc_mono) - turn_start_mono) * 1000.0), 1)
+                    if fc_mono is not None
+                    else None
+                )
+                updated_pt = append_pipeline_tts_stage(
+                    entry_ref.get("pipeline_timings"),
+                    float(tts_ms),
+                    tts_start_ms=tts_start_ms,
+                )
+                entry_ref["pipeline_timings"] = updated_pt
+                _publish_state("SPEAKING" if mouth.is_speaking() else _ready_phase())
+                _voice_log(
+                    f"Pipeline complete -> Speaker Audio Out in {updated_pt['response_after_speech_ms']:.0f}ms "
+                    f"after speech (tts_first={float(tts_ms):.0f}ms, full_span={updated_pt['total_span_ms']:.0f}ms)"
+                )
+                tid_db = int(entry_ref.get("turn_id") or 0)
+                if tid_db > 0:
+                    try:
+                        session.client.call(
+                            "chat_update_timings",
+                            {"turn_id": tid_db, "pipeline_timings": updated_pt},
+                        )
+                    except Exception:
+                        pass
+
+            def _on_streamed_first_audio(tts_ms: float) -> None:
+                stream_ctx["tts_first_ms"] = tts_ms
+                _apply_live_tts_timings()
+
+            def _on_streamed_llm_clause(clause_txt: str) -> None:
+                cleaned_clause = (clause_txt or "").strip()
+                if not cleaned_clause:
+                    return
+                _sync_control()
+                if is_muted or stop_flag.is_set():
+                    return
+                if stream_ctx["stream_id"] is None:
+                    now_c = time.monotonic()
+                    stream_ctx["first_clause_mono"] = now_c
+                    reengage_after_tts_flag = True
+                    nonlocal reengage_after_tts, engaged_until_mono
+                    reengage_after_tts = reengage_after_tts_flag
+                    if wakeword_enabled:
+                        engaged_until_mono = now_c + cfg.voice_conversation_window_seconds
+                    leds.set_state("SPEAKING")
+                    _publish_state("SPEAKING")
+                    stream_ctx["stream_id"] = mouth.begin_streaming_utterance(
+                        on_complete=_on_speech_complete,
+                        on_first_audio=_on_streamed_first_audio,
+                        t_req_mono=now_c,
+                    )
+                is_first = stream_ctx["clauses_fed"] == 0
+                stream_ctx["clauses_fed"] += mouth.feed_streaming_clause(
+                    int(stream_ctx["stream_id"]),
+                    cleaned_clause,
+                    is_first=is_first,
+                )
+
+            turn = session.process_turn(
+                safe_utt,
+                channel="VOICE",
+                upstream_timings=cap_timings,
+                on_stream_chunk=_on_streamed_llm_clause,
+            )
+            if stream_ctx["stream_id"] is not None:
+                mouth.end_streaming_utterance(int(stream_ctx["stream_id"]))
+
             if turn.get("trained_realtime"):
                 _voice_log("Real-time plasticity applied from voice correction")
 
@@ -2179,10 +2443,18 @@ def run_full_duplex_voice_loop(
 
             _sync_control()
             if is_muted or stop_flag.is_set():
+                mouth.barge_in()
                 _publish_state("MUTED" if is_muted else "OFF")
                 continue
 
-            if reply:
+            if stream_ctx["stream_id"] is not None and stream_ctx["clauses_fed"] > 0:
+                _voice_log(f"Gemma-Prime (voice, streamed {stream_ctx['clauses_fed']} clauses): {reply[:160]}")
+                stream_ctx["entry_ref"] = turn_entry
+                _apply_live_tts_timings()
+                if not mouth.is_speaking():
+                    leds.set_state("LISTENING")
+                    _publish_state(_ready_phase())
+            elif reply:
                 reengage_after_tts = True
                 if wakeword_enabled:
                     engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds

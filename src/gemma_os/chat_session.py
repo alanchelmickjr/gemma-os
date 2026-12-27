@@ -191,6 +191,7 @@ class ConversationalSession:
         *,
         channel: str = "TEXT",
         upstream_timings: Optional[Dict[str, Any]] = None,
+        on_stream_chunk: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         """Processes one conversational turn with secret scrubbing, continuous RAM stream, and plasticity."""
         import time as _time
@@ -305,6 +306,8 @@ class ConversationalSession:
                 else cleaned
             )
             reply_text = self.reply_fn(composed_prompt, frame)
+            if on_stream_chunk is not None and reply_text.strip():
+                on_stream_chunk(reply_text.strip())
             gen_ms = round(max(0.5, (_time.monotonic() - turn_t0) * 1000.0 - plasticity_ms - session_frame_ms), 1)
             elapsed_ms = round(max(1.0, (_time.monotonic() - turn_t0) * 1000.0), 1)
             completion_tokens = max(1, (len(reply_text) + 3) // 4)
@@ -349,6 +352,7 @@ class ConversationalSession:
                         "max_tokens": 360 if channel.upper() == "VOICE" else 1024,
                         "upstream_timings": merged_upstream,
                     },
+                    on_stream_chunk=on_stream_chunk,
                 )
                 reply_text = str(exec_res.get("content") or "").strip()
                 tool_calls = list(exec_res.get("tool_calls") or [])

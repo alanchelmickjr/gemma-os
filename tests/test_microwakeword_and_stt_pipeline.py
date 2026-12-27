@@ -53,7 +53,7 @@ class MicroWakeWordAndSttPipelineTest(unittest.TestCase):
         self.assertEqual(parse_cpu_core_set("6, 7, 0-1"), [0, 1, 6, 7])
         self.assertEqual(self.cfg.llm_cpu_range, "0-3")
         self.assertEqual(self.cfg.voice_asr_cpu_cores, "4,5")
-        self.assertEqual(self.cfg.voice_tts_cpu_cores, "6,7")
+        self.assertEqual(self.cfg.voice_tts_cpu_cores, "2,3,4,5,6,7")
 
         if hasattr(os, "sched_getaffinity"):
             orig_cores = sorted(os.sched_getaffinity(0))
@@ -191,8 +191,10 @@ class MicroWakeWordAndSttPipelineTest(unittest.TestCase):
                 async_steward_digest=False,
             )
             voice_sys = captured_messages[-1][0]["content"]
+            voice_user = captured_messages[-1][-1]["content"]
             self.assertIn("DEFAULT STT-ERROR TOLERANCE", voice_sys)
             self.assertIn("'daatus report' -> 'status report'", voice_sys)
+            self.assertIn("[CHANNEL=VOICE", voice_user)
 
             coord.run_executive_turn(
                 "Status report.",
@@ -201,7 +203,11 @@ class MicroWakeWordAndSttPipelineTest(unittest.TestCase):
                 async_steward_digest=False,
             )
             text_sys = captured_messages[-1][0]["content"]
-            self.assertNotIn("DEFAULT STT-ERROR TOLERANCE", text_sys)
+            text_user = captured_messages[-1][-1]["content"]
+            # System prefix remains identical across VOICE and TEXT to preserve 26B KV cache!
+            self.assertEqual(voice_sys.splitlines()[0], text_sys.splitlines()[0])
+            self.assertIn("[CHANNEL=TEXT", text_user)
+            self.assertNotIn("[CHANNEL=VOICE", text_user)
 
             # Verify thinking-budget exhaustion triggers enable_thinking=False synthesis recovery
             call_flags: List[bool] = []

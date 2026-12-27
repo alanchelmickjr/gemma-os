@@ -1448,6 +1448,7 @@
   function buildInlinePipelineHtml(pt, turnId) {
     if (!pt || !Array.isArray(pt.stages) || !pt.stages.length) return "";
     const totalMs = Math.max(1, Number(pt.total_span_ms) || 1);
+    const speakOutMs = Number(pt.speak_to_audio_ms || totalMs);
     const afterMs = Number(pt.response_after_speech_ms ?? totalMs);
     const isVoice = String(pt.channel || "").toUpperCase() === "VOICE";
     const rightHdr = isVoice
@@ -1471,7 +1472,7 @@
     return `
       <div class="inline-pipe-box"${clickAttr} title="Click to inspect full stage Gantt waterfall chart">
         <div class="inline-pipe-hdr">
-          <span>\u23F1 0ms \u2192 ${escHtml(formatDurationOnly(totalMs))}</span>
+          <span>\u23F1 0ms \u2192 ${escHtml(formatDurationOnly(speakOutMs))}</span>
           <span>${escHtml(rightHdr)}</span>
         </div>
         <div class="inline-pipe-bar">${segs}</div>
@@ -1552,12 +1553,13 @@
 
     const pt = entry.pt;
     const totalMs = Math.max(1, Number(pt.total_span_ms) || 1);
+    const speakOutMs = Number(pt.speak_to_audio_ms || totalMs);
     const afterMs = Number(pt.response_after_speech_ms ?? totalMs);
     const findStage = (id) => pt.stages.find(s => s.id === id);
     const sttStage = findStage("stt_decode");
     const ttsStage = findStage("tts_first_out");
 
-    document.getElementById("pipeStatFull").textContent = formatDurationOnly(totalMs);
+    document.getElementById("pipeStatFull").textContent = formatDurationOnly(speakOutMs);
     document.getElementById("pipeStatResp").textContent = formatDurationOnly(afterMs);
     document.getElementById("pipeStatStt").textContent = sttStage ? formatDurationOnly(sttStage.duration_ms) : "--";
     document.getElementById("pipeStatTts").textContent = ttsStage
@@ -2067,7 +2069,7 @@
     } else if (phase === "WAKE_STANDBY") {
       badge.className = "powerconf-ring-badge asleep";
       halo.className = "ring-halo asleep";
-      lbl.textContent = "ASLEEP \u2022 WAKE READY";
+      lbl.textContent = "ASLEEP \u2022 WAKE: GEMMA-PRIME";
     } else {
       badge.className = "powerconf-ring-badge listening";
       halo.className = "ring-halo listening";

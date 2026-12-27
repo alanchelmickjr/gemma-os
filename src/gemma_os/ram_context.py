@@ -249,11 +249,15 @@ class FreeRamContextManager:
                 else "first turn in stream"
             )
 
-            # 1. Weight-over-time Steward scene filtering:
-            # Keep the immediate 2 continuity turns unconditionally; every older turn MUST earn
-            # its seat in the active scene page by Steward salience weight (W_scene >= 0.34),
-            # causing low-weight chatter ("what's 2+2", "testing 123") to fade out automatically!
+            # 1. Weight-over-time Steward scene filtering + 6-turn block-anchored horizon:
+            # - Low-weight chatter (W_scene < 0.34, e.g. "2+2", "testing 123") fades after 2 turns
+            #   (touching ONLY the very tail of the stream).
+            # - High-weight turns graduate from CONTINUOUS_TEMPORAL_DIALOGUE_STREAM into
+            #   HIGH_VALUE_RAM_PINNED_HISTORY on a deterministic 6-turn block boundary so older
+            #   turns NEVER slide off index 0 turn-by-turn and break the 26B KV cache prefix!
             n_stream = len(self._recent_stream)
+            block_anchor_n = (n_stream // 6) * 6
+            horizon_floor_idx = max(0, block_anchor_n - _SCENE_WORKING_HORIZON_TURNS)
             weighted_survivors: List[Dict[str, Any]] = []
             faded_low_weight_count = 0
             for s_idx, item in enumerate(self._recent_stream):
@@ -266,21 +270,19 @@ class FreeRamContextManager:
                 )
                 if age_steps < _SCENE_IMMEDIATE_ANCHOR_TURNS:
                     weighted_survivors.append(item)
-                elif age_steps < _SCENE_WORKING_HORIZON_TURNS and w_ret >= _SCENE_RETENTION_WEIGHT_FLOOR:
+                elif s_idx >= horizon_floor_idx and w_ret >= _SCENE_RETENTION_WEIGHT_FLOOR:
                     weighted_survivors.append(item)
                 elif w_ret < _SCENE_RETENTION_WEIGHT_FLOOR:
                     faded_low_weight_count += 1
-                # High-weight turns older than _SCENE_WORKING_HORIZON_TURNS graduate to HIGH_VALUE_RAM_PINNED_HISTORY!
+                # High-weight turns with s_idx < horizon_floor_idx graduate in 6-turn blocks to HIGH_VALUE_RAM_PINNED_HISTORY!
 
-            # 2. Select block-anchored chronological verbatim recent tail fitting verbatim_budget.
+            # 2. Format each surviving turn deterministically (never mutating a turn's text 3 turns later!).
             formatted_all: List[Dict[str, Any]] = []
-            n_surv = len(weighted_survivors)
-            for surv_idx, item in enumerate(weighted_survivors):
+            for item in weighted_survivors:
                 stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(item["created_at_epoch"])))
                 reply_txt = str(item.get("reply_text", ""))
-                # Compact older surviving turns slightly while keeping the latest 3 verbatim
-                if (n_surv - 1 - surv_idx) >= 3 and len(reply_txt) > 520:
-                    reply_txt = reply_txt[:520] + "..."
+                if len(reply_txt) > 560:
+                    reply_txt = reply_txt[:560] + "..."
                 snippet = (
                     f"[{stamp} | {item.get('channel', 'TEXT')}]\n"
                     f"Operator: {item.get('user_text', '')}\n"
@@ -317,33 +319,34 @@ class FreeRamContextManager:
 
             tail_selected = formatted_all[min_start:]
             tail_ids: Set[int] = {int(t["turn_id"]) for t in tail_selected}
+            max_tail_min_tid = min(tail_ids) if tail_ids else (n_stream + 1)
             used_verbatim_tokens = sum(int(t["tokens"]) for t in tail_selected)
 
-            # 3. Select older RAM-pinned high-value episodes outside the immediate tail, ranked by WEIGHT over time!
-            q_words = set(_TOKEN_WORD_RE.findall((current_user_text or "").lower()))
+            # 3. Static KV-Prefix Pinned History: select strictly by query-independent Steward weight
+            # (zero current_user_text dependency so token 1,563 NEVER shuffles across turns!).
             candidates = [
-                e for tid, e in self._hot_bank.items() if tid not in tail_ids
+                e
+                for tid, e in self._hot_bank.items()
+                if tid not in tail_ids and int(tid) < max_tail_min_tid
             ]
             candidates.sort(
                 key=lambda e: (
-                    compute_scene_retention_weight(
-                        e,
-                        turn_age_steps=max(0, n_stream - int(e.get("turn_id", 0))),
-                        elapsed_hours=max(0.0, (ts - float(e.get("created_at_epoch", ts))) / 3600.0),
-                    )
-                    + 0.55 * self._lexical_overlap(q_words, e),
-                    float(e.get("salience_score", 0.5)),
+                    1 if (e.get("pinned_high_value") or e.get("digest_node_id")) else 0,
+                    round(float(e.get("salience_score", 0.5)), 2),
+                    int(e.get("turn_id", 0)),
                 ),
                 reverse=True,
             )
 
             pinned_entries: List[Tuple[int, str]] = []
+            static_pinned_ids: Set[int] = set()
             used_pinned_tokens = 0
             for ep in candidates:
+                ep_tid = int(ep.get("turn_id", 0))
                 dt_stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ep["created_at_epoch"])))
                 ep_reply = str(ep.get("reply_text", ""))
-                if len(ep_reply) > 700:
-                    ep_reply = ep_reply[:700] + "..."
+                if len(ep_reply) > 640:
+                    ep_reply = ep_reply[:640] + "..."
                 block = (
                     f"• [{dt_stamp} | SAL={float(ep.get('salience_score', 0.0)):.2f}] "
                     f"Operator: {ep.get('user_text', '')} -> GemmaOS: {ep_reply}"
@@ -352,26 +355,47 @@ class FreeRamContextManager:
                 if used_pinned_tokens + toks > pinned_budget:
                     continue
                 used_pinned_tokens += toks
-                pinned_entries.append((int(ep.get("turn_id", 0)), block))
+                static_pinned_ids.add(ep_tid)
+                pinned_entries.append((ep_tid, block))
 
-            # Sort selected pinned episodes chronologically by turn_id and place BEFORE the
-            # append-only recent dialogue stream so appending a new turn NEVER shifts or
-            # invalidates the multi-thousand-token KV cache prefix!
             pinned_entries.sort(key=lambda pair: pair[0])
             pinned_selected: List[str] = [blk for _, blk in pinned_entries]
 
-            sections: List[str] = []
+            # 4. Optional query-matched overflow from Free-RAM Hot Bank (goes ONLY in dynamic tail,
+            # preserving 100% of static KV prefix while guaranteeing recall when _hot_bank > pinned_budget).
+            q_words = set(_TOKEN_WORD_RE.findall((current_user_text or "").lower()))
+            overflow_matches: List[Tuple[float, Dict[str, Any]]] = []
+            if q_words:
+                for tid, ep in self._hot_bank.items():
+                    if tid in tail_ids or tid in static_pinned_ids:
+                        continue
+                    ov = self._lexical_overlap(q_words, ep)
+                    if ov >= 0.20:
+                        overflow_matches.append((ov, ep))
+                overflow_matches.sort(key=lambda pair: (pair[0], float(pair[1].get("salience_score", 0.0))), reverse=True)
+
+            dynamic_overflow_lines: List[str] = []
+            for _, ep in overflow_matches[:2]:
+                dt_stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ep["created_at_epoch"])))
+                dynamic_overflow_lines.append(
+                    f"• [{dt_stamp} | SAL={float(ep.get('salience_score', 0.0)):.2f}] "
+                    f"Operator: {str(ep.get('user_text', ''))[:180]} -> GemmaOS: {str(ep.get('reply_text', ''))[:260]}"
+                )
+
+            static_sections: List[str] = []
             if pinned_selected:
-                sections.append(
+                static_sections.append(
                     "HIGH_VALUE_RAM_PINNED_HISTORY (Older high-salience exchanges retained in RAM):\n"
                     + "\n".join(pinned_selected)
                 )
             if tail_selected:
-                sections.append(
+                static_sections.append(
                     "CONTINUOUS_TEMPORAL_DIALOGUE_STREAM (Most recent chronological turns):\n"
                     + "\n\n".join(t["formatted"] for t in tail_selected)
                 )
-            sections.append(
+            static_prefix_block = "\n\n".join(static_sections)
+
+            legacy_tail = (
                 "TEMPORAL_AWARENESS_AND_RAM_BUDGET:\n"
                 f"- Current Local Time: {now_str}\n"
                 f"- Time Since Operator's Previous Message: {idle_delta_str}\n"
@@ -379,6 +403,23 @@ class FreeRamContextManager:
                 f"(Dynamic Continuous Context Budget: {total_budget} tokens; "
                 f"Resident High-Value RAM Episodes: {len(self._hot_bank)})"
             )
+            if dynamic_overflow_lines:
+                legacy_tail = (
+                    "HIGH_VALUE_RAM_PINNED_OVERFLOW_MATCHES:\n"
+                    + "\n".join(dynamic_overflow_lines)
+                    + "\n\n"
+                    + legacy_tail
+                )
+
+            compact_tail_parts: List[str] = []
+            if dynamic_overflow_lines:
+                compact_tail_parts.append("RAM_PINNED_RECALL:\n" + "\n".join(dynamic_overflow_lines))
+            compact_tail_parts.append(
+                f"[SCENE: {now_str} | prev_turn={idle_delta_str} | free_ram={budgets['avail_ram_mib']}MiB "
+                f"| ram_pinned={len(self._hot_bank)}]"
+            )
+            dynamic_tail_block = "\n".join(compact_tail_parts)
+            full_sections = [s for s in (static_prefix_block, legacy_tail) if s]
 
             return {
                 "now_local": now_str,
@@ -387,10 +428,12 @@ class FreeRamContextManager:
                 "used_context_tokens": used_verbatim_tokens + used_pinned_tokens,
                 "verbatim_turns_included": len(tail_selected),
                 "faded_low_weight_turns": faded_low_weight_count,
-                "pinned_episodes_included": len(pinned_selected),
+                "pinned_episodes_included": len(pinned_selected) + len(dynamic_overflow_lines),
                 "hot_bank_count": len(self._hot_bank),
                 "hot_bank_bytes": self._hot_bank_bytes,
-                "context_block": "\n\n".join(sections),
+                "static_prefix_block": static_prefix_block,
+                "dynamic_tail_block": dynamic_tail_block,
+                "context_block": "\n\n".join(full_sections),
             }
 
     def get_status(self) -> Dict[str, Any]:
