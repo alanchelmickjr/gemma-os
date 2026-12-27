@@ -365,6 +365,90 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
         finally:
             svc.close()
 
+    def test_slash_agy_operator_purple_relay_and_reply_stream(self) -> None:
+        from gemma_os.socket_bridge import UnixSocketDaemon
+        import time
+
+        fake_home = os.path.join(self.test_root, "fh_relay")
+        os.makedirs(os.path.join(fake_home, ".local", "bin"), exist_ok=True)
+        os.makedirs(os.path.join(fake_home, ".config", "herdr"), exist_ok=True)
+        hbin = os.path.join(fake_home, ".local", "bin", "herdr")
+        with open(hbin, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(hbin, 0o755)
+        with open(os.path.join(fake_home, ".config", "herdr", "herdr.sock"), "w", encoding="utf-8") as fh:
+            fh.write("")
+
+        hb = HerdrOrchestrationBridge(self.cfg, host_home_dir=fake_home)
+        hb._allow_regular_file_socket_for_tests = True
+        sent_prompts: List[str] = []
+
+        def _fake_herdr_relay(sub_args: List[str], *, timeout_sec: float = 10.0) -> Tuple[int, str, str]:
+            if sub_args[:2] == ["tab", "list"]:
+                return 0, '{"result":{"tabs":[{"tab_id":"w7:t4","label":"agy"},{"tab_id":"w7:t1","label":"codex"}]}}', ""
+            if sub_args[:2] == ["agent", "list"]:
+                return 0, '{"result":{"agents":[{"agent":"agy","pane_id":"w7:p5","tab_id":"w7:t4","agent_status":"idle"}]}}', ""
+            if sub_args[:2] == ["agent", "prompt"]:
+                sent_prompts.append(sub_args[3])
+                return 0, '{"result":{"ok":true}}', ""
+            if sub_args[:2] == ["agent", "wait"]:
+                return 0, '{"result":{"agent":{"agent_status":"done"}}}', ""
+            if sub_args[:2] == ["agent", "read"]:
+                last_p = sent_prompts[-1] if sent_prompts else ""
+                pane_out = f"{last_p}\nSSD verified: 44G free on sda1; git tree clean.\n────\n❯\n"
+                return 0, json.dumps({"result": {"text": pane_out}}), ""
+            return 0, '{"result":{}}', ""
+
+        hb._run_herdr = _fake_herdr_relay  # type: ignore[method-assign]
+        svc = GemmaOSService(self.cfg)
+        svc.coordinator.tool_harness.herdr_bridge = hb
+        daemon = UnixSocketDaemon(self.cfg, service=svc)
+        daemon.start_in_background()
+        ctrl = DashboardStateController(self.cfg)
+        srv = GemmaOSDashboardServer(self.cfg, host="127.0.0.1", port=0, controller=ctrl)
+        srv.start_in_background()
+        try:
+            req = urllib.request.Request(
+                f"{srv.url}/api/chat",
+                data=json.dumps({"message": "/agy check SSD free space and git tree"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(payload["ok"])
+            res = payload["result"]
+            self.assertTrue(res["is_agent_relay"])
+            self.assertEqual(res["target"], "agy")
+            self.assertEqual(res["pane_id"], "w7:p5")
+            self.assertEqual(len(sent_prompts), 1)
+            self.assertIn("FROM ALAN VIA GEMMA-PRIME] check SSD free space and git tree", sent_prompts[0])
+
+            # Wait briefly for daemon reply-stream watcher to capture agy's terminal response
+            deadline = time.monotonic() + 3.0
+            turns = []
+            while time.monotonic() < deadline:
+                turns = svc.handle("chat_history", {"limit": 10})["turns"]
+                if len(turns) >= 2:
+                    break
+                time.sleep(0.05)
+
+            self.assertEqual(len(turns), 2)
+            self.assertEqual(turns[0]["channel"], "GEMMA_TO_AGY")
+            self.assertIn("[ALAN VIA GEMMA -> AGY", turns[0]["user_text"])
+            self.assertEqual(turns[1]["channel"], "AGY_TO_GEMMA")
+            self.assertIn("SSD verified: 44G free on sda1", turns[1]["user_text"])
+            self.assertNotIn("────", turns[1]["user_text"])
+
+            with urllib.request.urlopen(f"{srv.url}/", timeout=5.0) as hresp:
+                html = hresp.read().decode("utf-8")
+            self.assertIn("prefillAgentSlash('/agy ')", html)
+            self.assertIn("ALAN VIA GEMMA", html)
+        finally:
+            srv.shutdown()
+            daemon.shutdown()
+            svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

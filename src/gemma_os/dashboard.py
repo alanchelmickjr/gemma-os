@@ -382,7 +382,22 @@ class DashboardStateController:
             if enable_sandbox_tools is not None:
                 self.session.enable_sandbox_tools = bool(enable_sandbox_tools)
             if text.startswith("/"):
-                cmd_token = text.split()[0]
+                cmd_parts = text.split(maxsplit=1)
+                cmd_token = cmd_parts[0].lower()
+                if cmd_token in ("/agy", "/codex", "/claude") and len(cmd_parts) == 2 and cmd_parts[1].strip():
+                    tgt = cmd_token.lstrip("/")
+                    rel = self.session.relay_to_herdr_agent(tgt, cmd_parts[1])
+                    self._append_dash_log(
+                        f"Operator relayed /{tgt} via Gemma-Prime -> {rel.get('pane_id')} ({rel.get('call_id')})"
+                    )
+                    rel["is_command"] = True
+                    rel["is_agent_relay"] = True
+                    rel["enable_thinking"] = self.session.enable_thinking
+                    rel["enable_sandbox_tools"] = self.session.enable_sandbox_tools
+                    rel["trained_realtime"] = False
+                    rel["secret_redacted"] = False
+                    rel["tool_calls"] = []
+                    return rel
                 self._append_dash_log(f"Slash command executed: {cmd_token}")
                 _, out = self.session.handle_slash_command(text)
                 return {

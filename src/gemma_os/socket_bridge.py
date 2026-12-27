@@ -11,10 +11,12 @@ import dataclasses
 import errno
 import json
 import os
+import re
 import select
 import socket
 import socketserver
 import threading
+import time
 import urllib.request
 import uuid
 from typing import Any, Callable, Dict, List, Optional
@@ -66,12 +68,122 @@ class GemmaOSService:
         self.subagent_runner = FrontierSubagentRunner(
             cfg, self.graph, exec_fn=subagent_exec_fn
         )
+        self._closed = threading.Event()
         self._lock = threading.RLock()
 
     def close(self) -> None:
+        self._closed.set()
         self.coordinator.shutdown()
         if self._owns_graph:
             self.graph.close()
+
+    @staticmethod
+    def _extract_agent_reply_after_call_id(raw_pane_text: str, call_id: str, clean_msg: str) -> str:
+        """Extracts only the newly rendered agent response after `[RED PHONE <call_id> ...]`."""
+        if not raw_pane_text or not call_id:
+            return ""
+        idx = raw_pane_text.rfind(call_id)
+        if idx == -1:
+            return ""
+        after_anchor = raw_pane_text[idx:]
+        lines = after_anchor.splitlines()
+        if not lines:
+            return ""
+        # Drop the prompt line containing call_id (and any wrapped continuation of clean_msg)
+        msg_tail = (clean_msg or "").strip()[-48:]
+        start_ln = 1
+        while start_ln < min(len(lines), 6):
+            cand_ln = lines[start_ln].strip()
+            if msg_tail and msg_tail in cand_ln:
+                start_ln += 1
+                break
+            if cand_ln.startswith((">", "❯", "›")) and clean_msg[:20] in cand_ln:
+                start_ln += 1
+                continue
+            break
+
+        cleaned_lines: List[str] = []
+        chrome_prefixes = (
+            "────",
+            "════",
+            "━━",
+            "› Ask Codex",
+            "← for agents",
+            "⏵⏵ ",
+            "⏸ plan mode",
+            "✔ Update installed",
+            "✻ Cooked for",
+            "✻ Cogitated for",
+            "✻ Worked for",
+            "▸ Worked for",
+        )
+        for ln in lines[start_ln:]:
+            s = ln.rstrip()
+            st = s.strip()
+            if not st:
+                if cleaned_lines and cleaned_lines[-1] != "":
+                    cleaned_lines.append("")
+                continue
+            if st in ("❯", "›", ">") or any(st.startswith(p) for p in chrome_prefixes):
+                continue
+            cleaned_lines.append(s)
+        return "\n".join(cleaned_lines).strip()[:2800]
+
+    def _spawn_agent_reply_stream_watcher(
+        self,
+        *,
+        pane_id: str,
+        target: str,
+        call_id: str,
+        clean_msg: str,
+        dispatch_epoch: float,
+    ) -> None:
+        """Waits for the target Herdr agent turn to settle and streams its terminal reply into #chatLog."""
+        hb = self.coordinator.tool_harness.herdr_bridge
+
+        def _watch() -> None:
+            # Brief settle so Herdr transitions pane from idle -> working after prompt injection
+            if not hb._allow_regular_file_socket_for_tests:
+                if self._closed.wait(timeout=0.9):
+                    return
+            rc_w, _, _ = hb._run_herdr(
+                ["agent", "wait", pane_id, "--until", "idle", "--until", "done", "--timeout", "240000"],
+                timeout_sec=245.0,
+            )
+            if self._closed.is_set() or rc_w != 0:
+                return
+            # Skip terminal scrape if the agent already rang `gemma_red_phone` MCP back during this turn
+            try:
+                recent_turns = self.graph.list_dialogue_turns(limit=8)
+                already = any(
+                    float(t.get("created_at_epoch") or 0.0) >= dispatch_epoch
+                    and str(t.get("channel") or "").upper() in ("RED_PHONE", "AGY_TO_GEMMA")
+                    for t in recent_turns
+                )
+                if already:
+                    return
+                snap = hb.read_output(pane_id, lines=160, source="recent-unwrapped")
+                reply_txt = self._extract_agent_reply_after_call_id(
+                    str(snap.get("output") or ""),
+                    call_id,
+                    clean_msg,
+                )
+                if not reply_txt or self._closed.is_set():
+                    return
+                rec = self.graph.append_dialogue_turn(
+                    user_text=f"[{target.upper()}@HERDR REPLY -> {call_id}]\n{reply_txt}",
+                    reply_text="",
+                    channel="AGY_TO_GEMMA",
+                )
+                self.coordinator.ram_context.record_turn(rec)
+            except Exception:
+                return
+
+        threading.Thread(
+            target=_watch,
+            name=f"gemma-relay-watch-{call_id}",
+            daemon=True,
+        ).start()
 
     def handle(
         self,
@@ -197,6 +309,57 @@ class GemmaOSService:
             )
             res_d["pulse"] = self.pulse.get_status()
             return res_d
+
+        if method == "relay_operator_to_agent":
+            target_ag = str(p.get("target") or "agy").strip().lower()
+            if target_ag not in ("agy", "codex", "claude"):
+                raise ValueError(f"Unsupported Herdr relay target '{target_ag}' (expected 'agy', 'codex', or 'claude')")
+            clean_msg = str(p.get("message") or "").strip()
+            if not clean_msg:
+                raise ValueError("'message' is required for relay_operator_to_agent")
+            hb = self.coordinator.tool_harness.herdr_bridge
+            dispatch_ep = time.time()
+
+            def _on_delivered(deliv_pane: str, deliv_cid: str) -> None:
+                self._spawn_agent_reply_stream_watcher(
+                    pane_id=deliv_pane,
+                    target=target_ag,
+                    call_id=deliv_cid,
+                    clean_msg=clean_msg,
+                    dispatch_epoch=dispatch_ep,
+                )
+
+            rp_res = hb.call_red_phone(
+                clean_msg,
+                target=target_ag,
+                caller_label="ALAN VIA GEMMA-PRIME",
+                wait_for_reply=False,
+                on_delivered_cb=_on_delivered,
+            )
+            call_id = str(rp_res.get("call_id") or "RED_PHONE")
+            tgt_up = target_ag.upper()
+            turn_rec = self.graph.append_dialogue_turn(
+                user_text=f"[ALAN VIA GEMMA -> {tgt_up} • {call_id}] {clean_msg}",
+                reply_text="",
+                channel="GEMMA_TO_AGY",
+                now_epoch=dispatch_ep,
+            )
+            self.coordinator.ram_context.record_turn(turn_rec)
+            return {
+                "ok": bool(rp_res.get("ok")),
+                "is_agent_relay": True,
+                "turn_id": int(turn_rec["turn_id"]),
+                "created_at_epoch": dispatch_ep,
+                "call_id": call_id,
+                "target": target_ag,
+                "pane_id": rp_res.get("pane_id"),
+                "delivery": rp_res.get("delivery"),
+                "clean_message": clean_msg,
+                "reply": (
+                    f"☎ Relayed to {tgt_up}@HERDR ({rp_res.get('pane_id') or 'spool'}) "
+                    f"[{call_id} • {rp_res.get('delivery')}]"
+                ),
+            }
 
         if method == "red_phone_to_gemma":
             caller = str(p.get("caller") or "AGY@HERDR").strip()

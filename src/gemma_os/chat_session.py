@@ -65,6 +65,14 @@ class ConversationalSession:
         self.last_recalled_nodes: List[Dict[str, Any]] = []
         self.last_frame: Optional[Dict[str, Any]] = None
 
+    def relay_to_herdr_agent(self, target: str, message: str) -> Dict[str, Any]:
+        """Relays an operator `/agy`, `/codex`, or `/claude` message through Gemma-Prime's purple hotline."""
+        tgt = (target or "agy").strip().lower().lstrip("/")
+        msg = (message or "").strip()
+        if not msg:
+            raise ValueError(f"Usage: /{tgt} <message for {tgt.upper()}@HERDR>")
+        return self.client.call("relay_operator_to_agent", {"target": tgt, "message": msg})
+
     def handle_slash_command(self, raw_cmd: str) -> Tuple[bool, str]:
         """Handles operator /commands. Returns (should_exit, output_text)."""
         parts = raw_cmd.strip().split(maxsplit=2)
@@ -72,6 +80,14 @@ class ConversationalSession:
 
         if cmd in ("/quit", "/exit", "/q"):
             return True, "Closing GemmaOS chat session."
+
+        if cmd in ("/agy", "/codex", "/claude"):
+            tgt = cmd.lstrip("/")
+            if len(parts) < 2:
+                return False, f"Usage: /{tgt} <message> — sends your message via Gemma-Prime to {tgt.upper()}@HERDR"
+            msg_body = raw_cmd.strip().split(maxsplit=1)[1]
+            rel = self.relay_to_herdr_agent(tgt, msg_body)
+            return False, str(rel.get("reply") or f"Relayed to {tgt} ({rel.get('call_id')})")
 
         if cmd == "/status":
             return False, json.dumps(self.client.call("status"), indent=2, sort_keys=True)
@@ -181,9 +197,9 @@ class ConversationalSession:
 
         return (
             False,
-            "Commands: /status | /spine | /inbox | /frame [q] | /sandbox [on|off] | /exec <cmd> | /web <query> | "
-            "/vault [list|set] | /rules | /rule <ID> <text> | /loops | /loop <text> | /close <ID> [why] | "
-            "/think [on|off] | /train | /consolidate | /quit",
+            "Commands: /agy <msg> | /codex <msg> | /claude <msg> | /status | /spine | /inbox | /frame [q] | "
+            "/sandbox [on|off] | /exec <cmd> | /web <query> | /vault [list|set] | /rules | /rule <ID> <text> | "
+            "/loops | /loop <text> | /close <ID> [why] | /think [on|off] | /train | /consolidate | /quit",
         )
 
     def process_turn(

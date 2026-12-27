@@ -14,7 +14,7 @@
 [![Voice: Full-Duplex AEC](https://img.shields.io/badge/Voice-Full--Duplex_AEC_%E2%80%A2_3.3s_Stream-2EE5A8?style=flat-square)](#4-full-duplex-hardware-aec-voice-microwakeword--lifting-wavelets)
 [![Memory: Salience Graph + Free-RAM](https://img.shields.io/badge/Memory-Salience_Graph_%E2%80%A2_95.5%25_KV_Hit-FFAE42?style=flat-square)](#3-salience-weighted-graph-memory-attention-audit--free-ram-scene)
 [![Sandbox: Bubblewrap + Vault](https://img.shields.io/badge/Security-bwrap_VFS_%2B_CSRF%2FSSRF_%2B_AES--256--GCM-C89B3C?style=flat-square)](#6-deterministic-safety-gates-coffee-shop-security--crypto-vault)
-[![Verification: 66/66 Tests Passing](https://img.shields.io/badge/Tests-64_Python_%2B_2_Rust_Passing-2EE5A8?style=flat-square)](#-turnkey-open-source-jetson--linux-quickstart)
+[![Verification: 67/67 Tests Passing](https://img.shields.io/badge/Tests-65_Python_%2B_2_Rust_Passing-2EE5A8?style=flat-square)](#-turnkey-open-source-jetson--linux-quickstart)
 
 ---
 
@@ -171,7 +171,7 @@ TMPDIR=/path/to/mounted/ssd/gemma-os/tmp PYTHONPATH=src python3 -B -m unittest d
   1. **Brass Gold:** `OPERATOR` (Alan)
   2. **Plasma Cyan:** `GEMMA-OS` (Gemma-Prime $\rightarrow$ Operator)
   3. **Verdigris Emerald:** `☎ AGY@HERDR → GEMMA` (inbound agent hotline & Work Order submissions)
-  4. **Aetheric Violet:** `☎ GEMMA → AGENT` (outbound Gemma-Prime dispatches to `agy` / `codex` / `claude`)
+  4. **Aetheric Violet:** `☎ GEMMA → AGENT` / `☎ ALAN VIA GEMMA → AGY@HERDR` (outbound Gemma-Prime dispatches & single-console `/agy <msg>` operator hotline relays to `agy` / `codex` / `claude`)
   5. **Burnished Copper-Coral:** `⚡ GEMMA-PULSE // AUTONOMOUS` (live P1 sieve, P2 dossiers & recurring loops)
 * **iPhone 16e / iPhone SE Pocket Cockpit (`<= 819px`):** `100dvh` (`visualViewport --vvh`) zero-outer-scroll flex layout, 4-tab thumb dock (`CHAT` | `GAUGES` | `SPINE / PIPE` | `LOGS`), 1-line Nixie ticker, and `16px` no-zoom auto-growing 1-line pill composer.
 

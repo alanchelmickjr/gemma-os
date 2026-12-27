@@ -1557,6 +1557,8 @@ class HerdrOrchestrationBridge:
                 target = str(item.get("target") or "agy")
                 wire_msg = str(item.get("wire_message") or "")
                 call_id = str(item.get("call_id") or "")
+                eff_caller = str(item.get("caller") or "GEMMA-PRIME")
+                on_deliv = item.get("on_delivered_cb")
                 deadline = time.monotonic() + 300.0
                 delivered = False
                 while time.monotonic() < deadline:
@@ -1571,7 +1573,7 @@ class HerdrOrchestrationBridge:
                             self.record_red_phone_event(
                                 call_id=call_id,
                                 direction="GEMMA_TO_HERDR",
-                                caller="GEMMA-PRIME",
+                                caller=eff_caller,
                                 callee=f"{target} ({pane_id})",
                                 message=wire_msg,
                                 status="DELIVERED_FROM_SPOOL",
@@ -1579,13 +1581,18 @@ class HerdrOrchestrationBridge:
                             append_sandbox_audit_log(
                                 self.cfg, f"red_phone spool delivered {call_id} -> {target} ({pane_id})"
                             )
+                            if callable(on_deliv):
+                                try:
+                                    on_deliv(pane_id, call_id)
+                                except Exception:
+                                    pass
                             break
                     time.sleep(1.5)
                 if not delivered:
                     self.record_red_phone_event(
                         call_id=call_id,
                         direction="GEMMA_TO_HERDR",
-                        caller="GEMMA-PRIME",
+                        caller=eff_caller,
                         callee=target,
                         message=wire_msg,
                         status="SPOOL_EXPIRED_IN_INBOX",
@@ -1598,8 +1605,10 @@ class HerdrOrchestrationBridge:
         message: str,
         *,
         target: str = "agy",
+        caller_label: str = "GEMMA-PRIME",
         wait_for_reply: bool = True,
         timeout_sec: float = 75.0,
+        on_delivered_cb: Optional[Callable[[str, str], None]] = None,
     ) -> Dict[str, Any]:
         """White House Red Phone Hotline: rings Antigravity (agy) directly and ALWAYS gets through.
 
@@ -1614,8 +1623,9 @@ class HerdrOrchestrationBridge:
             raise ValueError("'message' cannot be empty for red_phone")
         call_id = self.next_call_id()
         eff_target = (target or "agy").strip() or "agy"
+        eff_caller = _truncate_and_scrub((caller_label or "GEMMA-PRIME").strip() or "GEMMA-PRIME", 64)
         eff_timeout = max(6.0, min(110.0, float(timeout_sec)))
-        wire_msg = f"[RED PHONE {call_id} FROM GEMMA-PRIME] {clean_msg}"
+        wire_msg = f"[RED PHONE {call_id} FROM {eff_caller}] {clean_msg}"
 
         if not self.is_available():
             is_prod_data = os.path.realpath(self.cfg.data_dir) == os.path.realpath(
@@ -1627,7 +1637,7 @@ class HerdrOrchestrationBridge:
             self.record_red_phone_event(
                 call_id=call_id,
                 direction="GEMMA_TO_HERDR",
-                caller="GEMMA-PRIME",
+                caller=eff_caller,
                 callee=eff_target,
                 message=clean_msg,
                 status="LOGGED_OFFLINE_FALLBACK",
@@ -1661,7 +1671,13 @@ class HerdrOrchestrationBridge:
             snap = self.read_output(pane_id, lines=55)
             if status_now == "working":
                 self._spool_queue.put(
-                    {"call_id": call_id, "target": eff_target, "wire_message": wire_msg}
+                    {
+                        "call_id": call_id,
+                        "target": eff_target,
+                        "caller": eff_caller,
+                        "wire_message": wire_msg,
+                        "on_delivered_cb": on_delivered_cb,
+                    }
                 )
                 self._ensure_spool_worker()
                 delivery = "AUTO_QUEUED_RINGS_ON_IDLE"
@@ -1670,7 +1686,7 @@ class HerdrOrchestrationBridge:
             self.record_red_phone_event(
                 call_id=call_id,
                 direction="GEMMA_TO_HERDR",
-                caller="GEMMA-PRIME",
+                caller=eff_caller,
                 callee=f"{eff_target} ({pane_id})",
                 message=clean_msg,
                 reply=snap.get("output", ""),
@@ -1713,7 +1729,7 @@ class HerdrOrchestrationBridge:
         self.record_red_phone_event(
             call_id=call_id,
             direction="GEMMA_TO_HERDR",
-            caller="GEMMA-PRIME",
+            caller=eff_caller,
             callee=f"{eff_target} ({pane_id})",
             message=clean_msg,
             reply=reply_tail,
@@ -1722,6 +1738,11 @@ class HerdrOrchestrationBridge:
         append_sandbox_audit_log(
             self.cfg, f"red_phone {call_id} -> {eff_target} ({pane_id}) status={status_tag}"
         )
+        if rc == 0 and callable(on_delivered_cb):
+            try:
+                on_delivered_cb(pane_id, call_id)
+            except Exception:
+                pass
         return {
             "ok": rc == 0,
             "call_id": call_id,

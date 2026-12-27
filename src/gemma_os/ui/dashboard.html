@@ -1588,6 +1588,7 @@
       </div>
 
       <div class="quick-telegraph-bar">
+        <button class="chip-btn" onclick="prefillAgentSlash('/agy ')" title="Send a direct message to Antigravity (agy) via Gemma-Prime in her purple agent hotline box">/agy</button>
         <button class="chip-btn" onclick="sendQuickCommand('/status')">/status</button>
         <button class="chip-btn" onclick="sendQuickCommand('/spine')">/spine</button>
         <button class="chip-btn" onclick="sendQuickCommand('/inbox')">/inbox</button>
@@ -3013,7 +3014,7 @@
   };
 
   function stripHotlineWirePrefix(rawText) {
-    return String(rawText || "").replace(/^\[(?:RED PHONE|HERDR_PROMPT)[^\]]*\]\s*/i, "").trim();
+    return String(rawText || "").replace(/^\[(?:RED PHONE|HERDR_PROMPT|ALAN VIA GEMMA|[A-Z0-9_-]+@HERDR REPLY)[^\]]*\]\s*/i, "").trim();
   }
 
   function appendChatMessage(role, headerRight, text, opts) {
@@ -3022,14 +3023,14 @@
     const epochSec = Number(options.epoch || (Date.now() / 1000));
     const channel = String(options.channel || "TEXT").toUpperCase();
 
-    if (role === "operator" || role === "agy") {
+    if (role === "operator" || role === "agy" || options.isOperatorRelay) {
       maybeInsertTemporalGap(epochSec);
     }
     dismissWelcomeBalloonSoon(1200);
 
     const div = document.createElement("div");
     div.className = `msg-card ${role}` + (options.ephemeral ? " ephemeral" : "");
-    const title = _ROLE_TITLES[role] || "GEMMA-OS";
+    const title = options.titleOverride || _ROLE_TITLES[role] || "GEMMA-OS";
     const clock = new Date(epochSec * 1000).toLocaleTimeString();
     const isHotlineRole = (role === "agy" || role === "gemma-to-agy");
     const chPrefix = channel === "VOICE"
@@ -3157,14 +3158,20 @@
     }
 
     if (ch === "GEMMA_TO_AGY") {
-      // Color 4 (Aetheric Violet): Gemma-Prime -> Antigravity
+      // Color 4 (Aetheric Violet): Gemma-Prime (or Alan via Gemma-Prime `/agy`) -> Herdr Agent
       if (uTxt) {
-        appendChatMessage("gemma-to-agy", "AGENT DISPATCH", stripHotlineWirePrefix(uTxt), {
+        const opMatch = uTxt.match(/^\[ALAN VIA GEMMA\s*->\s*([A-Z0-9_-]+)(?:\s*\u2022\s*([^\]]+))?\]/i);
+        const tgtName = opMatch ? opMatch[1].toUpperCase() : "";
+        const callBadge = opMatch ? `${opMatch[2] ? opMatch[2].trim() + " \u2022 " : ""}ALAN \u2192 ${tgtName}` : "AGENT DISPATCH";
+        const customTitle = opMatch ? `\u260E ALAN VIA GEMMA \u2192 ${tgtName}@HERDR` : null;
+        appendChatMessage("gemma-to-agy", callBadge, stripHotlineWirePrefix(uTxt), {
           epoch: ep,
           channel: ch,
           startFolded: isOlder,
           skipScroll: Boolean(skipScroll),
-          turnId: tid
+          turnId: tid,
+          titleOverride: customTitle,
+          isOperatorRelay: Boolean(opMatch)
         });
       }
       // Color 3 (Verdigris Emerald): Antigravity reply / auto-spool ack
@@ -3255,7 +3262,25 @@
     }
 
     const sendEpoch = Date.now() / 1000;
-    appendChatMessage("operator", "", text, { epoch: sendEpoch, channel: "TEXT" });
+    const relayMatch = text.match(/^\/(agy|codex|claude)\s+([\s\S]+)$/i);
+    let relayCard = null;
+    if (relayMatch) {
+      const tgtUp = relayMatch[1].toUpperCase();
+      const cleanRelayBody = relayMatch[2].trim();
+      relayCard = appendChatMessage(
+        "gemma-to-agy",
+        `ALAN \u2192 ${tgtUp}`,
+        cleanRelayBody,
+        {
+          epoch: sendEpoch,
+          channel: "GEMMA_TO_AGY",
+          titleOverride: `\u260E ALAN VIA GEMMA \u2192 ${tgtUp}@HERDR`,
+          isOperatorRelay: true
+        }
+      );
+    } else {
+      appendChatMessage("operator", "", text, { epoch: sendEpoch, channel: "TEXT" });
+    }
     textChatInFlight = true;
     renderVoiceState(lastVoiceState);
     document.getElementById("btnTransmit").disabled = true;
@@ -3282,6 +3307,16 @@
           updateSandboxButton();
         }
         updateThinkingButton();
+
+        if (r.is_agent_relay && relayCard) {
+          if (r.turn_id) turnCardsById.set(Number(r.turn_id), relayCard);
+          const metaEl = relayCard.querySelector(".msg-meta-text");
+          if (metaEl) {
+            const paneTag = r.pane_id ? ` (${r.pane_id})` : "";
+            metaEl.textContent = `${r.call_id || "HOTLINE"} \u2022 ${r.delivery || "DISPATCHED"}${paneTag}`;
+          }
+          return;
+        }
 
         if (r.trained_realtime) {
           showPlasticityBanner(
@@ -3326,6 +3361,17 @@
   }
 
   function sendQuickCommand(cmd) { sendChatTurn(cmd); }
+
+  function prefillAgentSlash(prefix) {
+    const input = document.getElementById("chatInput");
+    if (!input) return;
+    if (!input.value.startsWith(prefix)) {
+      input.value = prefix + input.value.replace(/^\/(agy|codex|claude)\s*/i, "");
+    }
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+    autoResizeChatInput();
+  }
 
   function toggleThinking() {
     enableThinking = !enableThinking;
