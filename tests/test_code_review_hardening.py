@@ -12,6 +12,7 @@ from gemma_os.coordinator import (
     append_pipeline_tts_stage,
     build_pipeline_waterfall,
     pop_streamable_speech_clause,
+    strip_leading_envelope_echo,
 )
 from gemma_os.duplex_audio import (
     _KOKORO_VOICES,
@@ -354,6 +355,10 @@ class CodeReviewHardeningTest(unittest.TestCase):
             diag = client.call("orchestrator_diagnostics")
             self.assertGreaterEqual(len(diag["executive_recent"]), 1)
             self.assertEqual(diag["executive_recent"][-1]["cached_tokens"], 2960)
+            self.assertEqual(
+                strip_leading_envelope_echo("[CHANNEL=VOICE]\nLoud and clear."),
+                "Loud and clear.",
+            )
         finally:
             daemon.shutdown()
 

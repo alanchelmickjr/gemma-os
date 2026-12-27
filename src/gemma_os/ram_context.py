@@ -19,6 +19,7 @@ from .config import GemmaOSConfig
 from .memory_graph import SalienceMemoryGraph
 
 _TOKEN_WORD_RE = re.compile(r"[a-z0-9_]{3,}")
+_HISTORICAL_TAG_LEAK_RE = re.compile(r"^\s*(?:\[(?:CHANNEL|SCENE|MODE)[^\]]*\]\s*)+", re.IGNORECASE)
 _QUERY_STOPWORDS = frozenset(
     {
         "about",
@@ -344,7 +345,7 @@ class FreeRamContextManager:
             formatted_all: List[Dict[str, Any]] = []
             for item in weighted_survivors:
                 stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(item["created_at_epoch"])))
-                reply_txt = str(item.get("reply_text", ""))
+                reply_txt = _HISTORICAL_TAG_LEAK_RE.sub("", str(item.get("reply_text", ""))).strip()
                 if len(reply_txt) > 560:
                     reply_txt = reply_txt[:560] + "..."
                 snippet = (
@@ -487,8 +488,8 @@ class FreeRamContextManager:
             if dynamic_overflow_lines:
                 compact_tail_parts.append("RAM_PINNED_RECALL:\n" + "\n".join(dynamic_overflow_lines))
             compact_tail_parts.append(
-                f"[SCENE: {now_str} | prev_turn={idle_delta_str} | free_ram={budgets['avail_ram_mib']}MiB "
-                f"| ram_pinned={len(self._hot_bank)}]"
+                f"time={now_str}, prev_turn={idle_delta_str}, free_ram={budgets['avail_ram_mib']}MiB, "
+                f"ram_pinned={len(self._hot_bank)}"
             )
             dynamic_tail_block = "\n".join(compact_tail_parts)
             full_sections = [s for s in (static_prefix_block, legacy_tail) if s]

@@ -243,6 +243,17 @@ def build_pipeline_waterfall(
 
 _SENTENCE_STREAM_BREAK_RE = re.compile(r"([.!?]+|\n+)\s+")
 _FIRST_CLAUSE_BREAK_RE = re.compile(r"([:;—\u2014]|,\s+|\s+-\s+)\s*")
+_LEADING_TAG_ECHO_RE = re.compile(
+    r"^\s*(?:\[(?:CHANNEL|SCENE|MODE|CONTEXT)[^\]]*\]\s*|Scene\s*\(channel=[^)]*\)\s*)+",
+    re.IGNORECASE,
+)
+
+
+def strip_leading_envelope_echo(text: str) -> str:
+    """Strips any echoed `[CHANNEL=VOICE]` / `[SCENE ...]` metadata header from model output."""
+    if not text:
+        return ""
+    return _LEADING_TAG_ECHO_RE.sub("", text)
 
 
 def pop_streamable_speech_clause(
@@ -515,9 +526,13 @@ class CooperativeCoordinator:
                     stream_buf = ""
                     continue
 
-                # Hold back the first ~22 non-whitespace chars (~4 tokens = 0.4s) to rule out tool JSON
-                if emitted_clauses == 0 and len(lead) < 22:
+                # Hold back the first ~24 non-whitespace chars (~5 tokens) to rule out tool JSON or echoed [CHANNEL=...] tag
+                if emitted_clauses == 0 and len(lead) < 24:
                     continue
+                if emitted_clauses == 0 and "[" in stream_buf[:12]:
+                    stream_buf = strip_leading_envelope_echo(stream_buf)
+                    if len(stream_buf.strip()) < 16:
+                        continue
 
                 while True:
                     clause, remainder = pop_streamable_speech_clause(
@@ -533,7 +548,7 @@ class CooperativeCoordinator:
                     on_text_chunk(clause)
 
         if not suppress_audio and stream_buf.strip():
-            rem = stream_buf.strip()
+            rem = strip_leading_envelope_echo(stream_buf).strip()
             if "<tool_call" in rem:
                 rem = rem.split("<tool_call", 1)[0].strip()
             if rem and not rem.lstrip().startswith(("<tool", "```", "{", "[TOOL")):
@@ -546,7 +561,7 @@ class CooperativeCoordinator:
             "choices": [
                 {
                     "message": {
-                        "content": "".join(content_parts),
+                        "content": strip_leading_envelope_echo("".join(content_parts)).strip(),
                         "reasoning_content": "".join(reasoning_parts),
                     }
                 }
@@ -909,10 +924,10 @@ class CooperativeCoordinator:
             "Speak naturally, directly, and concisely like a sharp human engineering partner—NEVER output fake sci-fi headers like "
             "'[SYSTEM STATUS: ...]' or '[MODE: ...]'. Respect enforced_rules, track open_loops & temporal context accurately, "
             "and use your Bubblewrap tools whenever live repo, system, LAN, or web verification helps.\n"
-            "VOICE & STT CHANNEL PROTOCOL (DEFAULT STT-ERROR TOLERANCE): Whenever `[CHANNEL=VOICE` is indicated on the user turn, "
-            "reply naturally in 1-3 crisp spoken sentences without markdown tables, and automatically compensate for minor STT "
-            "phonetic near-misses or homophones ('daatus report' -> 'status report', 'waycor' -> 'wakeword', 'b wrap' -> 'bwrap', "
-            "'jim a prime' -> 'Gemma-Prime') without pedantic clarification unless an action would be destructive."
+            "VOICE & STT CHANNEL PROTOCOL (DEFAULT STT-ERROR TOLERANCE): Whenever `channel=VOICE` is indicated in the user scene, "
+            "reply naturally in 1-3 crisp spoken sentences without markdown tables or metadata brackets (NEVER echo `[CHANNEL=...]`), "
+            "and automatically compensate for minor STT phonetic near-misses or homophones ('daatus report' -> 'status report', "
+            "'waycor' -> 'wakeword', 'b wrap' -> 'bwrap', 'jim a prime' -> 'Gemma-Prime') without pedantic clarification unless an action would be destructive."
             + (_EXECUTIVE_TOOLS_PROMPT if tools_active else "")
         ]
         if rules_list:
@@ -935,8 +950,8 @@ class CooperativeCoordinator:
             if isinstance(rc, dict)
         ]
         user_env_parts: List[str] = [
-            f"{temporal_ctx.get('dynamic_tail_block', '')} "
-            f"[CHANNEL={ch} | MODE={frame.get('mode', 'ARCHITECT_READ_ONLY')} | BRANCH={prop.get('git_branch', 'unknown')}]".strip()
+            f"Scene (channel={ch}, mode={frame.get('mode', 'ARCHITECT_READ_ONLY')}, "
+            f"branch={prop.get('git_branch', 'unknown')}, {temporal_ctx.get('dynamic_tail_block', '')})"
         ]
         if recall_lines:
             user_env_parts.append("ACTIVE_CAUSAL_RECALLS:\n" + "\n".join(recall_lines))
@@ -959,7 +974,7 @@ class CooperativeCoordinator:
         ]
 
         tool_trace: List[Dict[str, Any]] = []
-        max_steps = self.cfg.sandbox_max_tool_steps if tools_active else 0
+        max_steps = (min(2, self.cfg.sandbox_max_tool_steps) if ch == "VOICE" else self.cfg.sandbox_max_tool_steps) if tools_active else 0
         resp: Dict[str, Any] = {}
         content_str = ""
         reasoning_str = ""
@@ -1003,7 +1018,7 @@ class CooperativeCoordinator:
                 first_chunk_ms = round((float(resp["_first_chunk_mono"]) - turn_t0) * 1000.0, 1)
 
             choice_msg = resp["choices"][0]["message"]
-            content_str = str(choice_msg.get("content") or "").strip()
+            content_str = strip_leading_envelope_echo(str(choice_msg.get("content") or "")).strip()
             reasoning_str = str(choice_msg.get("reasoning_content") or "").strip()
 
             usage = resp.get("usage") or {}

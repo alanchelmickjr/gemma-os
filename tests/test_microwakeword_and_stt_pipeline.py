@@ -194,7 +194,7 @@ class MicroWakeWordAndSttPipelineTest(unittest.TestCase):
             voice_user = captured_messages[-1][-1]["content"]
             self.assertIn("DEFAULT STT-ERROR TOLERANCE", voice_sys)
             self.assertIn("'daatus report' -> 'status report'", voice_sys)
-            self.assertIn("[CHANNEL=VOICE", voice_user)
+            self.assertIn("channel=VOICE", voice_user)
 
             coord.run_executive_turn(
                 "Status report.",
@@ -206,8 +206,8 @@ class MicroWakeWordAndSttPipelineTest(unittest.TestCase):
             text_user = captured_messages[-1][-1]["content"]
             # System prefix remains identical across VOICE and TEXT to preserve 26B KV cache!
             self.assertEqual(voice_sys.splitlines()[0], text_sys.splitlines()[0])
-            self.assertIn("[CHANNEL=TEXT", text_user)
-            self.assertNotIn("[CHANNEL=VOICE", text_user)
+            self.assertIn("channel=TEXT", text_user)
+            self.assertNotIn("channel=VOICE", text_user)
 
             # Verify thinking-budget exhaustion triggers enable_thinking=False synthesis recovery
             call_flags: List[bool] = []
