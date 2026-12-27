@@ -79,6 +79,8 @@ class SteampunkDashboardAndTelemetryTest(unittest.TestCase):
             self.assertIn('class="mobile-ticker"', html)
             self.assertIn("function setMobileView(", html)
             self.assertIn("function syncMobileViewportHeight(", html)
+            self.assertIn("function autoResizeChatInput(", html)
+            self.assertIn("line-height: 20px !important;", html)
             self.assertIn("font-size: 16px !important;", html)
             self.assertIn("height: var(--vvh, 100dvh);", html)
             self.assertIn("flex-shrink: 0;", html)

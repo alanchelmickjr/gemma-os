@@ -1280,18 +1280,24 @@
       min-width: 0;
       gap: 5px;
       margin-top: 4px;
-      align-items: stretch;
+      align-items: flex-end;
     }
-    /* >= 16px prevents iOS Safari automatic viewport zoom-in on focus! */
+    /* >= 16px prevents iOS Safari automatic viewport zoom-in on focus;
+       exact 1.0-line default (20px line + 16px pad + 2px border = 38px) auto-grows by whole 20px lines */
     .teletype-input {
       min-width: 0;
       font-size: 16px !important;
-      height: 42px;
-      padding: 8px 10px;
-      line-height: 1.25;
+      line-height: 20px !important;
+      height: 38px;
+      min-height: 38px;
+      max-height: 118px;
+      padding: 8px 10px !important;
+      border-width: 1px;
+      overflow-y: hidden;
     }
     #btnTransmit {
       flex-shrink: 0;
+      height: 38px;
       min-width: 62px;
       font-size: 11px;
       padding: 0 10px !important;
@@ -1556,6 +1562,7 @@
         <textarea
           id="chatInput"
           class="teletype-input"
+          rows="1"
           enterkeyhint="send"
           placeholder="Ask or correct GemmaOS ('No, use X instead...') — Enter to transmit"
         ></textarea>
@@ -1949,9 +1956,36 @@
     renderSelectedPipelineTurn();
   }
 
+  const DESKTOP_CHAT_PLACEHOLDER = "Ask or correct GemmaOS ('No, use X instead...') \u2014 Enter to transmit";
+  const MOBILE_CHAT_PLACEHOLDER = "Message Gemma-Prime...";
+
+  function autoResizeChatInput() {
+    const el = document.getElementById("chatInput");
+    if (!el) return;
+    if (window.innerWidth > 819) {
+      el.style.removeProperty("height");
+      el.style.removeProperty("overflow-y");
+      if (el.placeholder !== DESKTOP_CHAT_PLACEHOLDER) el.placeholder = DESKTOP_CHAT_PLACEHOLDER;
+      return;
+    }
+    if (el.placeholder !== MOBILE_CHAT_PLACEHOLDER) el.placeholder = MOBILE_CHAT_PLACEHOLDER;
+    if (!el.value) {
+      el.style.height = "38px";
+      el.style.overflowY = "hidden";
+      return;
+    }
+    el.style.height = "38px";
+    const borderY = Math.max(2, (el.offsetHeight - el.clientHeight) || 2);
+    const target = Math.max(38, el.scrollHeight + borderY);
+    const clamped = Math.min(118, target);
+    el.style.height = `${clamped}px`;
+    el.style.overflowY = target > 118 ? "auto" : "hidden";
+  }
+
   function syncMobileViewportHeight() {
     if (window.innerWidth > 819) {
       document.documentElement.style.removeProperty("--vvh");
+      autoResizeChatInput();
       return;
     }
     const vv = window.visualViewport;
@@ -1959,6 +1993,7 @@
     if (h > 120) {
       document.documentElement.style.setProperty("--vvh", `${h}px`);
     }
+    autoResizeChatInput();
   }
   syncMobileViewportHeight();
   window.addEventListener("resize", syncMobileViewportHeight);
@@ -2871,7 +2906,10 @@
     const input = document.getElementById("chatInput");
     const text = (overrideText !== undefined ? overrideText : input.value).trim();
     if (!text) return;
-    if (overrideText === undefined) input.value = "";
+    if (overrideText === undefined) {
+      input.value = "";
+      autoResizeChatInput();
+    }
 
     const sendEpoch = Date.now() / 1000;
     appendChatMessage("operator", "", text, { epoch: sendEpoch, channel: "TEXT" });
@@ -3038,6 +3076,8 @@
   document.getElementById("chatLog").addEventListener("scroll", () => {
     requestAnimationFrame(foldOffscreenGemmaCards);
   });
+
+  document.getElementById("chatInput").addEventListener("input", autoResizeChatInput);
 
   document.getElementById("chatInput").addEventListener("focus", () => {
     if (window.innerWidth <= 819) {
