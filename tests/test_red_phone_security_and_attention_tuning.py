@@ -150,16 +150,19 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
             fh.write("")
 
         hb = HerdrOrchestrationBridge(self.cfg, host_home_dir=fake_home)
+        hb._allow_regular_file_socket_for_tests = True
         agent_state = {"status": "done", "prompts": []}
 
         def _fake_run_herdr(sub_args: List[str], *, timeout_sec: float = 10.0) -> Tuple[int, str, str]:
             if sub_args[:2] == ["status", "client"]:
-                return 0, "Version: 0.8.2", ""
+                return 0, "Version: 0.9.5", ""
+            if sub_args[:2] == ["tab", "list"]:
+                return 0, '{"result":{"tabs":[{"tab_id":"w7:t4","label":"agy"}]}}', ""
             if sub_args[:2] == ["agent", "list"]:
                 payload = {
                     "result": {
                         "agents": [
-                            {"agent": "agy", "pane_id": "w7:p5", "agent_status": agent_state["status"], "focused": True}
+                            {"agent": "agy", "pane_id": "w7:p5", "tab_id": "w7:t4", "agent_status": agent_state["status"], "focused": True}
                         ]
                     }
                 }

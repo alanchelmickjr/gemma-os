@@ -2152,7 +2152,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function formatRelativeAge(epochSec) {
@@ -2312,8 +2313,8 @@
           <div class="mem-meta">
             <span><strong>&#8635; ${escHtml(lp.title)}</strong> <code>${escHtml(lp.target_agent)}</code> &bull; <span class="badge cyan">${escHtml(ivLabel)}</span> <span class="badge">${escHtml(dueStr)}</span></span>
             <span style="display:inline-flex;gap:4px;">
-              <button class="fold-btn" onclick="triggerPulseLoop('run_loop','${escHtml(lp.loop_id)}')" title="Run recurring loop immediately">&#9654; RUN</button>
-              <button class="fold-btn" onclick="triggerPulseLoop('toggle_loop','${escHtml(lp.loop_id)}')">${en ? "ON" : "OFF"}</button>
+              <button class="fold-btn" type="button" data-pulse-op="run_loop" data-loop-id="${escHtml(lp.loop_id)}" title="Run recurring loop immediately">&#9654; RUN</button>
+              <button class="fold-btn" type="button" data-pulse-op="toggle_loop" data-loop-id="${escHtml(lp.loop_id)}">${en ? "ON" : "OFF"}</button>
             </span>
           </div>
           <div style="font-size:10.2px;color:var(--muted);">${escHtml(lp.loop_id)} &bull; runs=${Number(lp.run_count || 0)} &bull; status=${escHtml(lp.last_status || "IDLE")}</div>
@@ -2326,8 +2327,8 @@
           <div class="mem-meta">
             <span><strong>DRAFT OUTBOX</strong> <code>${escHtml(d.draft_id)}</code> &rarr; <strong>${escHtml(d.recipient)}</strong></span>
             <span style="display:inline-flex;gap:4px;">
-              <button class="fold-btn" onclick="reviewPulseDraft('${escHtml(d.draft_id)}','APPROVE')">&#10003; APPROVE DRAFT</button>
-              <button class="fold-btn" onclick="reviewPulseDraft('${escHtml(d.draft_id)}','REJECT')">&times;</button>
+              <button class="fold-btn" type="button" data-draft-decision="APPROVE" data-draft-id="${escHtml(d.draft_id)}">&#10003; APPROVE DRAFT</button>
+              <button class="fold-btn" type="button" data-draft-decision="REJECT" data-draft-id="${escHtml(d.draft_id)}">&times;</button>
             </span>
           </div>
           <div style="color:var(--brass-bright);font-weight:700;">${escHtml(d.subject)}</div>
@@ -3414,6 +3415,16 @@
     refreshTelemetry();
     refreshLogs();
   }
+
+  document.getElementById("pulseBoardList").addEventListener("click", (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest("button[data-pulse-op], button[data-draft-decision]") : null;
+    if (!btn) return;
+    if (btn.dataset.pulseOp && btn.dataset.loopId) {
+      triggerPulseLoop(btn.dataset.pulseOp, btn.dataset.loopId);
+    } else if (btn.dataset.draftDecision && btn.dataset.draftId) {
+      reviewPulseDraft(btn.dataset.draftId, btn.dataset.draftDecision);
+    }
+  });
 
   document.getElementById("chatLog").addEventListener("scroll", () => {
     requestAnimationFrame(foldOffscreenGemmaCards);

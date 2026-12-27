@@ -23,11 +23,28 @@ import zipfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import GemmaOSConfig
-from .coordinator import CooperativeCoordinator, _extract_first_json_object
+from .coordinator import CooperativeCoordinator, StreamAbortedByClientError, _extract_first_json_object
 from .gates import GateViolationError, StorageBoundaryGate
 from .memory_graph import SalienceMemoryGraph
-from .sandbox import html_to_clean_text
+from .sandbox import HerdrOrchestrationBridge, html_to_clean_text
 from .vault import scrub_potential_secrets
+
+_SAFE_LOOP_ID_RE = re.compile(r"^LOOP-[A-Z0-9][A-Z0-9_-]{0,42}$")
+
+
+def normalize_loop_id(raw_id: Optional[str], *, fallback_title: str = "") -> str:
+    """Validates/normalizes a recurring loop ID to strict `[A-Z0-9_-]` (zero quotes/JS metacharacters)."""
+    cand = (raw_id or "").strip().upper()
+    if not cand:
+        slug = re.sub(r"[^A-Z0-9]+", "-", fallback_title.upper()).strip("-")[:24] or uuid.uuid4().hex[:6].upper()
+        return f"LOOP-{slug}"
+    if not cand.startswith("LOOP-"):
+        cand = f"LOOP-{cand}"
+    if not _SAFE_LOOP_ID_RE.match(cand):
+        raise ValueError(
+            f"Invalid loop_id '{raw_id}': only uppercase letters, digits, '-' and '_' are allowed (e.g. LOOP-MAIL-HOURLY)."
+        )
+    return cand
 
 _PULSE_DDL = """
 CREATE TABLE IF NOT EXISTS autonomous_intake_items (
@@ -70,19 +87,20 @@ CREATE INDEX IF NOT EXISTS idx_outbox_status_epoch
     ON autonomous_draft_outbox(status, updated_at_epoch DESC);
 
 CREATE TABLE IF NOT EXISTS autonomous_recurring_loops (
-    loop_id           TEXT PRIMARY KEY,
-    title             TEXT NOT NULL,
-    kind              TEXT NOT NULL DEFAULT 'AGENT_RED_PHONE' CHECK (kind IN ('MAIL_SYNC', 'AGENT_RED_PHONE', 'GEMMA_SELF_TASK')),
-    target_agent      TEXT NOT NULL DEFAULT 'codex',
-    directive         TEXT NOT NULL,
-    interval_sec      INTEGER NOT NULL DEFAULT 3600,
-    enabled           INTEGER NOT NULL DEFAULT 1,
-    last_run_epoch    REAL NOT NULL DEFAULT 0.0,
-    next_run_epoch    REAL NOT NULL DEFAULT 0.0,
-    run_count         INTEGER NOT NULL DEFAULT 0,
-    last_status       TEXT NOT NULL DEFAULT 'IDLE',
-    created_by        TEXT NOT NULL DEFAULT 'GEMMA-PRIME',
-    updated_at_epoch  REAL NOT NULL
+    loop_id              TEXT PRIMARY KEY,
+    title                TEXT NOT NULL,
+    kind                 TEXT NOT NULL DEFAULT 'AGENT_RED_PHONE' CHECK (kind IN ('MAIL_SYNC', 'AGENT_RED_PHONE', 'GEMMA_SELF_TASK')),
+    target_agent         TEXT NOT NULL DEFAULT 'codex',
+    directive            TEXT NOT NULL,
+    interval_sec         INTEGER NOT NULL DEFAULT 3600,
+    enabled              INTEGER NOT NULL DEFAULT 1,
+    last_run_epoch       REAL NOT NULL DEFAULT 0.0,
+    next_run_epoch       REAL NOT NULL DEFAULT 0.0,
+    claiming_until_epoch REAL NOT NULL DEFAULT 0.0,
+    run_count            INTEGER NOT NULL DEFAULT 0,
+    last_status          TEXT NOT NULL DEFAULT 'IDLE',
+    created_by           TEXT NOT NULL DEFAULT 'GEMMA-PRIME',
+    updated_at_epoch     REAL NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_recurring_loops_due
@@ -114,6 +132,7 @@ _EXECUTIVE_EVAL_SYSTEM_PROMPT = (
 )
 
 _DEFAULT_PULSE_CONTROLS: Dict[str, Any] = {
+    "schema_version": 2,
     "armed": False,  # ALWAYS boots DISARMED until Alan flips ARM!
     "paused": False,
     "agy_enabled": True,
@@ -210,11 +229,23 @@ class AutonomousPulseEngine:
 
         with self.graph._lock:
             self.graph._conn.executescript(_PULSE_DDL)
+            cols = {
+                str(r["name"])
+                for r in self.graph._conn.execute("PRAGMA table_info(autonomous_recurring_loops)").fetchall()
+            }
+            if "claiming_until_epoch" not in cols:
+                self.graph._conn.execute(
+                    "ALTER TABLE autonomous_recurring_loops ADD COLUMN claiming_until_epoch REAL NOT NULL DEFAULT 0.0"
+                )
             self.graph._conn.commit()
         self._seed_default_recurring_loops()
 
         if not os.path.isfile(self.control_path):
             self._write_controls_locked(dict(_DEFAULT_PULSE_CONTROLS))
+        else:
+            # Persist one-time v1 -> v2 tab permission migration if needed
+            with self._ctrl_lock:
+                self._write_controls_locked(self._read_controls_locked())
 
     def _seed_default_recurring_loops(self) -> None:
         """Seeds Gemma-Prime's standing hourly Gmail sync loop (`LOOP-MAIL-HOURLY`, 3600s) if absent."""
@@ -253,9 +284,8 @@ class AutonomousPulseEngine:
                 with open(self.control_path, "r", encoding="utf-8") as fh:
                     loaded = json.load(fh)
                 if isinstance(loaded, dict):
-                    if "codex_enabled" not in loaded and "app_o_matic_enabled" in loaded:
-                        loaded["codex_enabled"] = bool(loaded["app_o_matic_enabled"])
-                    ctrl.update(loaded)
+                    migrated = HerdrOrchestrationBridge.normalize_target_permissions(loaded)
+                    ctrl.update(migrated)
                     ctrl["app_o_matic_enabled"] = bool(ctrl.get("codex_enabled", True))
             except (OSError, ValueError):
                 pass
@@ -817,15 +847,12 @@ class AutonomousPulseEngine:
         if not clean_dir:
             clean_dir = "Read-only Gmail resume & priority inbox sync via codex"
 
-        raw_id = (loop_id or "").strip().upper()
-        if not raw_id:
-            slug = re.sub(r"[^A-Z0-9]+", "-", clean_title.upper()).strip("-")[:22] or uuid.uuid4().hex[:6].upper()
-            raw_id = f"LOOP-{slug}"
-        elif not raw_id.startswith("LOOP-"):
-            raw_id = f"LOOP-{raw_id}"
+        raw_id = normalize_loop_id(loop_id, fallback_title=clean_title)
 
         iv_sec = max(60, min(86400 * 7, int(interval_sec)))
         tgt = (target_agent or "codex").strip().lower()
+        if tgt not in ("codex", "agy", "claude"):
+            raise ValueError(f"Invalid target_agent '{target_agent}'; expected 'codex', 'agy', or 'claude'.")
         now_ts = time.time()
         next_ep = now_ts + float(iv_sec)
 
@@ -863,7 +890,7 @@ class AutonomousPulseEngine:
         return loops[0] if loops else {"loop_id": raw_id, "interval_sec": iv_sec, "enabled": enabled}
 
     def toggle_recurring_loop(self, loop_id: str, *, enabled: Optional[bool] = None) -> Dict[str, Any]:
-        lid = (loop_id or "").strip().upper()
+        lid = normalize_loop_id(loop_id)
         now_ts = time.time()
         with self.graph._lock:
             row = self.graph._conn.execute(
@@ -887,97 +914,162 @@ class AutonomousPulseEngine:
         loops = [lp for lp in self.list_recurring_loops() if lp["loop_id"] == lid]
         return loops[0]
 
-    def fire_recurring_loop(self, loop_id: str, *, force: bool = False) -> Dict[str, Any]:
-        """Executes a single standing recurring loop (`MAIL_SYNC`, `AGENT_RED_PHONE`, or `GEMMA_SELF_TASK`)."""
-        lid = (loop_id or "").strip().upper()
+    def fire_recurring_loop(
+        self,
+        loop_id: str,
+        *,
+        force: bool = False,
+        should_abort: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """Atomically claims & executes a recurring loop with P0 abort propagation and failure backoff."""
+        lid = normalize_loop_id(loop_id)
+        if should_abort is not None and should_abort():
+            return {"ok": True, "fired": False, "aborted": True, "loop_id": lid}
+
+        claim_now = time.time()
+        claim_lease_until = claim_now + 150.0
         with self.graph._lock:
             row = self.graph._conn.execute(
                 "SELECT * FROM autonomous_recurring_loops WHERE loop_id = ?",
                 (lid,),
             ).fetchone()
-        if row is None:
-            raise KeyError(f"Unknown recurring loop '{lid}'")
-        if not force and not bool(row["enabled"]):
-            return {"ok": True, "fired": False, "loop_id": lid, "reason": "loop_disabled"}
+            if row is None:
+                raise KeyError(f"Unknown recurring loop '{lid}'")
+            if not force and not bool(row["enabled"]):
+                return {"ok": True, "fired": False, "loop_id": lid, "reason": "loop_disabled"}
+            claim_cur = self.graph._conn.execute(
+                """
+                UPDATE autonomous_recurring_loops
+                   SET claiming_until_epoch = ?, last_status = 'IN_FLIGHT', updated_at_epoch = ?
+                 WHERE loop_id = ? AND claiming_until_epoch <= ?
+                """,
+                (claim_lease_until, claim_now, lid, claim_now),
+            )
+            self.graph._conn.commit()
+            if claim_cur.rowcount == 0:
+                return {"ok": True, "fired": False, "already_in_flight": True, "loop_id": lid}
 
         kind = str(row["kind"])
         tgt = str(row["target_agent"] or "codex")
         directive = str(row["directive"] or "")
         iv_sec = max(60, int(row["interval_sec"] or 3600))
-        now_ts = time.time()
         status_tag = "COMPLETED"
         fired = False
+        aborted = False
+        had_error = False
 
-        if kind == "MAIL_SYNC":
-            res_m = self.poll_mail_via_codex(force=force)
-            fired = bool(res_m.get("polled"))
-            status_tag = str(res_m.get("delivery") or res_m.get("reason") or "POLLED")
-        elif kind == "AGENT_RED_PHONE":
-            if self._is_unmocked_nonprod_herdr():
-                return {"ok": True, "fired": False, "loop_id": lid, "reason": "isolated_test_env"}
-            hb = self.coordinator.tool_harness.herdr_bridge
-            rp = hb.call_red_phone(
-                f"[RECURRING LOOP {lid}: {row['title']}] {directive}",
-                target=tgt,
-                wait_for_reply=False,
-            )
-            fired = bool(rp.get("ok"))
-            status_tag = str(rp.get("delivery") or "DISPATCHED")
-            self._emit_pulse_stream_card(
-                f"[RECURRING LOOP {lid} -> {tgt.upper()} • {rp.get('call_id')}] {row['title']}",
-                directive[:500],
-            )
+        try:
+            if should_abort is not None and should_abort():
+                aborted = True
+            elif kind == "MAIL_SYNC":
+                res_m = self.poll_mail_via_codex(force=force)
+                fired = bool(res_m.get("polled"))
+                status_tag = str(res_m.get("delivery") or res_m.get("reason") or "POLLED")
+                if not fired and status_tag != "isolated_test_env":
+                    had_error = True
+            elif kind == "AGENT_RED_PHONE":
+                if self._is_unmocked_nonprod_herdr():
+                    status_tag = "isolated_test_env"
+                else:
+                    hb = self.coordinator.tool_harness.herdr_bridge
+                    rp = hb.call_red_phone(
+                        f"[RECURRING LOOP {lid}: {row['title']}] {directive}",
+                        target=tgt,
+                        wait_for_reply=False,
+                    )
+                    fired = bool(rp.get("ok"))
+                    status_tag = str(rp.get("delivery") or "DISPATCHED")
+                    if not fired:
+                        had_error = True
+                    else:
+                        self._emit_pulse_stream_card(
+                            f"[RECURRING LOOP {lid} -> {tgt.upper()} • {rp.get('call_id')}] {row['title']}",
+                            directive[:500],
+                        )
+            else:
+                turn = self.coordinator.run_executive_turn(
+                    f"[AUTONOMOUS RECURRING LOOP {lid}: {row['title']}] {directive}",
+                    enable_thinking=False,
+                    enable_sandbox_tools=True,
+                    channel="AUTONOMOUS_PULSE",
+                    persist_to_stream=True,
+                    max_tokens=512,
+                    should_abort=should_abort,
+                )
+                if should_abort is not None and should_abort():
+                    aborted = True
+                else:
+                    fired = bool(turn.get("content"))
+                    status_tag = f"TURN_{turn.get('turn_id', 0)}"
+        except StreamAbortedByClientError:
+            aborted = True
+        except Exception as exc:
+            had_error = True
+            status_tag = f"BACKOFF:{scrub_potential_secrets(str(exc))[:64]}"
+
+        end_ts = time.time()
+        if aborted:
+            next_ep = max(float(row["next_run_epoch"] or 0.0), end_ts + 5.0)
+            status_tag = "PREEMPTED_BY_P0"
+        elif had_error:
+            # 5-minute failure backoff prevents a broken/disabled target loop from starving later due loops!
+            next_ep = end_ts + min(float(iv_sec), 300.0)
         else:
-            # GEMMA_SELF_TASK: autonomous self-check turn
-            turn = self.coordinator.run_executive_turn(
-                f"[AUTONOMOUS RECURRING LOOP {lid}: {row['title']}] {directive}",
-                enable_thinking=False,
-                enable_sandbox_tools=True,
-                channel="AUTONOMOUS_PULSE",
-                persist_to_stream=True,
-                max_tokens=512,
-            )
-            fired = bool(turn.get("content"))
-            status_tag = f"TURN_{turn.get('turn_id', 0)}"
+            next_ep = end_ts + float(iv_sec)
 
         with self.graph._lock:
             self.graph._conn.execute(
                 """
                 UPDATE autonomous_recurring_loops
-                   SET last_run_epoch = ?,
+                   SET last_run_epoch = CASE WHEN ? = 1 THEN ? ELSE last_run_epoch END,
                        next_run_epoch = ?,
+                       claiming_until_epoch = 0.0,
                        run_count = run_count + ?,
                        last_status = ?,
                        updated_at_epoch = ?
                  WHERE loop_id = ?
                 """,
-                (now_ts, now_ts + float(iv_sec), 1 if fired else 0, status_tag[:80], now_ts, lid),
+                (1 if fired else 0, end_ts, next_ep, 1 if fired else 0, status_tag[:80], end_ts, lid),
             )
             self.graph._conn.commit()
-        return {"ok": True, "fired": fired, "loop_id": lid, "title": str(row["title"]), "status": status_tag}
+        return {
+            "ok": True,
+            "fired": fired,
+            "aborted": aborted,
+            "loop_id": lid,
+            "title": str(row["title"]),
+            "status": status_tag,
+        }
 
-    def fire_due_recurring_loops(self, *, force_mail: bool = False) -> Dict[str, Any]:
-        """Called by Rust `gemma-pulse` to fire at most one due standing recurring loop per quiet tick."""
+    def fire_due_recurring_loops(
+        self,
+        *,
+        force_mail: bool = False,
+        should_abort: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """Called by Rust `gemma-pulse` to atomically claim & fire one due recurring loop per quiet tick."""
+        if should_abort is not None and should_abort():
+            return {"ok": True, "fired": False, "aborted": True}
         ctrl = self.get_controls()
         if not force_mail and (not ctrl.get("armed") or ctrl.get("paused")):
             return {"ok": True, "fired": False, "reason": "disarmed_or_paused"}
         if force_mail:
-            return self.fire_recurring_loop("LOOP-MAIL-HOURLY", force=True)
+            return self.fire_recurring_loop("LOOP-MAIL-HOURLY", force=True, should_abort=should_abort)
 
         now_ts = time.time()
         with self.graph._lock:
             due = self.graph._conn.execute(
                 """
                 SELECT loop_id FROM autonomous_recurring_loops
-                 WHERE enabled = 1 AND next_run_epoch <= ?
+                 WHERE enabled = 1 AND next_run_epoch <= ? AND claiming_until_epoch <= ?
                  ORDER BY next_run_epoch ASC
                  LIMIT 1
                 """,
-                (now_ts,),
+                (now_ts, now_ts),
             ).fetchone()
         if due is None:
             return {"ok": True, "fired": False}
-        return self.fire_recurring_loop(str(due["loop_id"]), force=False)
+        return self.fire_recurring_loop(str(due["loop_id"]), force=False, should_abort=should_abort)
 
     def pace_open_loops(self) -> Dict[str, Any]:
         """Checks open commitment loops & Job Spine READY/VERIFYING tasks during idle intervals."""

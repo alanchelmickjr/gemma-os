@@ -146,7 +146,10 @@ class GemmaOSService:
             return self.pulse.poll_mail_via_codex(force=bool(p.get("force", False)))
 
         if method == "pulse_fire_due_loops":
-            return self.pulse.fire_due_recurring_loops(force_mail=bool(p.get("force_mail", False)))
+            return self.pulse.fire_due_recurring_loops(
+                force_mail=bool(p.get("force_mail", False)),
+                should_abort=should_abort,
+            )
 
         if method == "pulse_recurring_loops":
             act_l = str(p.get("action") or "list").strip().lower()
@@ -169,7 +172,11 @@ class GemmaOSService:
                 lp = self.pulse.toggle_recurring_loop(str(p.get("loop_id") or "LOOP-MAIL-HOURLY"), enabled=en_opt)
                 return {"ok": True, "recurring_loop": lp, "pulse": self.pulse.get_status()}
             if act_l == "run":
-                res_r = self.pulse.fire_recurring_loop(str(p.get("loop_id") or "LOOP-MAIL-HOURLY"), force=True)
+                res_r = self.pulse.fire_recurring_loop(
+                    str(p.get("loop_id") or "LOOP-MAIL-HOURLY"),
+                    force=True,
+                    should_abort=should_abort,
+                )
                 res_r["pulse"] = self.pulse.get_status()
                 return res_r
             raise ValueError(f"Unknown pulse_recurring_loops action '{act_l}'")
@@ -722,11 +729,13 @@ class UnixSocketDaemon:
                                 client_gone.set()
                                 raise StreamAbortedByClientError("Client closed stream") from err
 
+                    # Always pass disconnect cancellation (`should_abort`) even on non-streaming RPCs
+                    # so Rust `gemma-pulse` P0 socket shutdown aborts in-flight LLM/loop work in <25 ms!
                     result = svc.handle(
                         str(req["method"]),
                         req.get("params") or {},
                         on_stream_chunk=_emit_stream_chunk if want_stream else None,
-                        should_abort=_check_client_aborted if want_stream else None,
+                        should_abort=_check_client_aborted,
                     )
                     resp = {"id": req_id, "ok": True, "result": result}
                 except Exception as exc:

@@ -294,13 +294,17 @@ class FlightRecorderAndConcurrencyTest(unittest.TestCase):
         with open(fake_herdr, "w", encoding="utf-8") as fh:
             fh.write(
                 "#!/bin/sh\n"
-                'if [ "$1" = "status" ]; then echo "version: 0.8.2"; exit 0; fi\n'
+                'if [ "$1" = "status" ]; then echo "version: 0.9.5"; exit 0; fi\n'
+                'if [ "$1" = "tab" ] && [ "$2" = "list" ]; then\n'
+                '  echo \'{"result":{"tabs":[{"tab_id":"w7:t4","label":"agy"},{"tab_id":"w7:t1","label":"codex"}]}}\'\n'
+                "  exit 0\n"
+                "fi\n"
                 'if [ "$1" = "agent" ] && [ "$2" = "list" ]; then\n'
-                '  echo \'{"result":{"agents":[{"agent":"agy","agent_status":"working","focused":true,"pane_id":"w7:p5"},{"agent":"codex","agent_status":"idle","focused":false,"pane_id":"w7:p1"}]}}\'\n'
+                '  echo \'{"result":{"agents":[{"agent":"agy","agent_status":"working","focused":true,"pane_id":"w7:p5","tab_id":"w7:t4"},{"agent":"codex","agent_status":"idle","focused":false,"pane_id":"w7:p1","tab_id":"w7:t1"}]}}\'\n'
                 "  exit 0\n"
                 "fi\n"
                 'if [ "$1" = "workspace" ] && [ "$2" = "list" ]; then echo \'{"result":{"workspaces":[{"workspace_id":"w7"}]}}\'; exit 0; fi\n'
-                'if [ "$1" = "pane" ] && [ "$2" = "list" ]; then echo \'{"result":{"panes":[{"pane_id":"w7:p5"}]}}\'; exit 0; fi\n'
+                'if [ "$1" = "pane" ] && [ "$2" = "list" ]; then echo \'{"result":{"panes":[{"pane_id":"w7:p5","tab_id":"w7:t4"}]}}\'; exit 0; fi\n'
                 'if [ "$1" = "agent" ] && [ "$2" = "read" ]; then echo \'{"result":{"text":"All 57 tests passed"}}\'; exit 0; fi\n'
                 'if [ "$1" = "agent" ] && [ "$2" = "prompt" ]; then echo \'{"result":{"ok":true}}\'; exit 0; fi\n'
                 "exit 0\n"
@@ -313,10 +317,11 @@ class FlightRecorderAndConcurrencyTest(unittest.TestCase):
             f"test ! -e {os.path.join(fake_home, '.gemini')} && echo DOTS_ISOLATED"
         )
         self.assertTrue(res["ok"], f"bwrap herdr bridge failed: {res}")
-        self.assertIn("version: 0.8.2", res["stdout"])
+        self.assertIn("version: 0.9.5", res["stdout"])
         self.assertIn("DOTS_ISOLATED", res["stdout"])
 
         bridge = HerdrOrchestrationBridge(self.cfg, host_home_dir=fake_home)
+        bridge._allow_regular_file_socket_for_tests = True
         harness = GemmaToolHarness(self.cfg, sandbox=sb, herdr_bridge=bridge)
         st = harness.execute_tool("herdr_status", {})
         self.assertTrue(st["ok"])

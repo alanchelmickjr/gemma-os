@@ -11,6 +11,7 @@ Implements docs/SANDBOX_AND_NETWORK_SPEC.md:
 - Full LAN (eth0 / tailscale0 / localhost) + Internet HTTPS access (--share-net, net_fetch, web_search).
 """
 
+import errno
 import html as html_lib
 import ipaddress
 import json
@@ -861,6 +862,8 @@ class HerdrOrchestrationBridge:
         self.herdr_cfg_dir = os.path.join(self.host_home_dir, ".config", "herdr")
         self._avail_cache_ts = 0.0
         self._avail_cache_val = False
+        self._heal_lock = threading.Lock()
+        self._allow_regular_file_socket_for_tests = False
         self._spool_lock = threading.Lock()
         self._spool_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
         self._spool_worker: Optional[threading.Thread] = None
@@ -955,29 +958,37 @@ class HerdrOrchestrationBridge:
     def herdr_socket_path(self) -> str:
         return os.path.join(self.herdr_cfg_dir, "herdr.sock")
 
-    def _probe_herdr_socket(self) -> bool:
+    def _probe_herdr_socket_detail(self) -> Tuple[bool, Optional[int], Optional[os.stat_result]]:
         sock_p = self.herdr_socket_path
         try:
-            st = os.stat(sock_p)
-        except OSError:
-            return False
-        if stat.S_ISREG(st.st_mode):
-            # Unit-test mock socket marker file
-            return True
+            st = os.lstat(sock_p)
+        except OSError as err:
+            return False, err.errno, None
+        if self._allow_regular_file_socket_for_tests and stat.S_ISREG(st.st_mode):
+            return True, None, st
         if not stat.S_ISSOCK(st.st_mode):
-            return False
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(0.4)
-        try:
-            s.connect(sock_p)
-            return True
-        except OSError:
-            return False
-        finally:
+            return False, errno.ENOTSOCK, st
+        for attempt in range(2):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(0.4)
             try:
-                s.close()
-            except OSError:
-                pass
+                s.connect(sock_p)
+                return True, None, st
+            except OSError as err:
+                if err.errno in (errno.EAGAIN, errno.EWOULDBLOCK) and attempt == 0:
+                    time.sleep(0.05)
+                    continue
+                return False, err.errno, st
+            finally:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        return False, errno.EAGAIN, st
+
+    def _probe_herdr_socket(self) -> bool:
+        alive, _, _ = self._probe_herdr_socket_detail()
+        return alive
 
     def is_available(self) -> bool:
         now = time.monotonic()
@@ -1014,10 +1025,10 @@ class HerdrOrchestrationBridge:
         )
 
     def heal_server(self, *, timeout_sec: float = 6.0) -> Dict[str, Any]:
-        """Host-side Herdr server crash recovery (runs detached outside bwrap with HERDR_ENV stripped).
+        """Host-side Herdr server crash recovery (serialized, outside bwrap, with HERDR_ENV stripped).
 
-        Never stops or restarts an already healthy server; only spawns `herdr server` on the host
-        when `herdr.sock` is absent or dead (`ECONNREFUSED`).
+        Never stops or unlinks a live or permission-denied socket; unlinks `herdr.sock` ONLY when
+        `ECONNREFUSED` is confirmed on a `S_ISSOCK` node and `(st_dev, st_ino)` matches immediately before unlink.
         """
         if not os.path.isfile(self.herdr_bin):
             return {
@@ -1025,77 +1036,105 @@ class HerdrOrchestrationBridge:
                 "healed": False,
                 "error": f"Herdr binary not found at {self.herdr_bin}",
             }
-        self._avail_cache_ts = 0.0
-        if self.is_available():
-            rc_chk, _, _ = self._run_herdr(["status", "client"], timeout_sec=3.0)
-            if rc_chk == 0:
-                return {
-                    "ok": True,
-                    "healed": False,
-                    "already_healthy": True,
-                    "socket": self.herdr_socket_path,
-                    "status": self.get_status(),
-                }
-
-        sock_p = self.herdr_socket_path
-        try:
-            st = os.stat(sock_p)
-            if stat.S_ISSOCK(st.st_mode) and not self._probe_herdr_socket():
-                os.unlink(sock_p)
-        except OSError:
-            pass
-
-        os.makedirs(self.cfg.log_dir, exist_ok=True)
-        heal_log = os.path.join(self.cfg.log_dir, "herdr_heal.log")
-        StorageBoundaryGate(self.cfg).assert_allowed_storage_path(heal_log, purpose="write herdr_heal.log")
-        env = self._build_clean_herdr_env()
-        log_fh = open(heal_log, "ab")
-        try:
-            proc = subprocess.Popen(
-                [self.herdr_bin, "server"],
-                stdin=subprocess.DEVNULL,
-                stdout=log_fh,
-                stderr=subprocess.STDOUT,
-                cwd=self.host_home_dir if os.path.isdir(self.host_home_dir) else None,
-                env=env,
-                start_new_session=True,
-                close_fds=True,
-            )
-        finally:
-            log_fh.close()
-
-        deadline = time.monotonic() + max(1.0, min(15.0, float(timeout_sec)))
-        recovered = False
-        while time.monotonic() < deadline:
+        with self._heal_lock:
             self._avail_cache_ts = 0.0
-            if self.is_available():
-                recovered = True
-                break
-            if proc.poll() is not None:
-                break
-            time.sleep(0.15)
+            sock_p = self.herdr_socket_path
+            alive, err_no, st_before = self._probe_herdr_socket_detail()
+            if alive:
+                rc_chk, _, _ = self._run_herdr(["status", "client"], timeout_sec=3.0)
+                if rc_chk == 0:
+                    return {
+                        "ok": True,
+                        "healed": False,
+                        "already_healthy": True,
+                        "socket": sock_p,
+                        "status": self.get_status(),
+                    }
+            if err_no in (errno.EACCES, errno.EPERM):
+                return {
+                    "ok": False,
+                    "healed": False,
+                    "socket": sock_p,
+                    "error": f"Permission error (errno={err_no}) probing {sock_p}; refusing to unlink potentially live socket.",
+                }
+            if err_no == errno.ENOTSOCK and st_before is not None:
+                return {
+                    "ok": False,
+                    "healed": False,
+                    "socket": sock_p,
+                    "error": f"{sock_p} exists as a non-socket file; refusing automatic deletion.",
+                }
+            if err_no in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return {
+                    "ok": False,
+                    "healed": False,
+                    "socket": sock_p,
+                    "error": f"{sock_p} accept backlog busy (EAGAIN); refusing to unlink live server socket.",
+                }
+            if st_before is not None and stat.S_ISSOCK(st_before.st_mode) and err_no == errno.ECONNREFUSED:
+                try:
+                    st_now = os.lstat(sock_p)
+                    if (
+                        stat.S_ISSOCK(st_now.st_mode)
+                        and (st_now.st_dev, st_now.st_ino) == (st_before.st_dev, st_before.st_ino)
+                    ):
+                        os.unlink(sock_p)
+                except OSError:
+                    pass
 
-        append_sandbox_audit_log(
-            self.cfg,
-            f"herdr_heal spawned_pid={proc.pid} recovered={recovered} log={heal_log}",
-        )
-        return {
-            "ok": recovered,
-            "healed": recovered,
-            "already_healthy": False,
-            "spawned_pid": proc.pid,
-            "socket": sock_p,
-            "heal_log": heal_log,
-            "status": self.get_status() if recovered else None,
-            "error": "" if recovered else f"Herdr server did not bind {sock_p} within {timeout_sec:.1f}s (check {heal_log})",
-        }
+            os.makedirs(self.cfg.log_dir, exist_ok=True)
+            heal_log = os.path.join(self.cfg.log_dir, "herdr_heal.log")
+            StorageBoundaryGate(self.cfg).assert_allowed_storage_path(heal_log, purpose="write herdr_heal.log")
+            env = self._build_clean_herdr_env()
+            log_fh = open(heal_log, "ab")
+            try:
+                proc = subprocess.Popen(
+                    [self.herdr_bin, "server"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    cwd=self.host_home_dir if os.path.isdir(self.host_home_dir) else None,
+                    env=env,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            finally:
+                log_fh.close()
+
+            deadline = time.monotonic() + max(1.0, min(15.0, float(timeout_sec)))
+            recovered = False
+            while time.monotonic() < deadline:
+                self._avail_cache_ts = 0.0
+                if self.is_available():
+                    recovered = True
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.15)
+
+            append_sandbox_audit_log(
+                self.cfg,
+                f"herdr_heal spawned_pid={proc.pid} recovered={recovered} log={heal_log}",
+            )
+            return {
+                "ok": recovered,
+                "healed": recovered,
+                "already_healthy": False,
+                "spawned_pid": proc.pid,
+                "socket": sock_p,
+                "heal_log": heal_log,
+                "status": self.get_status() if recovered else None,
+                "error": "" if recovered else f"Herdr server did not bind {sock_p} within {timeout_sec:.1f}s (check {heal_log})",
+            }
 
     @property
     def pulse_control_path(self) -> str:
         return os.path.join(self.cfg.data_dir, "pulse_control.json")
 
-    def load_target_permissions(self) -> Dict[str, Any]:
+    @staticmethod
+    def normalize_target_permissions(loaded: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         defaults: Dict[str, Any] = {
+            "schema_version": 2,
             "armed": False,
             "paused": False,
             "agy_enabled": True,
@@ -1104,20 +1143,57 @@ class HerdrOrchestrationBridge:
             "allowed_tab_labels": ["agy", "codex", "claude"],
             "mail_mode": "DRAFT_OUTBOX",
         }
+        if not isinstance(loaded, dict):
+            return defaults
+        raw = dict(loaded)
+        if "codex_enabled" not in raw and "app_o_matic_enabled" in raw:
+            raw["codex_enabled"] = bool(raw["app_o_matic_enabled"])
+        has_explicit_labels = isinstance(raw.get("allowed_tab_labels"), list)
+        explicit_labels = (
+            [str(x).strip().lower() for x in raw["allowed_tab_labels"] if str(x).strip()]
+            if has_explicit_labels
+            else None
+        )
+        # Migrate legacy v1 default ["agent 0", "app-o-matic"] -> ["agy", "codex", "claude"]
+        if int(raw.get("schema_version") or 1) < 2 and explicit_labels is not None:
+            legacy_set = set(explicit_labels)
+            if legacy_set and legacy_set.issubset({"agent 0", "app-o-matic", "appomatic"}):
+                migrated: List[str] = []
+                if "agent 0" in legacy_set:
+                    migrated.append("agy")
+                if legacy_set & {"app-o-matic", "appomatic"}:
+                    migrated.append("codex")
+                if bool(raw.get("claude_enabled", True)):
+                    migrated.append("claude")
+                explicit_labels = migrated
+        defaults.update(raw)
+        defaults["schema_version"] = 2
+        if explicit_labels is not None:
+            # Respect explicit empty allowlist `[]` as zero tabs permitted (fail-closed!)
+            defaults["allowed_tab_labels"] = explicit_labels
+        return defaults
+
+    def load_target_permissions(self) -> Dict[str, Any]:
+        loaded: Optional[Dict[str, Any]] = None
         if os.path.isfile(self.pulse_control_path):
             try:
                 with open(self.pulse_control_path, "r", encoding="utf-8") as fh:
-                    loaded = json.load(fh)
-                if isinstance(loaded, dict):
-                    if "codex_enabled" not in loaded and "app_o_matic_enabled" in loaded:
-                        loaded["codex_enabled"] = bool(loaded["app_o_matic_enabled"])
-                    defaults.update(loaded)
+                    obj = json.load(fh)
+                if isinstance(obj, dict):
+                    loaded = obj
             except (OSError, ValueError):
                 pass
-        return defaults
+        return self.normalize_target_permissions(loaded)
+
+    @staticmethod
+    def _allowed_label_set(perms: Dict[str, Any]) -> set:
+        raw_list = perms.get("allowed_tab_labels")
+        if isinstance(raw_list, list):
+            return {str(x).strip().lower() for x in raw_list if str(x).strip()}
+        return {"agy", "codex", "claude"}
 
     def get_status(self) -> Dict[str, Any]:
-        """Lists live Herdr workspaces, tabs/panes, and recognized coding agents with tab-label isolation."""
+        """Lists live Herdr workspaces, tabs/panes, and recognized coding agents with fail-closed tab isolation."""
         if not self.is_available():
             return {
                 "ok": False,
@@ -1129,7 +1205,7 @@ class HerdrOrchestrationBridge:
             }
         rc_v, out_v, _ = self._run_herdr(["status", "client"], timeout_sec=4.0)
         rc_a, out_a, err_a = self._run_herdr(["agent", "list"], timeout_sec=5.0)
-        rc_t, out_t, _ = self._run_herdr(["tab", "list"], timeout_sec=5.0)
+        rc_t, out_t, err_t = self._run_herdr(["tab", "list"], timeout_sec=5.0)
         rc_w, out_w, _ = self._run_herdr(["workspace", "list"], timeout_sec=5.0)
         rc_p, out_p, _ = self._run_herdr(["pane", "list"], timeout_sec=5.0)
 
@@ -1137,6 +1213,7 @@ class HerdrOrchestrationBridge:
         tabs: List[Dict[str, Any]] = []
         workspaces: List[Dict[str, Any]] = []
         panes: List[Dict[str, Any]] = []
+        tab_list_parsed = False
         try:
             if rc_a == 0 and out_a:
                 agents = list((json.loads(out_a).get("result") or {}).get("agents") or [])
@@ -1144,7 +1221,10 @@ class HerdrOrchestrationBridge:
             pass
         try:
             if rc_t == 0 and out_t:
-                tabs = list((json.loads(out_t).get("result") or {}).get("tabs") or [])
+                t_obj = json.loads(out_t).get("result") or {}
+                if isinstance(t_obj.get("tabs"), list):
+                    tabs = list(t_obj["tabs"])
+                    tab_list_parsed = True
         except ValueError:
             pass
         try:
@@ -1163,20 +1243,18 @@ class HerdrOrchestrationBridge:
             for tb in tabs
             if isinstance(tb, dict) and tb.get("tab_id")
         }
+        tab_discovery_ok = bool(tab_list_parsed and tab_labels_by_id)
         perms = self.load_target_permissions()
-        allowed_labels = {
-            str(x).strip().lower()
-            for x in (perms.get("allowed_tab_labels") or ["agy", "codex", "claude"])
-        }
+        allowed_labels = self._allowed_label_set(perms)
 
         for ag in agents:
             t_lbl = tab_labels_by_id.get(str(ag.get("tab_id") or ""), str(ag.get("tab_label") or ""))
             ag["tab_label"] = t_lbl
-            ag["permitted_for_gemma"] = (not tab_labels_by_id) or (t_lbl.strip().lower() in allowed_labels)
+            ag["permitted_for_gemma"] = bool(tab_discovery_ok and t_lbl.strip().lower() in allowed_labels)
         for pn in panes:
             t_lbl = tab_labels_by_id.get(str(pn.get("tab_id") or ""), str(pn.get("tab_label") or ""))
             pn["tab_label"] = t_lbl
-            pn["permitted_for_gemma"] = (not tab_labels_by_id) or (t_lbl.strip().lower() in allowed_labels)
+            pn["permitted_for_gemma"] = bool(tab_discovery_ok and t_lbl.strip().lower() in allowed_labels)
 
         client_info: Dict[str, str] = {}
         if rc_v == 0 and out_v:
@@ -1187,15 +1265,16 @@ class HerdrOrchestrationBridge:
 
         append_sandbox_audit_log(self.cfg, f"herdr_status agents={len(agents)} tabs={len(tabs)} workspaces={len(workspaces)}")
         return {
-            "ok": rc_a == 0,
+            "ok": rc_a == 0 and rc_t == 0,
             "available": True,
+            "tab_discovery_ok": tab_discovery_ok,
             "client": client_info,
             "agents": agents,
             "tabs": tabs,
             "workspaces": workspaces,
             "panes": panes,
             "allowed_tab_labels": sorted(allowed_labels),
-            "error": err_a if rc_a != 0 else "",
+            "error": (err_a or err_t) if (rc_a != 0 or rc_t != 0) else "",
         }
 
     def _assert_pane_permitted(
@@ -1203,22 +1282,22 @@ class HerdrOrchestrationBridge:
         pane_id: str,
         ag_info: Optional[Dict[str, Any]],
         *,
-        tabs_present: bool,
+        tab_discovery_ok: bool,
         perms: Dict[str, Any],
     ) -> None:
-        allowed_labels = {
-            str(x).strip().lower()
-            for x in (perms.get("allowed_tab_labels") or ["agy", "codex", "claude"])
-        }
+        if not tab_discovery_ok:
+            raise GateViolationError(
+                f"HerdrOrchestrationBridge FAIL-CLOSED on pane '{pane_id}': Herdr tab discovery failed or returned no tabs."
+            )
+        allowed_labels = self._allowed_label_set(perms)
         t_lbl = str((ag_info or {}).get("tab_label") or "").strip().lower()
         ag_kind = str((ag_info or {}).get("agent") or "").strip().lower()
 
-        if tabs_present:
-            if not t_lbl or t_lbl not in allowed_labels:
-                raise GateViolationError(
-                    f"HerdrOrchestrationBridge BLOCKED access to protected pane '{pane_id}' "
-                    f"(tab='{t_lbl or 'unlisted'}'); only operator-approved tabs {sorted(allowed_labels)} are permitted."
-                )
+        if not t_lbl or t_lbl not in allowed_labels:
+            raise GateViolationError(
+                f"HerdrOrchestrationBridge BLOCKED access to protected pane '{pane_id}' "
+                f"(tab='{t_lbl or 'unlisted'}'); only operator-approved tabs {sorted(allowed_labels)} are permitted."
+            )
         if (t_lbl in ("agy", "agent 0") or ag_kind == "agy") and not bool(perms.get("agy_enabled", True)):
             raise GateViolationError("Operator disabled 'agy' access in Command Deck Autonomy Switchboard.")
         if (t_lbl in ("codex", "app-o-matic", "appomatic") or ag_kind == "codex") and not bool(
@@ -1229,28 +1308,24 @@ class HerdrOrchestrationBridge:
             raise GateViolationError("Operator disabled 'claude' access in Command Deck Autonomy Switchboard.")
 
     def resolve_target(self, target: str) -> Tuple[str, Optional[Dict[str, Any]]]:
-        """Resolves 'agy', 'codex', or 'claude' strictly inside operator-allowed Herdr tabs.
-
-        Hard-blocks any research/unapproved tabs (such as 'app-o-matic' or 'research') with GateViolationError.
-        """
+        """Resolves 'agy', 'codex', or 'claude' strictly fail-closed inside operator-allowed Herdr tabs."""
         wanted = (target or "").strip()
         if not wanted:
             raise ValueError("'target' (e.g. 'agy', 'codex', or 'claude') is required")
         st = self.get_status()
+        if not st.get("available"):
+            raise GateViolationError("Herdr server socket is offline; call `herdr_heal` first.")
+        tab_discovery_ok = bool(st.get("tab_discovery_ok"))
+        if not tab_discovery_ok:
+            raise GateViolationError(
+                f"HerdrOrchestrationBridge FAIL-CLOSED resolving '{wanted}': tab list unavailable or empty."
+            )
         agents = st.get("agents") or []
         panes = st.get("panes") or []
-        tabs_present = bool(st.get("tabs"))
         perms = self.load_target_permissions()
-        allowed_labels = {
-            str(x).strip().lower()
-            for x in (perms.get("allowed_tab_labels") or ["agy", "codex", "claude"])
-        }
+        allowed_labels = self._allowed_label_set(perms)
         wanted_low = wanted.lower()
 
-        # 1. Explicit AI tab aliases:
-        #    - 'agy' -> 'agy' tab (or legacy 'agent 0' if in allowed_tab_labels)
-        #    - 'codex' -> 'codex' tab ONLY (never a research project tab such as 'app-o-matic' or 'research'!)
-        #    - 'claude' -> 'claude' tab
         if wanted_low in ("agy", "antigravity", "agy@herdr", "agent 0", "agent0", "gemini"):
             if not bool(perms.get("agy_enabled", True)):
                 raise GateViolationError("Operator disabled 'agy' access in Command Deck Autonomy Switchboard.")
@@ -1259,20 +1334,20 @@ class HerdrOrchestrationBridge:
                 for ag in agents
                 if str(ag.get("tab_label") or "").strip().lower() in ({"agy", "agent 0"} & allowed_labels)
             ]
-            chosen = by_tab[0] if by_tab else next(
-                (ag for ag in agents if not tabs_present and str(ag.get("agent") or "").lower() == "agy"),
-                None,
-            )
-            if chosen is not None:
-                self._assert_pane_permitted(str(chosen["pane_id"]), chosen, tabs_present=tabs_present, perms=perms)
+            if by_tab:
+                chosen = by_tab[0]
+                self._assert_pane_permitted(str(chosen["pane_id"]), chosen, tab_discovery_ok=tab_discovery_ok, perms=perms)
                 return str(chosen["pane_id"]), chosen
+            raise GateViolationError(
+                f"HerdrOrchestrationBridge BLOCKED target '{wanted}': no permitted 'agy' tab found in {sorted(allowed_labels)}."
+            )
 
         if wanted_low in ("codex", "chatgpt", "chatgpt-ops", "mail", "app-o-matic", "appomatic", "app_o_matic"):
             if not bool(perms.get("codex_enabled", True)):
                 raise GateViolationError("Operator disabled 'codex' access in Command Deck Autonomy Switchboard.")
             valid_codex_tabs = {"codex"} & allowed_labels
             if wanted_low in ("app-o-matic", "appomatic", "app_o_matic") and "app-o-matic" in allowed_labels:
-                valid_codex_tabs = {"app-o-matic", "appomatic"}
+                valid_codex_tabs = {"app-o-matic", "appomatic"} & allowed_labels
             by_codex_tab = [
                 ag
                 for ag in agents
@@ -1280,15 +1355,11 @@ class HerdrOrchestrationBridge:
             ]
             if by_codex_tab:
                 chosen = by_codex_tab[0]
-                self._assert_pane_permitted(str(chosen["pane_id"]), chosen, tabs_present=tabs_present, perms=perms)
+                self._assert_pane_permitted(str(chosen["pane_id"]), chosen, tab_discovery_ok=tab_discovery_ok, perms=perms)
                 return str(chosen["pane_id"]), chosen
-            if tabs_present:
-                raise GateViolationError(
-                    f"HerdrOrchestrationBridge BLOCKED target '{wanted}': no permitted 'codex' tab found in {sorted(allowed_labels)}."
-                )
-            fallback_codex = [ag for ag in agents if str(ag.get("agent") or "").lower() == "codex"]
-            if len(fallback_codex) == 1:
-                return str(fallback_codex[0]["pane_id"]), fallback_codex[0]
+            raise GateViolationError(
+                f"HerdrOrchestrationBridge BLOCKED target '{wanted}': no permitted 'codex' tab found in {sorted(allowed_labels)}."
+            )
 
         if wanted_low in ("claude", "claude-code", "anthropic"):
             if not bool(perms.get("claude_enabled", True)):
@@ -1298,32 +1369,30 @@ class HerdrOrchestrationBridge:
                 for ag in agents
                 if str(ag.get("tab_label") or "").strip().lower() in ({"claude"} & allowed_labels)
             ]
-            chosen_cl = by_claude_tab[0] if by_claude_tab else next(
-                (ag for ag in agents if not tabs_present and str(ag.get("agent") or "").lower() == "claude"),
-                None,
-            )
-            if chosen_cl is not None:
-                self._assert_pane_permitted(str(chosen_cl["pane_id"]), chosen_cl, tabs_present=tabs_present, perms=perms)
+            if by_claude_tab:
+                chosen_cl = by_claude_tab[0]
+                self._assert_pane_permitted(str(chosen_cl["pane_id"]), chosen_cl, tab_discovery_ok=tab_discovery_ok, perms=perms)
                 return str(chosen_cl["pane_id"]), chosen_cl
+            raise GateViolationError(
+                f"HerdrOrchestrationBridge BLOCKED target '{wanted}': no permitted 'claude' tab found in {sorted(allowed_labels)}."
+            )
 
-        # 2. Exact pane_id or assigned agent_name match (still strictly validated against allowed_tab_labels!)
+        # Exact pane_id or assigned agent_name match (still strictly fail-closed against allowed_tab_labels!)
         for ag in agents:
             if ag.get("pane_id") == wanted or ag.get("name") == wanted:
-                self._assert_pane_permitted(str(ag["pane_id"]), ag, tabs_present=tabs_present, perms=perms)
+                self._assert_pane_permitted(str(ag["pane_id"]), ag, tab_discovery_ok=tab_discovery_ok, perms=perms)
                 return str(ag["pane_id"]), ag
         for pn in panes:
             if pn.get("pane_id") == wanted:
-                self._assert_pane_permitted(str(pn["pane_id"]), pn, tabs_present=tabs_present, perms=perms)
+                self._assert_pane_permitted(str(pn["pane_id"]), pn, tab_discovery_ok=tab_discovery_ok, perms=perms)
                 return str(pn["pane_id"]), pn
 
-        if tabs_present:
-            raise GateViolationError(
-                f"HerdrOrchestrationBridge BLOCKED unknown or unapproved target '{wanted}'."
-            )
-        return wanted, None
+        raise GateViolationError(
+            f"HerdrOrchestrationBridge BLOCKED unknown or unapproved target '{wanted}'."
+        )
 
     def read_output(self, target: str, *, lines: int = 80, source: str = "recent-unwrapped") -> Dict[str, Any]:
-        """Reads recent unwrapped terminal output from an agent or pane in Herdr."""
+        """Reads recent unwrapped terminal output from an agent or pane in Herdr (auto-falls back to visible while working)."""
         pane_id, ag_info = self.resolve_target(target)
         n_lines = max(10, min(300, int(lines)))
         src = source if source in ("visible", "recent", "recent-unwrapped", "detection") else "recent-unwrapped"
@@ -1332,6 +1401,11 @@ class HerdrOrchestrationBridge:
                 ["agent", "read", pane_id, "--source", src, "--lines", str(n_lines)],
                 timeout_sec=6.0,
             )
+            if rc != 0 and src != "visible" and ("agent_not_idle" in (out + err) or "--source visible" in (out + err)):
+                rc, out, err = self._run_herdr(
+                    ["agent", "read", pane_id, "--source", "visible"],
+                    timeout_sec=6.0,
+                )
         else:
             pane_src = "recent-unwrapped" if src == "detection" else src
             rc, out, err = self._run_herdr(

@@ -77,9 +77,17 @@ class RustPulseAndHerdrTabIsolationTest(unittest.TestCase):
             fh.write("")
 
         hb = HerdrOrchestrationBridge(self.cfg, host_home_dir=fake_home)
+        # Production default MUST reject a regular file herdr.sock (Codex P2 #8)!
+        self.assertFalse(hb.is_available())
+        hb._allow_regular_file_socket_for_tests = True
+        hb._avail_cache_ts = 0.0
+
+        tab_list_override = {"ok": True}
 
         def _fake_herdr(sub_args: List[str], *, timeout_sec: float = 10.0) -> Tuple[int, str, str]:
             if sub_args[:2] == ["tab", "list"]:
+                if not tab_list_override["ok"]:
+                    return 1, "", "tab discovery failed"
                 return 0, json.dumps({
                     "result": {
                         "tabs": [
@@ -127,11 +135,28 @@ class RustPulseAndHerdrTabIsolationTest(unittest.TestCase):
         # Per-AI Switchboard toggles block disabled AIs immediately
         os.makedirs(self.cfg.data_dir, exist_ok=True)
         with open(hb.pulse_control_path, "w", encoding="utf-8") as cfh:
-            json.dump({"armed": False, "agy_enabled": True, "codex_enabled": False, "claude_enabled": False}, cfh)
+            json.dump({"schema_version": 2, "armed": False, "agy_enabled": True, "codex_enabled": False, "claude_enabled": False}, cfh)
         with self.assertRaises(GateViolationError):
             hb.resolve_target("codex")
         with self.assertRaises(GateViolationError):
             hb.resolve_target("claude")
+
+        # Explicit empty allowlist `[]` MUST fail-closed (never restoring defaults!)
+        with open(hb.pulse_control_path, "w", encoding="utf-8") as cfh:
+            json.dump({"schema_version": 2, "allowed_tab_labels": [], "agy_enabled": True, "codex_enabled": True}, cfh)
+        with self.assertRaises(GateViolationError):
+            hb.resolve_target("agy")
+
+        # Legacy v1 allowlist ["agent 0", "app-o-matic"] auto-migrates to ["agy", "codex", "claude"]
+        with open(hb.pulse_control_path, "w", encoding="utf-8") as cfh:
+            json.dump({"allowed_tab_labels": ["agent 0", "app-o-matic"], "app_o_matic_enabled": True}, cfh)
+        self.assertEqual(hb.resolve_target("codex")[0], "w7:p1")
+        self.assertEqual(hb.resolve_target("agy")[0], "w7:p5")
+
+        # Fail-closed when tab discovery fails!
+        tab_list_override["ok"] = False
+        with self.assertRaises(GateViolationError):
+            hb.resolve_target("agy")
 
     def test_no_recursive_descent_herdr_env_and_host_side_herdr_heal_recovery(self) -> None:
         # Short SSD path so fake_home + '/.config/herdr/herdr.sock' stays <= 92 bytes (<107 AF_UNIX limit)
@@ -257,6 +282,7 @@ print('{{"result":{{}}}}')
         with open(os.path.join(fake_home, ".config", "herdr", "herdr.sock"), "w", encoding="utf-8") as fh:
             fh.write("")
         mock_hb = HerdrOrchestrationBridge(self.cfg, host_home_dir=fake_home)
+        mock_hb._allow_regular_file_socket_for_tests = True
         dispatched_prompts: List[Tuple[str, str]] = []
 
         def _fake_herdr_pulse(sub_args: List[str], *, timeout_sec: float = 10.0) -> Tuple[int, str, str]:
@@ -357,6 +383,39 @@ print('{{"result":{{}}}}')
             )
             self.assertTrue(up_res["ok"])
             self.assertEqual(up_res["recurring_loop"]["interval_sec"], 7200)
+
+            # Quotes / XSS payloads in loop_id MUST be rejected at validation boundary (Codex P1 #3)
+            bad_res = svc.coordinator.tool_harness.execute_tool(
+                "recurring_loop_upsert",
+                {
+                    "loop_id": "LOOP-EVIL');alert(1)//",
+                    "title": "Rejected XSS ID",
+                    "target_agent": "codex",
+                    "directive": "noop",
+                },
+            )
+            self.assertFalse(bad_res["ok"])
+
+            # Atomic claim + failure backoff: a failing due loop advances next_run_epoch (never starving later loops!)
+            svc.pulse.upsert_recurring_loop(
+                loop_id="LOOP-BROKEN-CLAUDE",
+                title="Disabled Claude Check",
+                target_agent="claude",
+                directive="Check status",
+                interval_sec=3600,
+                enabled=True,
+            )
+            svc.pulse.update_controls({"claude_enabled": False})
+            with svc.graph._lock:
+                svc.graph._conn.execute(
+                    "UPDATE autonomous_recurring_loops SET next_run_epoch = 1.0 WHERE loop_id = 'LOOP-BROKEN-CLAUDE'"
+                )
+                svc.graph._conn.commit()
+            backoff_res = svc.pulse.fire_recurring_loop("LOOP-BROKEN-CLAUDE", force=True)
+            self.assertFalse(backoff_res["fired"])
+            self.assertIn("BACKOFF:", backoff_res["status"])
+            broken_row = [lp for lp in svc.pulse.list_recurring_loops() if lp["loop_id"] == "LOOP-BROKEN-CLAUDE"][0]
+            self.assertGreater(broken_row["due_in_sec"], 200)
 
             # 1. Drop a .docx resume (containing a prompt-injection payload) + a spam .eml into inbox
             docx_path = os.path.join(svc.pulse.inbox_dir, "maya_lin_resume.docx")
