@@ -893,8 +893,9 @@ class SalienceMemoryGraph:
             current_snapshot=snap,
             max_slots=self.cfg.attention_frame_max_recall_slots,
             now_epoch=ts,
+            record_reinforcement=False,
             for_attention_frame=True,
-            diagnostics_out=cand_diag if diagnostics_out is not None else None,
+            diagnostics_out=cand_diag,
         )
 
         mode = (
@@ -951,6 +952,30 @@ class SalienceMemoryGraph:
         if diagnostics_out is not None:
             diagnostics_out["candidates"] = cand_diag
             diagnostics_out["evicted_by_token_cap"] = evicted_by_token_cap
+
+        # Post-trimming reinforcement (Codex app-o-matic invariant): reinforce ONLY memories
+        # that actually survived ATTENTION_FRAME_MAX_TOKENS eviction AND met topical/task admission!
+        admitted_Lookup = {
+            str(d["node_id"]): d for d in cand_diag if d.get("sem_cos", 0.0) >= 0.10 or d.get("task_linked")
+        }
+        surviving_reinforce_ids = [
+            str(rc["node_id"])
+            for rc in frame["causal_recalls"]
+            if isinstance(rc, dict) and str(rc.get("node_id")) in admitted_Lookup
+        ]
+        if surviving_reinforce_ids:
+            with self._conn:
+                for nid in surviving_reinforce_ids:
+                    self._conn.execute(
+                        """
+                        UPDATE memory_nodes
+                        SET recall_count = recall_count + 1,
+                            last_recall_epoch = ?,
+                            updated_at_epoch = ?
+                        WHERE node_id = ?
+                        """,
+                        (ts, ts, nid),
+                    )
 
         serialized = json.dumps(frame, sort_keys=True)
         with self._conn:

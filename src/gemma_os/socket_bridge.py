@@ -27,6 +27,7 @@ from .gates import StorageBoundaryGate, SubagentWorkOrder, WriteLease
 from .lora_hotswap import T3LoraHotSwapManager
 from .mcp_client import OutboundMcpClientHub
 from .memory_graph import SalienceMemoryGraph
+from .pulse_engine import AutonomousPulseEngine
 from .salience import SalienceSignals
 from .vault import EncryptedVault
 
@@ -61,6 +62,7 @@ class GemmaOSService:
             arbiter=self.arbiter,
             mcp_client=self.mcp_client,
         )
+        self.pulse = AutonomousPulseEngine(cfg, self.graph, self.coordinator)
         self.subagent_runner = FrontierSubagentRunner(
             cfg, self.graph, exec_fn=subagent_exec_fn
         )
@@ -109,6 +111,51 @@ class GemmaOSService:
 
         if method == "attention_audit":
             return self.coordinator.audit_attention_fidelity(query=p.get("query"))
+
+        if method == "pulse_status":
+            return self.pulse.get_status()
+
+        if method == "pulse_set_controls":
+            return {"ok": True, "controls": self.pulse.update_controls(p), "pulse": self.pulse.get_status()}
+
+        if method == "pulse_touch_operator":
+            self.pulse.touch_operator_activity(hold_seconds=float(p.get("hold_seconds", 8.0)))
+            return {"ok": True}
+
+        if method == "pulse_submit_intake":
+            created = self.pulse.enqueue_raw_packet(
+                raw_text=str(p.get("raw_text") or ""),
+                source_kind=str(p.get("source_kind") or "RESUME"),
+                sender=str(p.get("sender") or ""),
+                subject=str(p.get("subject") or ""),
+                filename=str(p.get("filename") or "manual_drop.txt"),
+                candidate_name=str(p.get("candidate_name") or ""),
+            )
+            return {"ok": True, "created": created, "pulse": self.pulse.get_status()}
+
+        if method == "pulse_ingest_inbox":
+            return self.pulse.ingest_inbox_directory()
+
+        if method == "pulse_triage_next":
+            return self.pulse.triage_next_item(should_abort=should_abort)
+
+        if method == "pulse_evaluate_next":
+            return self.pulse.evaluate_next_item(should_abort=should_abort)
+
+        if method == "pulse_poll_mail":
+            return self.pulse.poll_mail_via_app_o_matic()
+
+        if method == "pulse_pace_open_loops":
+            return self.pulse.pace_open_loops()
+
+        if method == "pulse_review_draft":
+            res_d = self.pulse.review_draft(
+                str(p["draft_id"]),
+                decision=str(p.get("decision") or "APPROVE"),
+                notes=str(p.get("notes") or ""),
+            )
+            res_d["pulse"] = self.pulse.get_status()
+            return res_d
 
         if method == "red_phone_to_gemma":
             caller = str(p.get("caller") or "AGY@HERDR").strip()

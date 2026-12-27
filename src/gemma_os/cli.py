@@ -142,6 +142,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rp.add_argument("--limit", type=int, default=15, help="Max hotline entries when --history is set")
     p_rp.add_argument("--think", action="store_true", help="Enable Gemma 4 thinking trace on reply")
 
+    p_pulse = sub.add_parser("pulse", help="Control & inspect Rust gemma-pulse 24/7 autonomous core & resume intake")
+    p_pulse.add_argument(
+        "pulse_action",
+        nargs="?",
+        default="status",
+        choices=["status", "arm", "disarm", "poll-mail", "ingest"],
+    )
+
     p_chat = sub.add_parser("chat", help="Interactive conversational REPL with automatic real-time correction plasticity")
     p_chat.add_argument("--think", action="store_true", help="Enable Gemma 4 native thinking trace")
 
@@ -441,6 +449,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                     },
                 )
             )
+    elif args.cmd == "pulse":
+        if args.pulse_action == "status":
+            _print_json(client.call("pulse_status"))
+        elif args.pulse_action == "arm":
+            _print_json(client.call("pulse_set_controls", {"armed": True, "paused": False}))
+        elif args.pulse_action == "disarm":
+            _print_json(client.call("pulse_set_controls", {"armed": False}))
+        elif args.pulse_action == "poll-mail":
+            _print_json(client.call("pulse_set_controls", {"request_mail_poll": True}))
+        elif args.pulse_action == "ingest":
+            _print_json(client.call("pulse_ingest_inbox"))
     return 0
 
 

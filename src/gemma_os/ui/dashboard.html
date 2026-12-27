@@ -556,12 +556,20 @@
     border-color: rgba(46, 229, 168, 0.68);
     box-shadow: inset 0 0 12px rgba(46, 229, 168, 0.08);
   }
-  /* 4th Color: Gemma-Prime -> Antigravity (AGY@HERDR) — Aetheric Amethyst Violet */
+  /* 4th Color: Gemma-Prime -> Antigravity / app-o-matic — Aetheric Amethyst Violet */
   .msg-card.gemma-to-agy {
     align-self: flex-start;
     background: linear-gradient(155deg, rgba(36, 16, 54, 0.95), rgba(19, 9, 31, 0.97));
     border-color: rgba(199, 125, 255, 0.68);
     box-shadow: inset 0 0 12px rgba(199, 125, 255, 0.09);
+  }
+  /* 5th Color: Rust gemma-pulse Autonomous Loops & Resume/Mail Sieve — Burnished Copper-Coral */
+  .msg-card.pulse {
+    align-self: flex-start;
+    background: linear-gradient(155deg, rgba(46, 22, 13, 0.95), rgba(24, 12, 8, 0.97));
+    border-color: rgba(255, 148, 92, 0.72);
+    border-left: 3px solid #ff945c;
+    box-shadow: inset 0 0 12px rgba(255, 148, 92, 0.09);
   }
 
   .msg-header {
@@ -585,6 +593,10 @@
   .msg-card.gemma-to-agy .msg-header {
     color: #df9eff;
     border-bottom-color: rgba(199, 125, 255, 0.28);
+  }
+  .msg-card.pulse .msg-header {
+    color: #ffab78;
+    border-bottom-color: rgba(255, 148, 92, 0.3);
   }
 
   .msg-header-right {
@@ -621,12 +633,14 @@
   /* Offscreen / older Gemma replies fold cleanly to Header + 5 text lines */
   .msg-card.gemma.folded,
   .msg-card.gemma-to-agy.folded,
-  .msg-card.agy.folded {
+  .msg-card.agy.folded,
+  .msg-card.pulse.folded {
     opacity: 0.88;
   }
   .msg-card.gemma.folded .msg-body,
   .msg-card.gemma-to-agy.folded .msg-body,
-  .msg-card.agy.folded .msg-body {
+  .msg-card.agy.folded .msg-body,
+  .msg-card.pulse.folded .msg-body {
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 5;
@@ -1457,6 +1471,7 @@
     </div>
 
     <div class="bridge-controls">
+      <button class="brass-btn ghost" id="btnPulseArm" onclick="triggerPulseAction('toggle_arm')" title="Master Operator Arm/Disarm Switch for Rust gemma-pulse 24/7 Autonomous Loops (Boots DISARMED)">&#9889; PULSE: DISARMED</button>
       <button class="brass-btn ghost active" id="btnSandbox" onclick="toggleSandboxTools()" title="Enable or disable Gemma's Bubblewrap (bwrap) Sandbox + LAN &amp; Internet Tools">BWRAP: ON</button>
       <button class="brass-btn ghost" id="btnThinking" onclick="toggleThinking()">THINK: OFF</button>
       <button class="brass-btn ghost" onclick="triggerOrchestrator('consolidate')">CONSOLIDATE</button>
@@ -1603,6 +1618,7 @@
         <div class="panel-plaque">
           <div class="tab-pills">
             <button class="chip-btn active" id="tabBtnPipe" onclick="switchRightTab('pipe')">&#9201; PIPELINE</button>
+            <button class="chip-btn" id="tabBtnPulse" onclick="switchRightTab('pulse')">&#9889; PULSE</button>
             <button class="chip-btn" id="tabBtnSpine" onclick="switchRightTab('spine')">SPINE &amp; PM</button>
             <button class="chip-btn" id="tabBtnMem" onclick="switchRightTab('mem')">RECALL</button>
             <button class="chip-btn" id="tabBtnPrio" onclick="switchRightTab('prio')">TIERS</button>
@@ -1629,6 +1645,30 @@
           </div>
           <div class="scroll-pane" id="pipelineGanttList">
             <div style="color:var(--muted);padding:6px;">Speak ("Hello Gemma-Prime...") or send a message to view the live millisecond stage waterfall from speech onset to speaker output.</div>
+          </div>
+        </div>
+
+        <!-- TAB -0.5: RUST GEMMA-PULSE AUTONOMY SWITCHBOARD & RESUME/MAIL SIEVE -->
+        <div class="tab-pane" id="panePulse">
+          <div class="probe-bar" style="flex-wrap:wrap;">
+            <button class="brass-btn ghost" id="btnDeckPulseArm" onclick="triggerPulseAction('toggle_arm')">&#9889; PULSE: DISARMED</button>
+            <button class="brass-btn ghost active" id="btnPulseAgy" onclick="triggerPulseAction('toggle_agy')" title="Permit or block Gemma/Pulse access to Herdr 'agent 0' (AGY)">AGY: ON</button>
+            <button class="brass-btn ghost active" id="btnPulseAppOMatic" onclick="triggerPulseAction('toggle_app_o_matic')" title="Permit or block Gemma/Pulse access to Herdr 'app-o-matic' Codex Gmail/Drive bridge">APP-O-MATIC: ON</button>
+            <button class="brass-btn ghost" onclick="triggerPulseAction('poll_mail')" title="Request read-only Gmail resume/inbox delta sync via app-o-matic">SYNC MAIL</button>
+          </div>
+          <div class="mini-stats-strip">
+            <div class="mini-stat"><div class="v cyan" id="pulseStatPhase">DISARMED</div><div class="l">Rust Core</div></div>
+            <div class="mini-stat"><div class="v" id="pulseStatQueue">0 / 0</div><div class="l">New / Sieve</div></div>
+            <div class="mini-stat"><div class="v cyan" id="pulseStatShortlist">0</div><div class="l">Shortlisted</div></div>
+            <div class="mini-stat"><div class="v" id="pulseStatDrafts">0</div><div class="l">Draft Outbox</div></div>
+          </div>
+          <div class="probe-bar">
+            <input class="brass-field" id="inPulseCandidate" placeholder="Candidate / Sender..." style="max-width:130px;" />
+            <input class="brass-field" id="inPulseResumeText" placeholder="Drop resume/email snippet or put PDF/DOCX in data/intake/inbox/..." onkeydown="if(event.key==='Enter'){submitPulseIntake();}" />
+            <button class="brass-btn" onclick="submitPulseIntake()">+ QUEUE</button>
+          </div>
+          <div class="scroll-pane" id="pulseBoardList">
+            <div style="color:var(--muted);padding:6px;">Rust <code>gemma-pulse</code> boots <strong>DISARMED</strong> so you control when autonomous loops run. Drop PDFs/DOCX/emails into <code>data/intake/inbox/</code> or toggle <strong>ARM</strong> above.</div>
           </div>
         </div>
 
@@ -2190,7 +2230,7 @@
     const log = document.getElementById("chatLog");
     if (!log) return;
     const logRect = log.getBoundingClientRect();
-    const cards = log.querySelectorAll(".msg-card.gemma:not(.ephemeral), .msg-card.gemma-to-agy:not(.ephemeral), .msg-card.agy:not(.ephemeral)");
+    const cards = log.querySelectorAll(".msg-card.gemma:not(.ephemeral), .msg-card.gemma-to-agy:not(.ephemeral), .msg-card.agy:not(.ephemeral), .msg-card.pulse:not(.ephemeral)");
     cards.forEach((card, idx) => {
       if (card.dataset.manualOpen === "1") return;
       if (card.dataset.foldable !== "1") return;
@@ -2203,14 +2243,144 @@
   }
 
   function switchRightTab(tab) {
-    ["pipe", "spine", "mem", "prio", "vault"].forEach(k => {
+    ["pipe", "pulse", "spine", "mem", "prio", "vault"].forEach(k => {
       const pane = document.getElementById(`pane${k.charAt(0).toUpperCase() + k.slice(1)}`);
       const btn = document.getElementById(`tabBtn${k.charAt(0).toUpperCase() + k.slice(1)}`);
       if (pane) pane.classList.toggle("active", k === tab);
       if (btn) btn.classList.toggle("active", k === tab);
     });
     if (tab === "spine") refreshSpineBoard(false);
+    if (tab === "pulse") refreshPulseBoard();
     if (tab === "pipe") renderSelectedPipelineTurn();
+  }
+
+  function renderPulseControlsAndBoard(pulse) {
+    if (!pulse) return;
+    const ctrl = pulse.controls || {};
+    const rd = pulse.rust_daemon || {};
+    const cnt = pulse.counts || {};
+    const armed = Boolean(ctrl.armed);
+    const agyOn = ctrl.agy_enabled !== false;
+    const appOn = ctrl.app_o_matic_enabled !== false;
+    const phase = String(rd.phase || (armed ? "IDLE_WATCHING" : "DISARMED"));
+
+    ["btnPulseArm", "btnDeckPulseArm"].forEach(id => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.textContent = armed ? "\u26A1 PULSE: ARMED" : "\u26A1 PULSE: DISARMED";
+      el.className = armed ? "brass-btn voice-on" : "brass-btn ghost";
+    });
+    const bAgy = document.getElementById("btnPulseAgy");
+    if (bAgy) {
+      bAgy.textContent = `AGY: ${agyOn ? "ON" : "OFF"}`;
+      bAgy.className = agyOn ? "brass-btn ghost active" : "brass-btn danger-active";
+    }
+    const bApp = document.getElementById("btnPulseAppOMatic");
+    if (bApp) {
+      bApp.textContent = `APP-O-MATIC: ${appOn ? "ON" : "OFF"}`;
+      bApp.className = appOn ? "brass-btn ghost active" : "brass-btn danger-active";
+    }
+    const stPhase = document.getElementById("pulseStatPhase");
+    if (stPhase) stPhase.textContent = phase.replace("P0_YIELDING_TO_OPERATOR", "P0 YIELD").replace("IDLE_WATCHING", "WATCHING");
+    const stQ = document.getElementById("pulseStatQueue");
+    if (stQ) stQ.textContent = `${cnt.NEW || 0} / ${cnt.TRIAGED || 0}`;
+    const stS = document.getElementById("pulseStatShortlist");
+    if (stS) stS.textContent = String(cnt.SHORTLISTED || 0);
+    const drafts = pulse.draft_outbox || [];
+    const stD = document.getElementById("pulseStatDrafts");
+    if (stD) stD.textContent = String(drafts.length);
+
+    const box = document.getElementById("pulseBoardList");
+    if (!box || !Array.isArray(pulse.items)) return;
+    let html = "";
+    for (const d of drafts) {
+      html += `
+        <div class="mem-item vault-ptr">
+          <div class="mem-meta">
+            <span><strong>DRAFT OUTBOX</strong> <code>${escHtml(d.draft_id)}</code> &rarr; <strong>${escHtml(d.recipient)}</strong></span>
+            <span style="display:inline-flex;gap:4px;">
+              <button class="fold-btn" onclick="reviewPulseDraft('${escHtml(d.draft_id)}','APPROVE')">&#10003; APPROVE DRAFT</button>
+              <button class="fold-btn" onclick="reviewPulseDraft('${escHtml(d.draft_id)}','REJECT')">&times;</button>
+            </span>
+          </div>
+          <div style="color:var(--brass-bright);font-weight:700;">${escHtml(d.subject)}</div>
+          <div style="white-space:pre-wrap;font-size:10.3px;margin-top:2px;">${escHtml(d.body.slice(0, 320))}</div>
+        </div>
+      `;
+    }
+    for (const it of pulse.items) {
+      const isShort = it.stage === "SHORTLISTED";
+      const cls = isShort ? "mem-item locked" : "mem-item";
+      const bCls = isShort ? "badge emerald" : (it.stage === "TRIAGED" ? "badge cyan" : "badge");
+      const scStr = it.executive_score > 0
+        ? `26B ${it.executive_score.toFixed(2)} (E4B ${it.steward_score.toFixed(2)})`
+        : `E4B ${it.steward_score.toFixed(2)}`;
+      html += `
+        <div class="${cls}">
+          <div class="mem-meta">
+            <span><strong>${escHtml(it.candidate_name)}</strong> <code>${escHtml(it.role_track || it.source_kind)}</code></span>
+            <span><span class="${bCls}">${escHtml(it.stage)}</span> <span class="badge">${escHtml(scStr)}</span></span>
+          </div>
+          <div>${escHtml(it.summary || it.subject || "Queued for Steward E4B Sieve")}</div>
+        </div>
+      `;
+    }
+    if (!html) {
+      html = `<div style="color:var(--muted);padding:6px;">No intake items yet — drop resumes/emails into <code>${escHtml(pulse.inbox_dir || "data/intake/inbox")}</code> or click <strong>SYNC MAIL</strong> when armed.</div>`;
+    }
+    box.innerHTML = html;
+  }
+
+  async function refreshPulseBoard() {
+    try {
+      const resp = await fetch("/api/pulse", { cache: "no-store" });
+      const data = await resp.json();
+      if (data.ok && data.pulse) renderPulseControlsAndBoard(data.pulse);
+    } catch (_e) {}
+  }
+
+  async function triggerPulseAction(action) {
+    try {
+      const resp = await fetch("/api/pulse", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action })
+      });
+      const data = await resp.json();
+      if (data.ok && data.result && data.result.pulse) {
+        renderPulseControlsAndBoard(data.result.pulse);
+      } else {
+        refreshPulseBoard();
+      }
+      refreshTelemetry();
+    } catch (_e) {}
+  }
+
+  async function submitPulseIntake() {
+    const cEl = document.getElementById("inPulseCandidate");
+    const tEl = document.getElementById("inPulseResumeText");
+    const raw_text = (tEl ? tEl.value : "").trim();
+    if (!raw_text) return;
+    const candidate_name = (cEl ? cEl.value : "").trim();
+    if (tEl) tEl.value = "";
+    if (cEl) cEl.value = "";
+    const resp = await fetch("/api/pulse", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "submit_intake", candidate_name, raw_text, source_kind: "RESUME" })
+    });
+    const data = await resp.json();
+    if (data.ok && data.result && data.result.pulse) renderPulseControlsAndBoard(data.result.pulse);
+  }
+
+  async function reviewPulseDraft(draft_id, decision) {
+    const resp = await fetch("/api/pulse", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "review_draft", draft_id, decision })
+    });
+    const data = await resp.json();
+    if (data.ok && data.result && data.result.pulse) renderPulseControlsAndBoard(data.result.pulse);
   }
 
   function renderSpineBoard(board) {
@@ -2767,6 +2937,7 @@
       document.getElementById("statPruned").textContent = String(sc.PRUNED ?? 0);
 
       renderVaultKeys(t.vault);
+      if (t.pulse) renderPulseControlsAndBoard(t.pulse);
       if (customRecallItems === null) {
         renderMemoryCards(mem.top_memories || [], false);
       }
@@ -2804,7 +2975,8 @@
     "operator": "OPERATOR",
     "gemma": "GEMMA-OS",
     "agy": "\u260E AGY@HERDR \u2192 GEMMA",
-    "gemma-to-agy": "\u260E GEMMA \u2192 AGY@HERDR"
+    "gemma-to-agy": "\u260E GEMMA \u2192 AGENT",
+    "pulse": "\u26A1 GEMMA-PULSE // AUTONOMOUS"
   };
 
   function stripHotlineWirePrefix(rawText) {
@@ -2841,7 +3013,7 @@
       </div>
       <div class="msg-body">${escHtml(text)}</div>
     `;
-    const isGemmaCard = (role === "gemma" || role === "gemma-to-agy");
+    const isGemmaCard = (role === "gemma" || role === "gemma-to-agy" || role === "pulse");
     if (isGemmaCard && options.turnId) {
       turnCardsById.set(Number(options.turnId), div);
     }
@@ -2931,6 +3103,21 @@
           skipScroll: Boolean(skipScroll),
           turnId: tid,
           pipelineTimings: tr.pipeline_timings || null
+        });
+      }
+      return true;
+    }
+
+    if (ch === "AUTONOMOUS_PULSE") {
+      // Color 5 (Burnished Copper-Coral): Rust gemma-pulse Autonomous Loops, Resume Sieve & app-o-matic sync
+      const combined = (uTxt && rTxt) ? `${uTxt}\n${rTxt}` : (uTxt || rTxt);
+      if (combined) {
+        appendChatMessage("pulse", "AUTONOMOUS LOOP", combined, {
+          epoch: ep,
+          channel: ch,
+          startFolded: isOlder,
+          skipScroll: Boolean(skipScroll),
+          turnId: tid
         });
       }
       return true;

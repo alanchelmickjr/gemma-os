@@ -517,6 +517,11 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "gemma_pulse_status",
+        "description": "Inspect Rust gemma-pulse autonomous core state, ARM/DISARM controls, resume sieve counts, and DRAFT_OUTBOX.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
 
 _TOOL_TO_RPC_METHOD = {
@@ -559,6 +564,7 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_consolidate_day": "consolidate_day",
     "gemma_red_phone": "red_phone_to_gemma",
     "gemma_attention_audit": "attention_audit",
+    "gemma_pulse_status": "pulse_status",
 }
 
 

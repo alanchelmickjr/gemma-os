@@ -251,6 +251,7 @@ class DashboardStateController:
         limit = max(5, min(int(max_lines), 200))
         mapping = {
             "orchestrator": ("ORCH", os.path.join(self.cfg.log_dir, "master_orchestrator.log")),
+            "pulse": ("PULSE", os.path.join(self.cfg.log_dir, "gemma_pulse.log")),
             "spine": ("SPINE", os.path.join(self.cfg.log_dir, "work_orders.log")),
             "voice": ("VOICE", os.path.join(self.cfg.log_dir, "voice_duplex.log")),
             "sandbox": ("SANDBOX", os.path.join(self.cfg.log_dir, "sandbox.log")),
@@ -263,9 +264,9 @@ class DashboardStateController:
             lines = [ln if f"[{tag}]" in ln else f"[{tag}] {ln}" for ln in raw]
             return {"source": src, "log_dir": self.cfg.log_dir, "lines": lines}
 
-        per_file = max(8, limit // 6)
+        per_file = max(8, limit // 7)
         combined: List[str] = []
-        for key in ("orchestrator", "spine", "voice", "sandbox", "steward", "executive"):
+        for key in ("orchestrator", "pulse", "spine", "voice", "sandbox", "steward", "executive"):
             tag, fpath = mapping[key]
             for ln in self._tail_lines(fpath, per_file):
                 combined.append(ln if f"[{tag}]" in ln or "[DASH]" in ln else f"[{tag}] {ln}")
@@ -291,11 +292,16 @@ class DashboardStateController:
     def collect_telemetry(self) -> Dict[str, Any]:
         graph_tel = self.client.call("graph_telemetry")
         orch = inspect_orchestrator_status(self.cfg)
+        try:
+            pulse_tel = self.client.call("pulse_status")
+        except Exception:
+            pulse_tel = {"controls": {"armed": False, "agy_enabled": True, "app_o_matic_enabled": True}, "counts": {}}
         return {
             "timestamp_epoch": time.time(),
             "poll_interval_ms": self.cfg.dashboard_poll_interval_ms,
             "enable_thinking": self.session.enable_thinking,
             "enable_sandbox_tools": self.session.enable_sandbox_tools,
+            "pulse": pulse_tel,
             "sandbox": {
                 "bwrap_available": os.path.isfile(self.cfg.bwrap_bin),
                 "tools_enabled": self.session.enable_sandbox_tools,
@@ -365,6 +371,11 @@ class DashboardStateController:
         text = (message or "").strip()
         if not text:
             raise ValueError("Chat message cannot be empty")
+        # Signal Lane-P0 operator activity immediately so Rust gemma-pulse yields CUDA0 in <25 ms!
+        try:
+            self.client.call("pulse_touch_operator", {"hold_seconds": 12.0})
+        except Exception:
+            pass
         with self._chat_lock:
             if enable_thinking is not None:
                 self.session.enable_thinking = bool(enable_thinking)
@@ -563,6 +574,62 @@ class DashboardStateController:
             self._append_dash_log(f"Approved Work Order {wo_id}")
             return self.client.call("spine_board", {"project_id": payload.get("filter_project_id")})
         raise ValueError(f"Unknown spine action '{act}'")
+
+    def collect_pulse_status(self) -> Dict[str, Any]:
+        return self.client.call("pulse_status")
+
+    def handle_pulse_action(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        act = str(payload.get("action") or "").strip().lower()
+        cur = self.client.call("pulse_status").get("controls") or {}
+        if act == "arm":
+            self._append_dash_log("Operator ARMED Rust gemma-pulse autonomous core")
+            return self.client.call("pulse_set_controls", {"armed": True, "paused": False})
+        if act == "disarm":
+            self._append_dash_log("Operator DISARMED Rust gemma-pulse autonomous core")
+            return self.client.call("pulse_set_controls", {"armed": False})
+        if act == "toggle_arm":
+            want = not bool(cur.get("armed", False))
+            self._append_dash_log(f"Operator toggled gemma-pulse -> {'ARMED' if want else 'DISARMED'}")
+            return self.client.call("pulse_set_controls", {"armed": want, "paused": False})
+        if act == "toggle_agy":
+            want = not bool(cur.get("agy_enabled", True))
+            self._append_dash_log(f"Operator toggled AGY ('agent 0') access -> {want}")
+            return self.client.call("pulse_set_controls", {"agy_enabled": want})
+        if act == "toggle_app_o_matic":
+            want = not bool(cur.get("app_o_matic_enabled", True))
+            self._append_dash_log(f"Operator toggled app-o-matic access -> {want}")
+            return self.client.call("pulse_set_controls", {"app_o_matic_enabled": want})
+        if act == "set_controls":
+            self._append_dash_log("Operator updated gemma-pulse switchboard settings")
+            return self.client.call("pulse_set_controls", payload)
+        if act == "poll_mail":
+            self._append_dash_log("Operator triggered read-only Gmail resume/inbox sync via app-o-matic")
+            return self.client.call("pulse_set_controls", {"request_mail_poll": True})
+        if act == "submit_intake":
+            raw_text = str(payload.get("raw_text") or "").strip()
+            if not raw_text:
+                raise ValueError("raw_text is required for submit_intake")
+            self._append_dash_log("Operator queued manual resume/email packet into gemma-pulse intake")
+            return self.client.call(
+                "pulse_submit_intake",
+                {
+                    "raw_text": raw_text,
+                    "source_kind": payload.get("source_kind") or "RESUME",
+                    "candidate_name": payload.get("candidate_name") or "",
+                    "sender": payload.get("sender") or "",
+                    "subject": payload.get("subject") or "Manual Intake Packet",
+                },
+            )
+        if act == "review_draft":
+            return self.client.call(
+                "pulse_review_draft",
+                {
+                    "draft_id": str(payload.get("draft_id") or ""),
+                    "decision": str(payload.get("decision") or "APPROVE"),
+                    "notes": str(payload.get("notes") or ""),
+                },
+            )
+        raise ValueError(f"Unknown pulse action '{act}'")
 
 
 _TAILSCALE_IPV4_NET = ipaddress.ip_network("100.64.0.0/10")
@@ -796,6 +863,13 @@ class GemmaOSDashboardServer:
                         self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": scrub_potential_secrets(str(exc))})
                     return
 
+                if path == "/api/pulse":
+                    try:
+                        self._send_json(HTTPStatus.OK, {"ok": True, "pulse": outer.controller.collect_pulse_status()})
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": scrub_potential_secrets(str(exc))})
+                    return
+
                 if path == "/health":
                     self._send_json(HTTPStatus.OK, {"ok": True, "service": "gemma-os-steampunk-dashboard"})
                     return
@@ -855,6 +929,11 @@ class GemmaOSDashboardServer:
                     if path == "/api/spine":
                         res = outer.controller.handle_spine_action(payload)
                         self._send_json(HTTPStatus.OK, {"ok": True, "spine": res})
+                        return
+
+                    if path == "/api/pulse":
+                        res = outer.controller.handle_pulse_action(payload)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "result": res})
                         return
 
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint {path}"})

@@ -19,6 +19,8 @@ models/
 adapters/
 runtime/
 builds/
+bin/
+rust/**/target/
 
 # Local memory databases, state rings, and logs
 *.db

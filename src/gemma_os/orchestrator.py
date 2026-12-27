@@ -150,7 +150,7 @@ class MasterOrchestrator:
         self._child_lock = threading.Lock()
         self._executive_boot_released = False
         self._children: Dict[str, Tuple[subprocess.Popen, IO[str]]] = {}
-        self._restarts: Dict[str, int] = {"steward": 0, "executive": 0}
+        self._restarts: Dict[str, int] = {"steward": 0, "executive": 0, "pulse": 0}
 
     def _build_runtime_env(self) -> Dict[str, str]:
         runtime_lib = os.path.join(os.path.dirname(os.path.dirname(self.cfg.llama_server_bin)), "lib")
@@ -251,6 +251,50 @@ class MasterOrchestrator:
         sys.stdout.write(f"[{stamp}] [ORCH] {msg}\n")
         sys.stdout.flush()
 
+    def _pulse_binary_path(self) -> str:
+        return os.path.join(self.cfg.storage_root, "gemma-os", "bin", "gemma-pulse")
+
+    def _spawn_pulse_child(self) -> None:
+        pulse_bin = self._pulse_binary_path()
+        if not os.path.isfile(pulse_bin) or not os.access(pulse_bin, os.X_OK):
+            return
+        with self._child_lock:
+            existing = self._children.get("pulse")
+            if existing is not None and existing[0].poll() is None:
+                return
+
+        log_path = os.path.join(self.cfg.log_dir, "gemma_pulse.log")
+        self.storage_gate.assert_allowed_storage_path(log_path, purpose="gemma-pulse rust daemon log")
+        lf = open(log_path, "a", encoding="utf-8")
+        env = self._build_runtime_env()
+        env["GEMMA_OS_DATA_DIR"] = self.cfg.data_dir
+        env["GEMMA_OS_SOCKET_PATH"] = self.cfg.socket_path
+
+        def _pulse_preexec() -> None:
+            try:
+                os.nice(5)
+            except OSError:
+                pass
+            if hasattr(os, "sched_setaffinity"):
+                try:
+                    online = set(os.sched_getaffinity(0))
+                    non_safety = {c for c in (6, 7) if c in online} or {c for c in online if c not in (0, 1)}
+                    if non_safety:
+                        os.sched_setaffinity(0, non_safety)
+                except OSError:
+                    pass
+
+        proc = subprocess.Popen(
+            [pulse_bin, "--data-dir", self.cfg.data_dir, "--socket", self.cfg.socket_path],
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            env=env,
+            preexec_fn=_pulse_preexec if os.name == "posix" else None,
+        )
+        with self._child_lock:
+            self._children["pulse"] = (proc, lf)
+        self._log(f"Spawned Rust gemma-pulse autonomous core pid={proc.pid} (cores 6,7 | boots DISARMED unless armed)")
+
     def _check_and_heal_children(self) -> None:
         if not self.spawn_models:
             return
@@ -276,6 +320,20 @@ class MasterOrchestrator:
                     self._log("Auto-rolled back active T3 LoRA adapter after non-zero Steward exit")
                 self._log(f"Child {role} exited (rc={rc}); auto-restarting (#{self._restarts[role]})")
                 self._spawn_llama_child(role)
+
+        if self._executive_boot_released and os.path.isfile(self._pulse_binary_path()):
+            with self._child_lock:
+                p_entry = self._children.get("pulse")
+            if p_entry is None:
+                self._spawn_pulse_child()
+            elif p_entry[0].poll() is not None:
+                rc_p = p_entry[0].returncode
+                p_entry[1].close()
+                with self._child_lock:
+                    self._children.pop("pulse", None)
+                self._restarts["pulse"] += 1
+                self._log(f"Rust gemma-pulse exited (rc={rc_p}); auto-restarting (#{self._restarts['pulse']})")
+                self._spawn_pulse_child()
 
     def write_state_snapshot(self) -> Dict[str, Any]:
         with self._child_lock:
@@ -349,6 +407,10 @@ class MasterOrchestrator:
             self._log(f"Pre-warmed Executive-26B Slot-0 KV prefix in {(time.monotonic() - t_w0):.1f}s")
         except Exception as exc:
             self._log(f"Executive KV pre-warm skipped: {exc}")
+
+        # Launch native ARM64 Rust gemma-pulse autonomous core (respects DISARMED default in pulse_control.json)
+        self._spawn_pulse_child()
+        self.write_state_snapshot()
 
     def start(self) -> None:
         with open(self.pid_file, "w", encoding="utf-8") as pfh:
