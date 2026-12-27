@@ -904,11 +904,12 @@ class AutonomousPulseEngine:
             self.graph._conn.execute(
                 """
                 UPDATE autonomous_recurring_loops
-                   SET enabled = ?, next_run_epoch = CASE WHEN ? = 1 AND next_run_epoch <= 0 THEN ? ELSE next_run_epoch END,
+                   SET enabled = ?,
+                       next_run_epoch = CASE WHEN ? = 1 AND next_run_epoch <= ? THEN ? ELSE next_run_epoch END,
                        updated_at_epoch = ?
                  WHERE loop_id = ?
                 """,
-                (1 if new_en else 0, 1 if new_en else 0, nxt, now_ts, lid),
+                (1 if new_en else 0, 1 if new_en else 0, now_ts, nxt, now_ts, lid),
             )
             self.graph._conn.commit()
         loops = [lp for lp in self.list_recurring_loops() if lp["loop_id"] == lid]
@@ -977,8 +978,9 @@ class AutonomousPulseEngine:
                         target=tgt,
                         wait_for_reply=False,
                     )
-                    fired = bool(rp.get("ok"))
-                    status_tag = str(rp.get("delivery") or "DISPATCHED")
+                    delivery_mode = str(rp.get("delivery") or "DISPATCHED")
+                    fired = bool(rp.get("ok")) and delivery_mode != "LOGGED_TO_HOTLINE_SPOOL"
+                    status_tag = delivery_mode
                     if not fired:
                         had_error = True
                     else:
@@ -996,11 +998,16 @@ class AutonomousPulseEngine:
                     max_tokens=512,
                     should_abort=should_abort,
                 )
-                if should_abort is not None and should_abort():
+                content_done = str(turn.get("content") or "").strip()
+                if content_done:
+                    # Never discard an already-completed turn if client disconnected right at completion!
+                    fired = True
+                    status_tag = f"TURN_{turn.get('turn_id', 0)}"
+                elif should_abort is not None and should_abort():
                     aborted = True
                 else:
-                    fired = bool(turn.get("content"))
-                    status_tag = f"TURN_{turn.get('turn_id', 0)}"
+                    had_error = True
+                    status_tag = "BACKOFF:EMPTY_EXECUTIVE_TURN"
         except StreamAbortedByClientError:
             aborted = True
         except Exception as exc:
@@ -1009,8 +1016,19 @@ class AutonomousPulseEngine:
 
         end_ts = time.time()
         if aborted:
-            next_ep = max(float(row["next_run_epoch"] or 0.0), end_ts + 5.0)
-            status_tag = "PREEMPTED_BY_P0"
+            ctrl_now = self.get_controls()
+            is_operator_p0 = (
+                not bool(ctrl_now.get("armed"))
+                or bool(ctrl_now.get("paused"))
+                or float(ctrl_now.get("operator_active_until_epoch") or 0.0) > end_ts
+            )
+            if is_operator_p0:
+                next_ep = max(float(row["next_run_epoch"] or 0.0), end_ts + 30.0)
+                status_tag = "PREEMPTED_BY_P0"
+            else:
+                # Socket disconnect without operator P0 = 95s RPC timeout; apply 5m backoff to prevent retry storms!
+                next_ep = end_ts + min(float(iv_sec), 300.0)
+                status_tag = "BACKOFF:RPC_TIMEOUT"
         elif had_error:
             # 5-minute failure backoff prevents a broken/disabled target loop from starving later due loops!
             next_ep = end_ts + min(float(iv_sec), 300.0)
@@ -1018,6 +1036,8 @@ class AutonomousPulseEngine:
             next_ep = end_ts + float(iv_sec)
 
         with self.graph._lock:
+            # Conditional release (`WHERE claiming_until_epoch = ?`) ensures an expired slow run
+            # can never clobber a newer active lease's claim or next_run_epoch!
             self.graph._conn.execute(
                 """
                 UPDATE autonomous_recurring_loops
@@ -1027,9 +1047,18 @@ class AutonomousPulseEngine:
                        run_count = run_count + ?,
                        last_status = ?,
                        updated_at_epoch = ?
-                 WHERE loop_id = ?
+                 WHERE loop_id = ? AND claiming_until_epoch = ?
                 """,
-                (1 if fired else 0, end_ts, next_ep, 1 if fired else 0, status_tag[:80], end_ts, lid),
+                (
+                    1 if fired else 0,
+                    end_ts,
+                    next_ep,
+                    1 if fired else 0,
+                    status_tag[:80],
+                    end_ts,
+                    lid,
+                    claim_lease_until,
+                ),
             )
             self.graph._conn.commit()
         return {

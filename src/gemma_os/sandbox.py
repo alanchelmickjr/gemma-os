@@ -1041,7 +1041,7 @@ class HerdrOrchestrationBridge:
             sock_p = self.herdr_socket_path
             alive, err_no, st_before = self._probe_herdr_socket_detail()
             if alive:
-                rc_chk, _, _ = self._run_herdr(["status", "client"], timeout_sec=3.0)
+                rc_chk, _, err_chk = self._run_herdr(["status", "client"], timeout_sec=3.0)
                 if rc_chk == 0:
                     return {
                         "ok": True,
@@ -1050,6 +1050,24 @@ class HerdrOrchestrationBridge:
                         "socket": sock_p,
                         "status": self.get_status(),
                     }
+                return {
+                    "ok": False,
+                    "healed": False,
+                    "already_healthy": False,
+                    "socket": sock_p,
+                    "error": (
+                        f"Herdr socket {sock_p} accepted connection but `status client` returned rc={rc_chk} "
+                        f"({err_chk[:160]}); refusing to spawn a duplicate `herdr server` over a live listener."
+                    ),
+                }
+            if err_no is None:
+                # socket.timeout on Python 3.8 has err.errno == None -> server listen queue is busy, NOT dead!
+                return {
+                    "ok": False,
+                    "healed": False,
+                    "socket": sock_p,
+                    "error": f"Timed out connecting to {sock_p}; refusing to spawn a duplicate `herdr server` over a busy listener.",
+                }
             if err_no in (errno.EACCES, errno.EPERM):
                 return {
                     "ok": False,
@@ -1064,12 +1082,12 @@ class HerdrOrchestrationBridge:
                     "socket": sock_p,
                     "error": f"{sock_p} exists as a non-socket file; refusing automatic deletion.",
                 }
-            if err_no in (errno.EAGAIN, errno.EWOULDBLOCK):
+            if err_no not in (errno.ENOENT, errno.ECONNREFUSED):
                 return {
                     "ok": False,
                     "healed": False,
                     "socket": sock_p,
-                    "error": f"{sock_p} accept backlog busy (EAGAIN); refusing to unlink live server socket.",
+                    "error": f"Unexpected socket state (errno={err_no}) on {sock_p}; refusing unsafe server respawn.",
                 }
             if st_before is not None and stat.S_ISSOCK(st_before.st_mode) and err_no == errno.ECONNREFUSED:
                 try:
@@ -1154,16 +1172,22 @@ class HerdrOrchestrationBridge:
             if has_explicit_labels
             else None
         )
+        try:
+            schema_ver = int(float(raw.get("schema_version") or 1))
+        except (TypeError, ValueError):
+            schema_ver = 1
         # Migrate legacy v1 default ["agent 0", "app-o-matic"] -> ["agy", "codex", "claude"]
-        if int(raw.get("schema_version") or 1) < 2 and explicit_labels is not None:
+        # while preserving narrowed 1-tab lists (e.g. ["agent 0"] -> ["agy"] without adding claude).
+        if schema_ver < 2 and explicit_labels is not None:
             legacy_set = set(explicit_labels)
             if legacy_set and legacy_set.issubset({"agent 0", "app-o-matic", "appomatic"}):
+                had_both_v1_defaults = ("agent 0" in legacy_set) and bool(legacy_set & {"app-o-matic", "appomatic"})
                 migrated: List[str] = []
                 if "agent 0" in legacy_set:
                     migrated.append("agy")
                 if legacy_set & {"app-o-matic", "appomatic"}:
                     migrated.append("codex")
-                if bool(raw.get("claude_enabled", True)):
+                if had_both_v1_defaults and bool(raw.get("claude_enabled", True)):
                     migrated.append("claude")
                 explicit_labels = migrated
         defaults.update(raw)

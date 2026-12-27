@@ -147,7 +147,11 @@ class RustPulseAndHerdrTabIsolationTest(unittest.TestCase):
         with self.assertRaises(GateViolationError):
             hb.resolve_target("agy")
 
-        # Legacy v1 allowlist ["agent 0", "app-o-matic"] auto-migrates to ["agy", "codex", "claude"]
+        # Legacy v1 allowlist ["agent 0", "app-o-matic"] auto-migrates to ["agy", "codex", "claude"],
+        # while narrowed ["agent 0"] migrates 1:1 to ["agy"] without widening to claude, and bad schema_version is tolerated!
+        with open(hb.pulse_control_path, "w", encoding="utf-8") as cfh:
+            json.dump({"schema_version": "v1-bad", "allowed_tab_labels": ["agent 0"], "agy_enabled": True}, cfh)
+        self.assertEqual(hb.load_target_permissions()["allowed_tab_labels"], ["agy"])
         with open(hb.pulse_control_path, "w", encoding="utf-8") as cfh:
             json.dump({"allowed_tab_labels": ["agent 0", "app-o-matic"], "app_o_matic_enabled": True}, cfh)
         self.assertEqual(hb.resolve_target("codex")[0], "w7:p1")
