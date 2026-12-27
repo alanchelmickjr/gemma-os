@@ -72,6 +72,22 @@ class SteampunkDashboardAndTelemetryTest(unittest.TestCase):
             self.assertIn("Aether-Teletype Architect Console", html)
             self.assertNotIn("https://cdn", html)
 
+            # 1b. Verify iPhone 16e / iPhone SE mobile cockpit layout & CSS cascade priority
+            self.assertIn("viewport-fit=cover", html)
+            self.assertIn('data-mview="chat"', html)
+            self.assertIn('class="mobile-dock"', html)
+            self.assertIn('class="mobile-ticker"', html)
+            self.assertIn("function setMobileView(", html)
+            self.assertIn("font-size: 16px !important;", html)
+            base_binnacle_pos = html.index(".gauge-binnacle {")
+            base_right_stack_pos = html.index(".right-stack {")
+            mobile_media_pos = html.index("@media (max-width: 819px)")
+            self.assertGreater(
+                mobile_media_pos,
+                max(base_binnacle_pos, base_right_stack_pos),
+                "Mobile @media (max-width: 819px) must appear after base .gauge-binnacle/.right-stack rules",
+            )
+
             # 2. Seal a sensitive password via /api/vault/seal and verify zero secret leak in telemetry
             synthetic_secret = "SyntheticOrbitalVaultPass_7744!"
             seal_res = _http_post_json(
