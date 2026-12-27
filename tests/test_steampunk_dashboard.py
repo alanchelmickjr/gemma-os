@@ -79,6 +79,8 @@ class SteampunkDashboardAndTelemetryTest(unittest.TestCase):
             self.assertIn('class="mobile-ticker"', html)
             self.assertIn("function setMobileView(", html)
             self.assertIn("font-size: 16px !important;", html)
+            self.assertIn("grid-template-columns: minmax(0, 1fr);", html)
+            self.assertIn("overflow-wrap: anywhere;", html)
             base_binnacle_pos = html.index(".gauge-binnacle {")
             base_right_stack_pos = html.index(".right-stack {")
             mobile_media_pos = html.index("@media (max-width: 819px)")

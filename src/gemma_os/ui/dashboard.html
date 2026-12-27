@@ -1096,15 +1096,22 @@
     }
 
     .workspace-split {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
       flex: 1;
       min-height: 0;
     }
 
     .chat-panel {
       height: 100%;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
       min-height: 0;
-      padding: 6px;
+      padding: 5px;
+      overflow: hidden;
     }
     .deck-wrapper[data-mview="deck"] .chat-panel,
     .deck-wrapper[data-mview="logs"] .chat-panel {
@@ -1114,6 +1121,9 @@
     .right-stack {
       display: none;
       height: 100%;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
       min-height: 0;
     }
     .deck-wrapper[data-mview="deck"] .right-stack,
@@ -1128,9 +1138,12 @@
     }
     .sub-deck {
       min-height: 0;
+      min-width: 0;
+      max-width: 100%;
       max-height: none;
       height: 100%;
-      padding: 6px;
+      padding: 5px;
+      overflow: hidden;
     }
 
     /* Clean single-strip Voice Controls & Scrollable Tab Pills on 375px-393px iPhone SE/16e */
@@ -1139,12 +1152,17 @@
     }
     .panel-plaque {
       flex-wrap: wrap;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
       padding-bottom: 4px;
       margin-bottom: 4px;
       gap: 4px;
     }
     .voice-controls-bar {
       width: 100%;
+      max-width: 100%;
+      min-width: 0;
       flex-wrap: nowrap;
       overflow-x: auto;
       gap: 4px;
@@ -1180,18 +1198,25 @@
 
     /* Readable Mobile Chat Bubbles + Swipeable /Command Strip + 16px No-Zoom iOS Input */
     .teletype-log {
-      padding: 6px;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
+      overflow-x: hidden;
+      padding: 5px;
       gap: 7px;
       -webkit-overflow-scrolling: touch;
     }
     .msg-card {
-      max-width: 98%;
-      padding: 7px 8px;
+      max-width: 94%;
+      min-width: 0;
+      padding: 6px 8px;
+      overflow: hidden;
     }
     .msg-header {
       flex-wrap: wrap;
+      min-width: 0;
       gap: 3px 6px;
-      font-size: 8.8px;
+      font-size: 8.6px;
     }
     .fold-btn {
       padding: 2px 7px;
@@ -1199,11 +1224,24 @@
       line-height: 16px;
     }
     .msg-body {
-      font-size: 13px;
+      font-size: 12.8px;
       line-height: 1.44;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .inline-pipe-box {
+      max-width: 100%;
+      overflow: hidden;
+    }
+    .inline-pipe-hdr {
+      flex-wrap: wrap;
+      gap: 2px 6px;
     }
 
     .quick-telegraph-bar {
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
       flex-wrap: nowrap;
       overflow-x: auto;
       gap: 5px;
@@ -1219,21 +1257,26 @@
     }
 
     .composer-row {
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
       gap: 5px;
       margin-top: 4px;
       align-items: stretch;
     }
     /* >= 16px prevents iOS Safari automatic viewport zoom-in on focus! */
     .teletype-input {
+      min-width: 0;
       font-size: 16px !important;
       height: 42px;
       padding: 8px 10px;
       line-height: 1.25;
     }
     #btnTransmit {
-      min-width: 66px;
+      flex-shrink: 0;
+      min-width: 62px;
       font-size: 11px;
-      padding: 0 12px !important;
+      padding: 0 10px !important;
     }
 
     .brass-field {
