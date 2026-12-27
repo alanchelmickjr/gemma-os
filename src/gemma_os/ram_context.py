@@ -19,6 +19,70 @@ from .config import GemmaOSConfig
 from .memory_graph import SalienceMemoryGraph
 
 _TOKEN_WORD_RE = re.compile(r"[a-z0-9_]{3,}")
+_QUERY_STOPWORDS = frozenset(
+    {
+        "about",
+        "after",
+        "also",
+        "and",
+        "are",
+        "been",
+        "can",
+        "could",
+        "did",
+        "does",
+        "for",
+        "from",
+        "get",
+        "give",
+        "got",
+        "had",
+        "has",
+        "have",
+        "here",
+        "how",
+        "into",
+        "just",
+        "like",
+        "make",
+        "more",
+        "need",
+        "now",
+        "okay",
+        "our",
+        "out",
+        "please",
+        "plus",
+        "some",
+        "tell",
+        "than",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "those",
+        "want",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "while",
+        "who",
+        "why",
+        "will",
+        "with",
+        "would",
+        "you",
+        "your",
+    }
+)
 _SCENE_IMMEDIATE_ANCHOR_TURNS = 2
 _SCENE_WORKING_HORIZON_TURNS = 8
 _SCENE_RETENTION_WEIGHT_FLOOR = 0.34
@@ -363,14 +427,22 @@ class FreeRamContextManager:
 
             # 4. Optional query-matched overflow from Free-RAM Hot Bank (goes ONLY in dynamic tail,
             # preserving 100% of static KV prefix while guaranteeing recall when _hot_bank > pinned_budget).
-            q_words = set(_TOKEN_WORD_RE.findall((current_user_text or "").lower()))
+            q_words = {
+                w
+                for w in _TOKEN_WORD_RE.findall((current_user_text or "").lower())
+                if w not in _QUERY_STOPWORDS
+            }
             overflow_matches: List[Tuple[float, Dict[str, Any]]] = []
             if q_words:
                 for tid, ep in self._hot_bank.items():
                     if tid in tail_ids or tid in static_pinned_ids:
                         continue
-                    ov = self._lexical_overlap(q_words, ep)
-                    if ov >= 0.20:
+                    blob = f"{ep.get('user_text', '')} {ep.get('reply_text', '')}".lower()
+                    shared = q_words & set(_TOKEN_WORD_RE.findall(blob))
+                    if not shared:
+                        continue
+                    ov = len(shared) / float(max(1, len(q_words)))
+                    if len(shared) >= 2 or (len(q_words) == 1 and ov >= 0.99):
                         overflow_matches.append((ov, ep))
                 overflow_matches.sort(key=lambda pair: (pair[0], float(pair[1].get("salience_score", 0.0))), reverse=True)
 

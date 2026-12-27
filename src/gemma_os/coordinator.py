@@ -924,13 +924,13 @@ class CooperativeCoordinator:
             static_sys_parts.append(static_hist)
         system_context = "\n\n".join(static_sys_parts)
 
-        # 2. Compact Per-Turn User Envelope (~160-220 tokens at the very tail of KV cache):
+        # 2. Compact Per-Turn User Envelope (~110-160 tokens on VOICE at the very tail of KV cache):
         prop = frame.get("proprioception") or {}
-        recall_cap = 4 if ch == "VOICE" else 6
+        recall_cap = 3 if ch == "VOICE" else 6
+        rec_char_cap = 135 if ch == "VOICE" else 210
         recalls_raw = (frame.get("causal_recalls") or [])[:recall_cap]
         recall_lines = [
-            f"- [{rc.get('kind', 'MEM')} {rc.get('node_id', '')} sal={float(rc.get('salience', 0.0)):.2f}] "
-            f"{str(rc.get('summary', ''))[:210]}"
+            f"- [{rc.get('kind', 'MEM')} {rc.get('node_id', '')}] {str(rc.get('summary', ''))[:rec_char_cap]}"
             for rc in recalls_raw
             if isinstance(rc, dict)
         ]
