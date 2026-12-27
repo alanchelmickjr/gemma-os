@@ -549,6 +549,20 @@
     background: linear-gradient(155deg, rgba(14, 27, 38, 0.95), rgba(10, 17, 25, 0.97));
     border-color: rgba(56, 232, 255, 0.4);
   }
+  /* 3rd Color: Antigravity (AGY@HERDR -> Gemma-Prime) — Verdigris Emerald */
+  .msg-card.agy {
+    align-self: flex-end;
+    background: linear-gradient(155deg, rgba(10, 42, 32, 0.95), rgba(6, 24, 19, 0.97));
+    border-color: rgba(46, 229, 168, 0.68);
+    box-shadow: inset 0 0 12px rgba(46, 229, 168, 0.08);
+  }
+  /* 4th Color: Gemma-Prime -> Antigravity (AGY@HERDR) — Aetheric Amethyst Violet */
+  .msg-card.gemma-to-agy {
+    align-self: flex-start;
+    background: linear-gradient(155deg, rgba(36, 16, 54, 0.95), rgba(19, 9, 31, 0.97));
+    border-color: rgba(199, 125, 255, 0.68);
+    box-shadow: inset 0 0 12px rgba(199, 125, 255, 0.09);
+  }
 
   .msg-header {
     display: flex;
@@ -564,6 +578,14 @@
     padding-bottom: 2px;
   }
   .msg-card.gemma .msg-header { color: var(--plasma-cyan); }
+  .msg-card.agy .msg-header {
+    color: var(--verdigris);
+    border-bottom-color: rgba(46, 229, 168, 0.26);
+  }
+  .msg-card.gemma-to-agy .msg-header {
+    color: #df9eff;
+    border-bottom-color: rgba(199, 125, 255, 0.28);
+  }
 
   .msg-header-right {
     display: inline-flex;
@@ -597,11 +619,14 @@
   }
 
   /* Offscreen / older Gemma replies fold cleanly to Header + 5 text lines */
-  .msg-card.gemma.folded {
+  .msg-card.gemma.folded,
+  .msg-card.gemma-to-agy.folded,
+  .msg-card.agy.folded {
     opacity: 0.88;
-    border-color: rgba(200, 155, 60, 0.36);
   }
-  .msg-card.gemma.folded .msg-body {
+  .msg-card.gemma.folded .msg-body,
+  .msg-card.gemma-to-agy.folded .msg-body,
+  .msg-card.agy.folded .msg-body {
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 5;
@@ -2165,7 +2190,7 @@
     const log = document.getElementById("chatLog");
     if (!log) return;
     const logRect = log.getBoundingClientRect();
-    const cards = log.querySelectorAll(".msg-card.gemma:not(.ephemeral)");
+    const cards = log.querySelectorAll(".msg-card.gemma:not(.ephemeral), .msg-card.gemma-to-agy:not(.ephemeral), .msg-card.agy:not(.ephemeral)");
     cards.forEach((card, idx) => {
       if (card.dataset.manualOpen === "1") return;
       if (card.dataset.foldable !== "1") return;
@@ -2747,10 +2772,15 @@
       }
 
       if (!pollTimer && t.poll_interval_ms) {
+        let streamTick = 0;
         pollTimer = setInterval(() => {
           refreshTelemetry();
           refreshLogs();
           updateAllRelativeTimestamps();
+          streamTick += 1;
+          if (streamTick % 2 === 0 && !textChatInFlight) {
+            syncRecentChatStream();
+          }
         }, Math.max(1200, t.poll_interval_ms));
       }
     } catch (_err) {}
@@ -2770,39 +2800,52 @@
     }
   }
 
+  const _ROLE_TITLES = {
+    "operator": "OPERATOR",
+    "gemma": "GEMMA-OS",
+    "agy": "\u260E AGY@HERDR \u2192 GEMMA",
+    "gemma-to-agy": "\u260E GEMMA \u2192 AGY@HERDR"
+  };
+
+  function stripHotlineWirePrefix(rawText) {
+    return String(rawText || "").replace(/^\[(?:RED PHONE|HERDR_PROMPT)[^\]]*\]\s*/i, "").trim();
+  }
+
   function appendChatMessage(role, headerRight, text, opts) {
     const options = opts || {};
     const log = document.getElementById("chatLog");
     const epochSec = Number(options.epoch || (Date.now() / 1000));
     const channel = String(options.channel || "TEXT").toUpperCase();
 
-    if (role === "operator") {
+    if (role === "operator" || role === "agy") {
       maybeInsertTemporalGap(epochSec);
     }
     dismissWelcomeBalloonSoon(1200);
 
     const div = document.createElement("div");
     div.className = `msg-card ${role}` + (options.ephemeral ? " ephemeral" : "");
-    const title = role === "operator" ? "OPERATOR" : "GEMMA-OS";
+    const title = _ROLE_TITLES[role] || "GEMMA-OS";
     const clock = new Date(epochSec * 1000).toLocaleTimeString();
+    const isHotlineRole = (role === "agy" || role === "gemma-to-agy");
     const chPrefix = channel === "VOICE"
       ? "VOICE \u2022 "
-      : (channel === "RED_PHONE" ? "\u260E RED PHONE \u2022 " : "");
+      : ((!isHotlineRole && channel === "RED_PHONE") ? "\u260E RED PHONE \u2022 " : "");
     const timeLabel = `${chPrefix}${clock} (${formatRelativeAge(epochSec)})`;
 
     div.innerHTML = `
       <div class="msg-header">
-        <span>${title} &bull; <span data-epoch="${epochSec}" data-channel="${escHtml(channel)}">${escHtml(timeLabel)}</span></span>
+        <span>${title} &bull; <span data-epoch="${epochSec}" data-channel="${escHtml(isHotlineRole ? "HOTLINE" : channel)}">${escHtml(timeLabel)}</span></span>
         <span class="msg-header-right">
           <span class="msg-meta-text">${escHtml(headerRight)}</span>
         </span>
       </div>
       <div class="msg-body">${escHtml(text)}</div>
     `;
-    if (role === "gemma" && options.turnId) {
+    const isGemmaCard = (role === "gemma" || role === "gemma-to-agy");
+    if (isGemmaCard && options.turnId) {
       turnCardsById.set(Number(options.turnId), div);
     }
-    if (role === "gemma" && options.pipelineTimings) {
+    if (isGemmaCard && options.pipelineTimings) {
       const wrap = document.createElement("div");
       wrap.className = "inline-pipe-wrap";
       wrap.innerHTML = buildInlinePipelineHtml(options.pipelineTimings, options.turnId);
@@ -2817,7 +2860,7 @@
     }
     log.appendChild(div);
 
-    if (role === "gemma" && !options.ephemeral) {
+    if ((isGemmaCard || role === "agy") && !options.ephemeral) {
       const bodyEl = div.querySelector(".msg-body");
       const rightEl = div.querySelector(".msg-header-right");
       const lineCount = String(text || "").split("\n").length;
@@ -2860,6 +2903,95 @@
     return div;
   }
 
+  function renderDialogueTurnRecord(tr, isOlder, skipScroll) {
+    const tid = Number(tr.turn_id || 0);
+    if (tid > 0 && renderedTurnIds.has(tid)) return false;
+    if (tid > 0) renderedTurnIds.add(tid);
+    const ep = Number(tr.created_at_epoch || (Date.now() / 1000));
+    const ch = String(tr.channel || "TEXT").toUpperCase();
+    const uTxt = String(tr.user_text || "");
+    const rTxt = String(tr.reply_text || "");
+
+    if (ch === "RED_PHONE" || ch === "AGY_TO_GEMMA") {
+      // Color 3 (Verdigris Emerald): Antigravity -> Gemma-Prime
+      appendChatMessage("agy", "RED PHONE", stripHotlineWirePrefix(uTxt), {
+        epoch: ep,
+        channel: ch,
+        startFolded: isOlder,
+        skipScroll: Boolean(skipScroll)
+      });
+      // Color 4 (Aetheric Violet): Gemma-Prime -> Antigravity
+      if (rTxt) {
+        appendChatMessage("gemma-to-agy", formatReplyTelemetryMeta(tr), rTxt, {
+          epoch: ep,
+          channel: ch,
+          startFolded: isOlder,
+          skipScroll: Boolean(skipScroll),
+          turnId: tid,
+          pipelineTimings: tr.pipeline_timings || null
+        });
+      }
+      return true;
+    }
+
+    if (ch === "GEMMA_TO_AGY") {
+      // Color 4 (Aetheric Violet): Gemma-Prime -> Antigravity
+      appendChatMessage("gemma-to-agy", "RED PHONE OUT", stripHotlineWirePrefix(uTxt), {
+        epoch: ep,
+        channel: ch,
+        startFolded: isOlder,
+        skipScroll: Boolean(skipScroll),
+        turnId: tid
+      });
+      // Color 3 (Verdigris Emerald): Antigravity reply / auto-spool ack
+      if (rTxt) {
+        appendChatMessage("agy", "AGY ACK", rTxt, {
+          epoch: ep,
+          channel: ch,
+          startFolded: isOlder,
+          skipScroll: Boolean(skipScroll)
+        });
+      }
+      return true;
+    }
+
+    // Color 1 (Brass Gold): Operator (Alan) & Color 2 (Plasma Cyan): Gemma-Prime -> Alan
+    appendChatMessage("operator", "", uTxt, {
+      epoch: ep,
+      channel: ch,
+      skipScroll: Boolean(skipScroll)
+    });
+    appendChatMessage("gemma", formatReplyTelemetryMeta(tr), rTxt, {
+      epoch: ep,
+      channel: ch,
+      startFolded: isOlder,
+      skipScroll: Boolean(skipScroll),
+      turnId: tid,
+      pipelineTimings: tr.pipeline_timings || null
+    });
+    return true;
+  }
+
+  async function syncRecentChatStream() {
+    try {
+      const resp = await fetch("/api/chat/history?limit=12", { cache: "no-store" });
+      const data = await resp.json();
+      if (!data.ok || !data.history) return;
+      const turns = data.history.turns || [];
+      let added = false;
+      turns.forEach(tr => {
+        if (renderDialogueTurnRecord(tr, false, true)) added = true;
+      });
+      if (added) {
+        const log = document.getElementById("chatLog");
+        if (log) {
+          log.scrollTop = log.scrollHeight;
+          requestAnimationFrame(foldOffscreenGemmaCards);
+        }
+      }
+    } catch (_err) {}
+  }
+
   async function loadChatHistory() {
     try {
       const resp = await fetch("/api/chat/history?limit=100", { cache: "no-store" });
@@ -2874,25 +3006,8 @@
       if (wb && wb.parentNode) wb.parentNode.removeChild(wb);
 
       turns.forEach((tr, idx) => {
-        const tid = Number(tr.turn_id || 0);
-        if (tid > 0 && renderedTurnIds.has(tid)) return;
-        if (tid > 0) renderedTurnIds.add(tid);
-        const ep = Number(tr.created_at_epoch || (Date.now() / 1000));
-        const ch = String(tr.channel || "TEXT").toUpperCase();
-        appendChatMessage("operator", "", tr.user_text || "", {
-          epoch: ep,
-          channel: ch,
-          skipScroll: true
-        });
         const isOlder = idx < (turns.length - 2);
-        appendChatMessage("gemma", formatReplyTelemetryMeta(tr), tr.reply_text || "", {
-          epoch: ep,
-          channel: ch,
-          startFolded: isOlder,
-          skipScroll: true,
-          turnId: tid,
-          pipelineTimings: tr.pipeline_timings || null
-        });
+        renderDialogueTurnRecord(tr, isOlder, true);
       });
       if (pipelineTurnOrder.length > 0) {
         const latestKey = pipelineTurnOrder[pipelineTurnOrder.length - 1];

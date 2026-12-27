@@ -778,7 +778,9 @@ class ProjectJobSpine:
             cur_branch, _ = _probe_git_branch_and_sha(repo_path) if os.path.isdir(repo_path) else (None, None)
             req_branch = (git_branch_required or "").strip()
             if not req_branch:
-                if cur_branch and cur_branch not in ("main", "master", "HEAD"):
+                if not self.cfg.block_main_branch_push:
+                    req_branch = cur_branch if (cur_branch and cur_branch != "HEAD") else "main"
+                elif cur_branch and cur_branch not in ("main", "master", "HEAD"):
                     req_branch = cur_branch
                 else:
                     req_branch = "feat/agy-work-order"

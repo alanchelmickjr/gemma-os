@@ -1463,12 +1463,28 @@ class GemmaToolHarness:
             if name == "red_phone":
                 msg = str(a.get("message") or a.get("prompt") or "").strip()
                 wait_flag = True if "wait_for_reply" not in a else bool(a.get("wait_for_reply"))
-                return self.herdr_bridge.call_red_phone(
+                tgt = str(a.get("target") or "agy")
+                rp_res = self.herdr_bridge.call_red_phone(
                     msg,
-                    target=str(a.get("target") or "agy"),
+                    target=tgt,
                     wait_for_reply=wait_flag,
                     timeout_sec=float(a.get("timeout_sec", 75.0)),
                 )
+                if self.memory_graph is not None and msg:
+                    ack_txt = str(
+                        rp_res.get("reply_pane_tail")
+                        or rp_res.get("note")
+                        or f"Delivered ({rp_res.get('delivery', 'DISPATCHED')}) to {tgt}"
+                    ).strip()
+                    try:
+                        self.memory_graph.append_dialogue_turn(
+                            user_text=f"[{rp_res.get('call_id', 'RED_PHONE')} -> {tgt}] {msg}",
+                            reply_text=ack_txt[:900],
+                            channel="GEMMA_TO_AGY",
+                        )
+                    except Exception:
+                        pass
+                return rp_res
             if name == "red_phone_history":
                 return {
                     "ok": True,
@@ -1484,12 +1500,28 @@ class GemmaToolHarness:
                     source=str(a.get("source") or "recent-unwrapped"),
                 )
             if name == "herdr_prompt":
-                return self.herdr_bridge.prompt_agent(
-                    str(a.get("target") or "agy"),
-                    str(a.get("prompt") or ""),
+                tgt_hp = str(a.get("target") or "agy")
+                p_hp = str(a.get("prompt") or "")
+                hp_res = self.herdr_bridge.prompt_agent(
+                    tgt_hp,
+                    p_hp,
                     wait=bool(a.get("wait", False)),
                     timeout_ms=int(a.get("timeout_ms", 30000)),
                 )
+                if self.memory_graph is not None and p_hp.strip():
+                    try:
+                        self.memory_graph.append_dialogue_turn(
+                            user_text=f"[HERDR_PROMPT -> {tgt_hp}] {p_hp.strip()}",
+                            reply_text=(
+                                f"Dispatched to {hp_res.get('pane_id', tgt_hp)}"
+                                if hp_res.get("ok")
+                                else str(hp_res.get("note") or hp_res.get("error") or "")
+                            )[:600],
+                            channel="GEMMA_TO_AGY",
+                        )
+                    except Exception:
+                        pass
+                return hp_res
             if name == "project_list":
                 if self.project_spine is None:
                     return {"ok": False, "error": "ProjectJobSpine not attached"}
