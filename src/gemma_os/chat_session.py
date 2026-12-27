@@ -10,10 +10,11 @@ Implements Section 3 of docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md:
 
 import json
 import sys
+import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import GemmaOSConfig
-from .coordinator import build_pipeline_waterfall
+from .coordinator import StreamAbortedByClientError, build_pipeline_waterfall
 from .socket_bridge import BridgeClient
 from .vault import scrub_potential_secrets
 
@@ -192,6 +193,7 @@ class ConversationalSession:
         channel: str = "TEXT",
         upstream_timings: Optional[Dict[str, Any]] = None,
         on_stream_chunk: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """Processes one conversational turn with secret scrubbing, continuous RAM stream, and plasticity."""
         import time as _time
@@ -353,6 +355,7 @@ class ConversationalSession:
                         "upstream_timings": merged_upstream,
                     },
                     on_stream_chunk=on_stream_chunk,
+                    cancel_event=cancel_event,
                 )
                 reply_text = str(exec_res.get("content") or "").strip()
                 tool_calls = list(exec_res.get("tool_calls") or [])
@@ -363,6 +366,27 @@ class ConversationalSession:
                 turn_id = int(exec_res.get("turn_id", 0))
                 now_epoch = float(exec_res.get("created_at_epoch", now_epoch))
                 pipeline_timings = exec_res.get("pipeline_timings")
+            except StreamAbortedByClientError:
+                return {
+                    "turn_id": 0,
+                    "created_at_epoch": now_epoch,
+                    "channel": channel.upper(),
+                    "reply": "",
+                    "aborted_by_barge_in": True,
+                    "frame_id": frame.get("frame_id"),
+                    "recalled_count": len(self.last_recalled_node_ids),
+                    "trained_realtime": trained_realtime,
+                    "superseded_node_id": superseded_id,
+                    "correction_node_id": new_correction_id,
+                    "secret_redacted": secret_redacted,
+                    "executive_offline": False,
+                    "tool_calls": [],
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "elapsed_ms": round(max(1.0, (_time.monotonic() - turn_t0) * 1000.0), 1),
+                    "tokens_per_sec": 0.0,
+                    "pipeline_timings": None,
+                }
             except Exception as exc:
                 executive_offline = True
                 recalls = frame.get("causal_recalls", [])

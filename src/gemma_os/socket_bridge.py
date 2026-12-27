@@ -11,6 +11,7 @@ import dataclasses
 import errno
 import json
 import os
+import select
 import socket
 import socketserver
 import threading
@@ -19,7 +20,8 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional
 
 from .config import GemmaOSConfig
-from .coordinator import CooperativeCoordinator, SingleBusGpuArbiter
+from .coordinator import CooperativeCoordinator, SingleBusGpuArbiter, StreamAbortedByClientError
+from .flight_recorder import analyze_recent_telemetry
 from .frontier_subagent import ExecFn, FrontierSubagentRunner
 from .gates import StorageBoundaryGate, SubagentWorkOrder, WriteLease
 from .lora_hotswap import T3LoraHotSwapManager
@@ -65,6 +67,7 @@ class GemmaOSService:
         self._lock = threading.RLock()
 
     def close(self) -> None:
+        self.coordinator.shutdown()
         if self._owns_graph:
             self.graph.close()
 
@@ -74,6 +77,7 @@ class GemmaOSService:
         params: Optional[Dict[str, Any]] = None,
         *,
         on_stream_chunk: Optional[Callable[[str], None]] = None,
+        should_abort: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         p = params or {}
         if method == "orchestrator_diagnostics":
@@ -91,6 +95,11 @@ class GemmaOSService:
                     diag[key_name] = None
             diag["steward_online"] = _probe_http_health(self.cfg.steward_host, self.cfg.steward_port)
             diag["executive_online"] = _probe_http_health(self.cfg.executive_host, self.cfg.executive_port)
+            diag["flight_recorder"] = analyze_recent_telemetry(
+                self.cfg,
+                window_seconds=float(p.get("window_seconds", 600.0)),
+                tail_events=int(p.get("tail_events", 35)),
+            )
             return diag
 
         if method == "status":
@@ -268,6 +277,7 @@ class GemmaOSService:
                 temperature=float(p.get("temperature", 0.2)),
                 upstream_timings=p.get("upstream_timings") if isinstance(p.get("upstream_timings"), dict) else None,
                 on_text_chunk=on_stream_chunk,
+                should_abort=should_abort,
             )
 
         if method in (
@@ -278,6 +288,9 @@ class GemmaOSService:
             "git_inspect",
             "net_fetch",
             "web_search",
+            "herdr_status",
+            "herdr_read",
+            "herdr_prompt",
             "project_list",
             "task_list",
             "task_create",
@@ -288,6 +301,7 @@ class GemmaOSService:
             "rule_add",
             "loop_close",
             "memory_store",
+            "consolidate_day",
             "speak_aloud",
             "mcp_list",
             "mcp_call",
@@ -508,6 +522,26 @@ class UnixSocketDaemon:
                     return
                 req_id = None
                 w_lock = threading.Lock()
+                client_gone = threading.Event()
+                conn_sock = self.connection
+
+                def _check_client_aborted() -> bool:
+                    if client_gone.is_set():
+                        return True
+                    try:
+                        readable, _, _ = select.select([conn_sock], [], [], 0.0)
+                        if readable:
+                            peek = conn_sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                            if peek == b"":
+                                client_gone.set()
+                                return True
+                    except (BlockingIOError, InterruptedError):
+                        return False
+                    except OSError:
+                        client_gone.set()
+                        return True
+                    return False
+
                 try:
                     req = json.loads(raw_line.decode("utf-8"))
                     req_id = req.get("id")
@@ -516,18 +550,22 @@ class UnixSocketDaemon:
                     def _emit_stream_chunk(chunk_text: str) -> None:
                         if not chunk_text:
                             return
+                        if client_gone.is_set():
+                            raise StreamAbortedByClientError("Client disconnected")
                         evt = {"id": req_id, "stream_chunk": chunk_text}
                         with w_lock:
                             try:
                                 self.wfile.write((json.dumps(evt) + "\n").encode("utf-8"))
                                 self.wfile.flush()
-                            except (BrokenPipeError, ConnectionResetError, OSError):
-                                pass
+                            except (BrokenPipeError, ConnectionResetError, OSError) as err:
+                                client_gone.set()
+                                raise StreamAbortedByClientError("Client closed stream") from err
 
                     result = svc.handle(
                         str(req["method"]),
                         req.get("params") or {},
                         on_stream_chunk=_emit_stream_chunk if want_stream else None,
+                        should_abort=_check_client_aborted if want_stream else None,
                     )
                     resp = {"id": req_id, "ok": True, "result": result}
                 except Exception as exc:
@@ -536,12 +574,13 @@ class UnixSocketDaemon:
                         "ok": False,
                         "error": {"type": type(exc).__name__, "message": str(exc)},
                     }
-                with w_lock:
-                    try:
-                        self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
-                        self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        pass
+                if not client_gone.is_set():
+                    with w_lock:
+                        try:
+                            self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            pass
 
         with _short_unix_socket_addr(self.socket_path) as bind_addr:
             self._server = _ThreadedUnixStreamServer(bind_addr, Handler)
@@ -612,14 +651,33 @@ class BridgeClient:
         params: Optional[Dict[str, Any]] = None,
         *,
         on_stream_chunk: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         req_id = f"rpc_{uuid.uuid4().hex[:8]}"
         if os.path.exists(self.cfg.socket_path):
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            cancel_done = threading.Event()
             try:
                 sock.settimeout(self.cfg.socket_request_timeout_seconds)
                 with _short_unix_socket_addr(self.cfg.socket_path) as conn_addr:
                     sock.connect(conn_addr)
+                if cancel_event is not None:
+                    def _watch_cancel() -> None:
+                        while not cancel_done.is_set():
+                            if cancel_event.is_set():
+                                try:
+                                    sock.shutdown(socket.SHUT_RDWR)
+                                except OSError:
+                                    pass
+                                try:
+                                    sock.close()
+                                except OSError:
+                                    pass
+                                return
+                            cancel_done.wait(timeout=0.03)
+
+                    threading.Thread(target=_watch_cancel, daemon=True).start()
+
                 req_obj: Dict[str, Any] = {"id": req_id, "method": method, "params": params or {}}
                 if on_stream_chunk is not None:
                     req_obj["stream"] = True
@@ -627,12 +685,14 @@ class BridgeClient:
                 with sock.makefile("rb") as rfile:
                     final_resp: Optional[Dict[str, Any]] = None
                     for raw_line in rfile:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise StreamAbortedByClientError("Cancelled by operator barge-in")
                         line = raw_line.decode("utf-8", errors="replace").strip()
                         if not line:
                             continue
                         pkt = json.loads(line)
                         if "stream_chunk" in pkt:
-                            if on_stream_chunk is not None:
+                            if on_stream_chunk is not None and (cancel_event is None or not cancel_event.is_set()):
                                 try:
                                     on_stream_chunk(str(pkt["stream_chunk"]))
                                 except Exception:
@@ -640,6 +700,8 @@ class BridgeClient:
                             continue
                         final_resp = pkt
                         break
+                if cancel_event is not None and cancel_event.is_set():
+                    raise StreamAbortedByClientError("Cancelled by operator barge-in")
                 if final_resp is None:
                     raise socket.error("Empty response from GemmaOS UNIX socket")
                 if not final_resp.get("ok"):
@@ -648,18 +710,33 @@ class BridgeClient:
                 result = dict(final_resp["result"])
                 result["_transport"] = "unix_socket"
                 return result
-            except socket.error:
+            except (socket.error, OSError):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise StreamAbortedByClientError("Cancelled by operator barge-in")
                 if not self.allow_direct_fallback:
                     raise
             finally:
-                sock.close()
+                cancel_done.set()
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise StreamAbortedByClientError("Cancelled by operator barge-in")
         if not self.allow_direct_fallback:
             raise FileNotFoundError(f"UNIX socket not listening at {self.cfg.socket_path}")
 
         svc = GemmaOSService(self.cfg, subagent_exec_fn=self.subagent_exec_fn)
         try:
-            res = dict(svc.handle(method, params, on_stream_chunk=on_stream_chunk))
+            res = dict(
+                svc.handle(
+                    method,
+                    params,
+                    on_stream_chunk=on_stream_chunk,
+                    should_abort=(cancel_event.is_set if cancel_event is not None else None),
+                )
+            )
             res["_transport"] = "direct_sqlite_wal"
             return res
         finally:

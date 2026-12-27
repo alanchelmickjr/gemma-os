@@ -17,22 +17,25 @@ import os
 import queue
 import re
 
-# Prevent OpenBLAS / MKL / NumExpr multi-thread spinlocks on 30ms streaming matrix ops
+# Prevent OpenBLAS / MKL / NumExpr / OpenMP nested thread oversubscription on Carmel L2 clusters
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
-os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+import collections
 import select
 import signal
 import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .chat_session import ConversationalSession
 from .config import GemmaOSConfig
 from .coordinator import append_pipeline_tts_stage
+from .flight_recorder import ProcessFlightRecorder
 from .gates import StorageBoundaryGate
 from .vault import scrub_potential_secrets
 from .wakeword import (
@@ -609,9 +612,30 @@ _ESPEAK_TO_KOKORO_IPA = (
 )
 
 
+_ESPEAK_IPA_CACHE: "collections.OrderedDict[Tuple[str, str], List[List[int]]]" = collections.OrderedDict()
+_ESPEAK_CACHE_LOCK = threading.Lock()
+_ESPEAK_CACHE_MAX = 512
+
+
+def _reset_current_thread_nice_to_normal() -> None:
+    """Ensures background TTS synthesis/playback threads run at NI=0 instead of inheriting Ears NI=-14."""
+    try:
+        cur = os.nice(0)
+        if cur < 0:
+            os.nice(-cur)
+    except OSError:
+        pass
+
+
 def espeak_to_kokoro_codepoints(text: str, voice_name: str) -> Optional[List[List[int]]]:
-    """Converts text to Kokoro Misaki IPA codepoints via espeak-ng (zero OOV word skips)."""
+    """Converts text to Kokoro Misaki IPA codepoints via espeak-ng (cached, zero OOV word skips)."""
     lang_flag = "en-gb" if voice_name.startswith("b") else "en-us"
+    cache_key = (lang_flag, text)
+    with _ESPEAK_CACHE_LOCK:
+        hit = _ESPEAK_IPA_CACHE.get(cache_key)
+        if hit is not None:
+            _ESPEAK_IPA_CACHE.move_to_end(cache_key)
+            return hit
     try:
         raw_ipa = subprocess.check_output(
             ["espeak-ng", "-v", lang_flag, "-q", "--ipa", text],
@@ -625,17 +649,28 @@ def espeak_to_kokoro_codepoints(text: str, voice_name: str) -> Optional[List[Lis
     ipa = " ".join(raw_ipa.splitlines())
     for src, dst in _ESPEAK_TO_KOKORO_IPA:
         ipa = ipa.replace(src, dst)
-    return [[ord(ch) for ch in ipa]]
+    codepoints = [[ord(ch) for ch in ipa]]
+    with _ESPEAK_CACHE_LOCK:
+        _ESPEAK_IPA_CACHE[cache_key] = codepoints
+        if len(_ESPEAK_IPA_CACHE) > _ESPEAK_CACHE_MAX:
+            _ESPEAK_IPA_CACHE.popitem(last=False)
+    return codepoints
 
 
 class InterruptibleKokoroMouth:
     """Streams Kokoro-82M TTS at 48 kHz to PowerConf with <50 ms barge-in cutoff."""
 
-    def __init__(self, cfg: GemmaOSConfig, pa_sink: str) -> None:
+    def __init__(
+        self,
+        cfg: GemmaOSConfig,
+        pa_sink: str,
+        recorder: Optional[ProcessFlightRecorder] = None,
+    ) -> None:
         import sherpa_onnx
 
         self.cfg = cfg
         self.pa_sink = pa_sink
+        self.recorder = recorder or ProcessFlightRecorder(cfg, proc_name="voice_daemon")
         kdir = cfg.kokoro_model_dir
         model_path = os.path.join(kdir, "model.onnx")
         if not os.path.isfile(model_path):
@@ -671,6 +706,7 @@ class InterruptibleKokoroMouth:
             self.tts_cores_spec = cfg.voice_tts_cpu_cores
 
         self._sherpa = sherpa_onnx
+        _reset_current_thread_nice_to_normal()
         self.tts = sherpa_onnx.OfflineTts(tts_cfg)
         self.voice_sid = _KOKORO_VOICES.get(cfg.tts_voice_name, _KOKORO_VOICES["af_heart"])
 
@@ -683,6 +719,18 @@ class InterruptibleKokoroMouth:
         self._live_queue: Optional["queue.Queue[Optional[str]]"] = None
         self._live_stream_id = 0
         self._pcm_cache: Dict[str, bytes] = {}
+        # Persistent NI=0 synthesis pool pinned strictly to VOICE_TTS_CPU_CORES (4,5,6,7)
+        # so Kokoro NEVER inherits Ears NI=-14 or preempts llama-server on Cores 0-3!
+        self._synth_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kokoro-synth")
+        self._synth_pool.submit(self._pin_tts_thread_normal_priority).result(timeout=3.0)
+
+    def _pin_tts_thread_normal_priority(self) -> None:
+        _reset_current_thread_nice_to_normal()
+        if self.cfg.cpu_pinning_enabled:
+            apply_thread_or_process_affinity(
+                self.tts_cores_spec,
+                pid_or_tid=threading.get_native_id(),
+            )
 
     def is_speaking(self) -> bool:
         return self._speaking.is_set()
@@ -720,28 +768,32 @@ class InterruptibleKokoroMouth:
             audio = self.tts.generate(sentence, gen_cfg)
         return np.array(audio.samples, dtype=np.float32), int(audio.sample_rate)
 
-    def _synthesize_48k_pcm(self, sentence: str) -> bytes:
-        if self.cfg.cpu_pinning_enabled:
-            apply_thread_or_process_affinity(
-                self.tts_cores_spec,
-                pid_or_tid=threading.get_native_id(),
-            )
+    def _synthesize_48k_pcm(self, sentence: str, *, turn_id: int = 0) -> bytes:
+        self._pin_tts_thread_normal_priority()
         cached = self._pcm_cache.get(sentence)
         if cached is not None:
             return cached
         import numpy as np
         from scipy.signal import resample_poly
 
-        up_factor = self.cfg.audio_sample_rate_hz // self.cfg.kokoro_sample_rate_hz
-        samples, _ = self.synthesize_sentence(sentence)
-        if samples.size == 0:
-            return b""
-        samples_48k = (
-            resample_poly(samples, up_factor, 1).astype(np.float32)
-            if up_factor > 1
-            else samples
-        )
-        return (np.clip(samples_48k, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+        with self.recorder.span(
+            "VOICE.KOKORO",
+            "kokoro_clause_synth",
+            turn_id=turn_id,
+            meta={"chars": len(sentence)},
+        ) as sp_meta:
+            up_factor = self.cfg.audio_sample_rate_hz // self.cfg.kokoro_sample_rate_hz
+            samples, _ = self.synthesize_sentence(sentence)
+            if samples.size == 0:
+                sp_meta["audio_ms"] = 0.0
+                return b""
+            sp_meta["audio_ms"] = round((float(samples.size) / max(1, self.cfg.kokoro_sample_rate_hz)) * 1000.0, 1)
+            samples_48k = (
+                resample_poly(samples, up_factor, 1).astype(np.float32)
+                if up_factor > 1
+                else samples
+            )
+            return (np.clip(samples_48k, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
 
     def warm_phrase_cache(self, phrases: List[str]) -> None:
         """Pre-synthesizes short wake/standby phrases in RAM for <15 ms instant response."""
@@ -785,68 +837,62 @@ class InterruptibleKokoroMouth:
         on_first_audio: Optional[Callable[[float], None]] = None,
         t_req_mono: Optional[float] = None,
     ) -> None:
-        from concurrent.futures import Future, ThreadPoolExecutor
-
-        if self.cfg.cpu_pinning_enabled:
-            apply_thread_or_process_affinity(
-                self.tts_cores_spec,
-                pid_or_tid=threading.get_native_id(),
-            )
+        self._pin_tts_thread_normal_priority()
 
         t0_tts = t_req_mono if t_req_mono is not None else time.monotonic()
         reported_first = False
 
         try:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                next_future: Optional[Future] = pool.submit(self._synthesize_48k_pcm, sentences[0])
-                for idx in range(len(sentences)):
-                    if self._barge_in.is_set() or next_future is None:
+            next_future: Optional[Future] = self._synth_pool.submit(self._synthesize_48k_pcm, sentences[0])
+            for idx in range(len(sentences)):
+                if self._barge_in.is_set() or next_future is None:
+                    break
+                pcm_s16 = next_future.result()
+                next_future = (
+                    self._synth_pool.submit(self._synthesize_48k_pcm, sentences[idx + 1])
+                    if (idx + 1 < len(sentences) and not self._barge_in.is_set())
+                    else None
+                )
+                if self._barge_in.is_set() or not pcm_s16:
+                    continue
+
+                with self._lock:
+                    if self._barge_in.is_set():
                         break
-                    pcm_s16 = next_future.result()
-                    next_future = (
-                        pool.submit(self._synthesize_48k_pcm, sentences[idx + 1])
-                        if (idx + 1 < len(sentences) and not self._barge_in.is_set())
-                        else None
+                    proc = subprocess.Popen(
+                        [
+                            "paplay",
+                            "--raw",
+                            f"--device={self.pa_sink}",
+                            f"--rate={self.cfg.audio_sample_rate_hz}",
+                            "--channels=1",
+                            "--format=s16le",
+                        ],
+                        stdin=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
                     )
-                    if self._barge_in.is_set() or not pcm_s16:
-                        continue
+                    self._active_paplay = proc
 
-                    with self._lock:
-                        if self._barge_in.is_set():
-                            break
-                        proc = subprocess.Popen(
-                            [
-                                "paplay",
-                                "--raw",
-                                f"--device={self.pa_sink}",
-                                f"--rate={self.cfg.audio_sample_rate_hz}",
-                                "--channels=1",
-                                "--format=s16le",
-                            ],
-                            stdin=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL,
-                        )
-                        self._active_paplay = proc
+                if not reported_first:
+                    reported_first = True
+                    first_ms = round(max(0.5, (time.monotonic() - t0_tts) * 1000.0), 1)
+                    if on_first_audio is not None:
+                        try:
+                            on_first_audio(first_ms)
+                        except Exception:
+                            pass
 
-                    if not reported_first:
-                        reported_first = True
-                        first_ms = round(max(0.5, (time.monotonic() - t0_tts) * 1000.0), 1)
-                        if on_first_audio is not None:
-                            try:
-                                on_first_audio(first_ms)
-                            except Exception:
-                                pass
-
-                    try:
+                try:
+                    with self.recorder.span("VOICE.KOKORO", "paplay_clause_out", meta={"clause_idx": idx}):
                         if proc.stdin is not None:
                             proc.stdin.write(pcm_s16)
                             proc.stdin.close()
                         proc.wait()
-                    except BrokenPipeError:
-                        pass
-                    finally:
-                        with self._lock:
-                            self._active_paplay = None
+                except BrokenPipeError:
+                    pass
+                finally:
+                    with self._lock:
+                        self._active_paplay = None
         finally:
             was_interrupted = self._barge_in.is_set()
             self._speaking.clear()
@@ -910,90 +956,85 @@ class InterruptibleKokoroMouth:
         on_first_audio: Optional[Callable[[float], None]],
         t0_tts: float,
     ) -> None:
-        from concurrent.futures import Future, ThreadPoolExecutor
-
-        if self.cfg.cpu_pinning_enabled:
-            apply_thread_or_process_affinity(
-                self.tts_cores_spec,
-                pid_or_tid=threading.get_native_id(),
-            )
+        self._pin_tts_thread_normal_priority()
 
         reported_first = False
+        clause_idx = 0
         try:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                pending_future: Optional[Future] = None
-                while not self._barge_in.is_set():
-                    if pending_future is None:
-                        try:
-                            clause = q.get(timeout=45.0)
-                        except queue.Empty:
-                            break
-                        if clause is None or self._barge_in.is_set():
-                            break
-                        pending_future = pool.submit(self._synthesize_48k_pcm, clause)
-
-                    pcm_s16 = pending_future.result()
-                    pending_future = None
-
-                    # Opportunistically start prefetch-synthesizing the next already-arrived clause!
-                    if not self._barge_in.is_set():
-                        try:
-                            nxt = q.get_nowait()
-                            if nxt is None:
-                                # Sentinel seen: play current pcm_s16 then exit loop
-                                q_done = True
-                            else:
-                                q_done = False
-                                pending_future = pool.submit(self._synthesize_48k_pcm, nxt)
-                        except queue.Empty:
-                            q_done = False
-                    else:
-                        q_done = True
-
-                    if self._barge_in.is_set() or not pcm_s16:
-                        if q_done:
-                            break
-                        continue
-
-                    with self._lock:
-                        if self._barge_in.is_set():
-                            break
-                        proc = subprocess.Popen(
-                            [
-                                "paplay",
-                                "--raw",
-                                f"--device={self.pa_sink}",
-                                f"--rate={self.cfg.audio_sample_rate_hz}",
-                                "--channels=1",
-                                "--format=s16le",
-                            ],
-                            stdin=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL,
-                        )
-                        self._active_paplay = proc
-
-                    if not reported_first:
-                        reported_first = True
-                        first_ms = round(max(0.5, (time.monotonic() - t0_tts) * 1000.0), 1)
-                        if on_first_audio is not None:
-                            try:
-                                on_first_audio(first_ms)
-                            except Exception:
-                                pass
-
+            pending_future: Optional[Future] = None
+            while not self._barge_in.is_set():
+                if pending_future is None:
                     try:
+                        clause = q.get(timeout=45.0)
+                    except queue.Empty:
+                        break
+                    if clause is None or self._barge_in.is_set():
+                        break
+                    pending_future = self._synth_pool.submit(self._synthesize_48k_pcm, clause)
+
+                pcm_s16 = pending_future.result()
+                pending_future = None
+
+                # Opportunistically start prefetch-synthesizing the next already-arrived clause!
+                if not self._barge_in.is_set():
+                    try:
+                        nxt = q.get_nowait()
+                        if nxt is None:
+                            q_done = True
+                        else:
+                            q_done = False
+                            pending_future = self._synth_pool.submit(self._synthesize_48k_pcm, nxt)
+                    except queue.Empty:
+                        q_done = False
+                else:
+                    q_done = True
+
+                if self._barge_in.is_set() or not pcm_s16:
+                    if q_done:
+                        break
+                    continue
+
+                with self._lock:
+                    if self._barge_in.is_set():
+                        break
+                    proc = subprocess.Popen(
+                        [
+                            "paplay",
+                            "--raw",
+                            f"--device={self.pa_sink}",
+                            f"--rate={self.cfg.audio_sample_rate_hz}",
+                            "--channels=1",
+                            "--format=s16le",
+                        ],
+                        stdin=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    self._active_paplay = proc
+
+                if not reported_first:
+                    reported_first = True
+                    first_ms = round(max(0.5, (time.monotonic() - t0_tts) * 1000.0), 1)
+                    if on_first_audio is not None:
+                        try:
+                            on_first_audio(first_ms)
+                        except Exception:
+                            pass
+
+                try:
+                    with self.recorder.span("VOICE.KOKORO", "paplay_clause_out", meta={"clause_idx": clause_idx}):
                         if proc.stdin is not None:
                             proc.stdin.write(pcm_s16)
                             proc.stdin.close()
                         proc.wait()
-                    except BrokenPipeError:
-                        pass
-                    finally:
-                        with self._lock:
-                            self._active_paplay = None
+                    clause_idx += 1
+                except BrokenPipeError:
+                    pass
+                finally:
+                    with self._lock:
+                        self._active_paplay = None
 
-                    if q_done:
-                        break
+                if q_done:
+                    break
         finally:
             was_interrupted = self._barge_in.is_set()
             with self._lock:
@@ -1083,14 +1124,29 @@ def _build_offline_recognizer(cfg: GemmaOSConfig) -> Tuple[Any, str]:
 class AlwaysOpenPowerConfEars:
     """Direct 16 kHz parec capture + 450 ms pre-roll ring + microWakeWord/KWS + Moonshine/Parakeet ASR."""
 
-    def __init__(self, cfg: GemmaOSConfig, pa_source: str) -> None:
+    def __init__(
+        self,
+        cfg: GemmaOSConfig,
+        pa_source: str,
+        recorder: Optional[ProcessFlightRecorder] = None,
+    ) -> None:
         import numpy as np
         import sherpa_onnx
 
         self.cfg = cfg
         self.pa_source = pa_source
+        self.recorder = recorder or ProcessFlightRecorder(cfg, proc_name="voice_daemon")
         if not os.path.isfile(cfg.silero_vad_model_path):
             raise FileNotFoundError(f"Silero VAD ONNX not found at {cfg.silero_vad_model_path}")
+
+        # 1. Bind STT C++ threadpool across all non-safety cores (strictly excluding safety cores 0,1)
+        self.stt_precedence_cores = compute_non_safety_stt_cores(cfg)
+        self.stt_cores_spec = ",".join(str(c) for c in self.stt_precedence_cores)
+        if cfg.cpu_pinning_enabled and self.stt_precedence_cores:
+            apply_thread_or_process_affinity(
+                self.stt_cores_spec,
+                pid_or_tid=threading.get_native_id(),
+            )
 
         try:
             cur_nice = os.nice(0)
@@ -1099,14 +1155,6 @@ class AlwaysOpenPowerConfEars:
                 os.nice(target_nice - cur_nice)
         except OSError:
             pass
-
-        # 1. Bind STT C++ threadpool across all non-safety cores (strictly excluding safety cores 0,1)
-        self.stt_precedence_cores = compute_non_safety_stt_cores(cfg)
-        if cfg.cpu_pinning_enabled and self.stt_precedence_cores:
-            apply_thread_or_process_affinity(
-                ",".join(str(c) for c in self.stt_precedence_cores),
-                pid_or_tid=0,
-            )
 
         self.recognizer, self.active_asr_backend = _build_offline_recognizer(cfg)
 
@@ -1336,15 +1384,45 @@ class AlwaysOpenPowerConfEars:
                 on_speech_onset()
 
             t_stt0 = time.monotonic()
+            stt_ep0 = time.time()
             samples_16k = self._prepend_preroll(seg_start, seg_raw)
             if self.cfg.audio_wavelet_denoise_enabled:
                 from .wavelets import wavelet_denoise_speech_16k
 
                 samples_16k = wavelet_denoise_speech_16k(samples_16k)
-            stream = self.recognizer.create_stream()
-            stream.accept_waveform(self.cfg.asr_sample_rate_hz, samples_16k)
-            self.recognizer.decode_stream(stream)
+            # Temporarily widen caller thread across all 6 non-safety STT cores during decode_stream
+            if self.cfg.cpu_pinning_enabled and self.stt_cores_spec:
+                apply_thread_or_process_affinity(
+                    self.stt_cores_spec,
+                    pid_or_tid=threading.get_native_id(),
+                )
+            try:
+                stream = self.recognizer.create_stream()
+                stream.accept_waveform(self.cfg.asr_sample_rate_hz, samples_16k)
+                self.recognizer.decode_stream(stream)
+            finally:
+                if self.cfg.cpu_pinning_enabled and self.wakeword_cores_spec:
+                    apply_thread_or_process_affinity(
+                        self.wakeword_cores_spec,
+                        pid_or_tid=threading.get_native_id(),
+                    )
             stt_decode_ms = round((time.monotonic() - t_stt0) * 1000.0, 1)
+            stt_ep1 = time.time()
+            rtf = round(stt_decode_ms / max(1.0, speech_audio_ms), 3)
+            self.recorder.emit(
+                "VOICE.EARS",
+                "stt_decode",
+                start_epoch=stt_ep0,
+                end_epoch=stt_ep1,
+                duration_ms=stt_decode_ms,
+                meta={
+                    "speech_audio_ms": speech_audio_ms,
+                    "vad_endpoint_ms": vad_endpoint_ms,
+                    "wakeword_ms": max(0.2, wake_verify_ms),
+                    "rtf": rtf,
+                    "backend": self.active_asr_backend,
+                },
+            )
             self.last_capture_timings = {
                 "speech_audio_ms": speech_audio_ms,
                 "vad_endpoint_ms": vad_endpoint_ms,
@@ -1623,7 +1701,7 @@ class VoiceDaemonManager:
         env["OPENBLAS_NUM_THREADS"] = "1"
         env["MKL_NUM_THREADS"] = "1"
         env["NUMEXPR_NUM_THREADS"] = "1"
-        env["OMP_NUM_THREADS"] = "2"
+        env["OMP_NUM_THREADS"] = "1"
 
         with open(self.log_file, "a", encoding="utf-8") as lf:
             proc = subprocess.Popen(
@@ -1946,7 +2024,7 @@ def run_full_duplex_voice_loop(
             env["OPENBLAS_NUM_THREADS"] = "1"
             env["MKL_NUM_THREADS"] = "1"
             env["NUMEXPR_NUM_THREADS"] = "1"
-            env["OMP_NUM_THREADS"] = "2"
+            env["OMP_NUM_THREADS"] = "1"
             args = [cfg.trainer_python_bin, "-B", "-m", "gemma_os.cli", "voice"]
             if probe_only:
                 args.append("--probe")
@@ -1956,10 +2034,12 @@ def run_full_duplex_voice_loop(
         raise
 
     pa_source, pa_sink = ensure_powerconf_pulseaudio_endpoints(cfg)
-    # Initialize Kokoro TTS first on VOICE_TTS_CPU_CORES (6,7), then Ears with STT precedence on non-safety cores (2..7)
-    # and streaming wakeword pinned to VOICE_ASR_CPU_CORES (4,5) at NI=-14!
-    mouth = InterruptibleKokoroMouth(cfg, pa_sink=pa_sink)
-    ears = AlwaysOpenPowerConfEars(cfg, pa_source=pa_source)
+    recorder = ProcessFlightRecorder(cfg, proc_name="voice_daemon")
+    # 1. Initialize Kokoro TTS FIRST at NI=0 on dedicated Carmel clusters (VOICE_TTS_CPU_CORES=4,5,6,7)
+    #    so its persistent worker & ONNX threads never inherit Ears NI=-14 or preempt llama-server (0-3)!
+    # 2. Initialize AlwaysOpenPowerConfEars SECOND, lowering only the 16kHz Ears/STT thread + parec to NI=-14.
+    mouth = InterruptibleKokoroMouth(cfg, pa_sink=pa_sink, recorder=recorder)
+    ears = AlwaysOpenPowerConfEars(cfg, pa_source=pa_source, recorder=recorder)
     leds = PowerConfLedController(cfg)
 
     if probe_only:
@@ -1986,10 +2066,16 @@ def run_full_duplex_voice_loop(
         signal.signal(signal.SIGTERM, _on_sigterm)
         signal.signal(signal.SIGINT, _on_sigterm)
 
+    state_lock = threading.RLock()
     state_path = os.path.join(cfg.data_dir, "voice_state.json")
     control_path = os.path.join(cfg.data_dir, "voice_control.json")
     recent_turns: List[Dict[str, Any]] = []
     turn_seq = 0
+    utterance_gen = 0
+    thinking_gen = 0
+    active_turn_cancel: Optional[threading.Event] = None
+    active_turn_worker: Optional[threading.Thread] = None
+
     init_ctrl = _read_json_if_exists(control_path) if managed else {}
     is_muted = bool(init_ctrl.get("muted", False))
     wakeword_enabled = bool(init_ctrl.get("wakeword_enabled", cfg.voice_wakeword_enabled))
@@ -2003,32 +2089,86 @@ def run_full_duplex_voice_loop(
     last_ctrl_mtime = os.stat(control_path).st_mtime_ns if (managed and os.path.isfile(control_path)) else -1
 
     def _ready_phase() -> str:
-        if is_muted:
-            return "MUTED"
-        if not wakeword_enabled or time.monotonic() < engaged_until_mono:
-            return "LISTENING"
-        return "WAKE_STANDBY"
+        with state_lock:
+            if is_muted:
+                return "MUTED"
+            if thinking_gen != 0 and not mouth.is_speaking():
+                return "THINKING"
+            if not wakeword_enabled or time.monotonic() < engaged_until_mono:
+                return "LISTENING"
+            return "WAKE_STANDBY"
 
     def _publish_state(phase: str) -> None:
         if not managed:
             return
-        _atomic_write_json(
-            state_path,
-            {
+        with state_lock:
+            payload = {
                 "pid": os.getpid(),
                 "phase": phase,
                 "muted": is_muted,
                 "wakeword_enabled": wakeword_enabled,
                 "wakeword_phrase": cfg.voice_wakeword_phrase,
                 "turn_seq": turn_seq,
-                "recent_turns": recent_turns[-20:],
+                "recent_turns": list(recent_turns[-20:]),
                 "updated_at_epoch": time.time(),
-            },
-        )
+            }
+        _atomic_write_json(state_path, payload)
+
+    def _abort_inflight_turn_and_tts(reason: str) -> Tuple[bool, bool]:
+        """Atomically cancels any in-flight 26B RPC stream and cuts active Kokoro audio (<50ms)."""
+        nonlocal utterance_gen, thinking_gen, active_turn_cancel
+        with state_lock:
+            utterance_gen += 1
+            was_thinking = thinking_gen != 0
+            thinking_gen = 0
+            ev = active_turn_cancel
+            active_turn_cancel = None
+        if ev is not None:
+            ev.set()
+        stopped_tts = mouth.barge_in()
+        if was_thinking or stopped_tts:
+            recorder.emit(
+                "VOICE.DUPLEX",
+                "barge_in_triggered",
+                meta={"reason": reason, "aborted_llm": was_thinking, "stopped_tts": stopped_tts},
+            )
+        return was_thinking, stopped_tts
+
+    def _make_speech_complete_cb(expected_gen: int) -> Callable[[bool], None]:
+        def _cb(interrupted: bool) -> None:
+            nonlocal engaged_until_mono, closing_to_standby
+            with state_lock:
+                if expected_gen != utterance_gen:
+                    recorder.emit(
+                        "VOICE.DUPLEX",
+                        "stale_callback_guarded",
+                        meta={"expected_gen": expected_gen, "current_gen": utterance_gen},
+                    )
+                    return
+                if closing_to_standby:
+                    closing_to_standby = False
+                    engaged_until_mono = 0.0
+                elif should_extend_wake_window_after_tts(
+                    interrupted=interrupted,
+                    closing_to_standby=False,
+                    wakeword_enabled=wakeword_enabled,
+                    reengage_after_tts=reengage_after_tts,
+                ):
+                    engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds
+                muted_now = is_muted
+            if muted_now:
+                leds.set_state("MUTED")
+                _publish_state("MUTED")
+            elif leds.transition_if("SPEAKING", "LISTENING"):
+                _publish_state(_ready_phase())
+            elif not mouth.is_speaking():
+                _publish_state(_ready_phase())
+
+        return _cb
 
     def _sync_control() -> None:
         nonlocal is_muted, wakeword_enabled, engaged_until_mono, closing_to_standby, reengage_after_tts
-        nonlocal seen_shush_seq, seen_sleep_seq, seen_speak_seq, last_ctrl_mtime
+        nonlocal seen_shush_seq, seen_sleep_seq, seen_speak_seq, last_ctrl_mtime, utterance_gen
         if not managed or not os.path.isfile(control_path):
             return
         try:
@@ -2048,40 +2188,45 @@ def run_full_duplex_voice_loop(
         if want_sleep > seen_sleep_seq:
             seen_sleep_seq = want_sleep
             seen_shush_seq = max(seen_shush_seq, want_shush)
-            wakeword_enabled = True
-            engaged_until_mono = 0.0
-            closing_to_standby = False
-            reengage_after_tts = False
-            stopped_tts = mouth.barge_in()
+            with state_lock:
+                wakeword_enabled = True
+                engaged_until_mono = 0.0
+                closing_to_standby = False
+                reengage_after_tts = False
+            was_llm, stopped_tts = _abort_inflight_turn_and_tts("operator_sleep")
             leds.set_state("MUTED" if want_mute else "LISTENING")
             _publish_state("MUTED" if want_mute else "WAKE_STANDBY")
             _voice_log(
                 "Operator STOP/SLEEP -> "
-                + ("stopped active playback and " if stopped_tts else "")
+                + ("stopped active generation/playback and " if (was_llm or stopped_tts) else "")
                 + f"standing by for '{cfg.voice_wakeword_phrase}'"
             )
 
         if want_wake != wakeword_enabled:
-            wakeword_enabled = want_wake
+            with state_lock:
+                wakeword_enabled = want_wake
+                if wakeword_enabled:
+                    engaged_until_mono = 0.0
             if not wakeword_enabled:
                 _voice_log("Wakeword gate DISABLED -> open-mic continuous listening active")
             else:
-                engaged_until_mono = 0.0
                 _voice_log(f"Wakeword gate ENABLED -> waiting for '{cfg.voice_wakeword_phrase}'")
             if not mouth.is_speaking():
                 _publish_state(_ready_phase())
 
         if want_shush > seen_shush_seq:
             seen_shush_seq = want_shush
-            if mouth.barge_in():
-                _voice_log("Playback interrupted by operator SHUSH/MUTE control")
+            was_llm, stopped_tts = _abort_inflight_turn_and_tts("operator_shush")
+            if was_llm or stopped_tts:
+                _voice_log("Generation/playback interrupted by operator SHUSH/MUTE control")
             leds.set_state("MUTED" if want_mute else "LISTENING")
             _publish_state("MUTED" if want_mute else _ready_phase())
 
         if want_mute != is_muted:
-            is_muted = want_mute
+            with state_lock:
+                is_muted = want_mute
             if is_muted:
-                mouth.barge_in()
+                _abort_inflight_turn_and_tts("operator_mute")
                 leds.set_state("MUTED")
                 leds.drain_input_reports()
                 sync_powerconf_capture_hardware_mute(cfg, pa_source, muted=True)
@@ -2098,8 +2243,11 @@ def run_full_duplex_voice_loop(
             spoken_payload = str(ctrl.get("speak_text") or "").strip()
             spoken_tid = int(ctrl.get("speak_turn_id") or 0)
             if spoken_payload and not is_muted:
-                # Preserve WAKE_STANDBY after verbalizing a text-chat reply so room mics stay asleep
-                reengage_after_tts = (not wakeword_enabled) or (time.monotonic() < engaged_until_mono)
+                _abort_inflight_turn_and_tts("dashboard_speak_text")
+                with state_lock:
+                    utterance_gen += 1
+                    my_gen = utterance_gen
+                    reengage_after_tts = (not wakeword_enabled) or (time.monotonic() < engaged_until_mono)
                 _voice_log(f"Gemma-Prime (verbalized from text): {spoken_payload[:140]}")
                 leds.set_state("SPEAKING")
                 _publish_state("SPEAKING")
@@ -2122,7 +2270,7 @@ def run_full_duplex_voice_loop(
 
                 if not mouth.speak_async(
                     spoken_payload,
-                    on_complete=_on_speech_complete,
+                    on_complete=_make_speech_complete_cb(my_gen),
                     on_first_audio=_on_text_tts_first,
                 ):
                     leds.set_state("LISTENING")
@@ -2145,37 +2293,25 @@ def run_full_duplex_voice_loop(
         f"hidraw={leds.hidraw_path or 'auto'} | asr={ears.active_asr_backend} "
         f"[stt_cores={','.join(str(c) for c in ears.stt_precedence_cores)} safety_reserved={cfg.safety_reserved_cpu_cores} ni={cfg.voice_realtime_nice}] | "
         f"wake='{cfg.voice_wakeword_phrase}' [{','.join(ears.wakeword_engine.active_backends())} cores={ears.wakeword_cores_spec}] | "
-        f"tts=kokoro [cores={cfg.voice_tts_cpu_cores}])"
+        f"tts=kokoro [cores={mouth.tts_cores_spec} ni=0])"
     )
 
     def _on_barge_in() -> None:
         nonlocal engaged_until_mono
-        if not is_muted and mouth.barge_in():
-            if not closing_to_standby:
-                engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds
-            leds.transition_if("SPEAKING", "LISTENING")
-            _publish_state(_ready_phase())
-            _voice_log("Barge-in: interrupted active Kokoro TTS playback (<50ms)")
-
-    def _on_speech_complete(interrupted: bool) -> None:
-        nonlocal engaged_until_mono, closing_to_standby
-        if closing_to_standby:
-            closing_to_standby = False
-            engaged_until_mono = 0.0
-        elif should_extend_wake_window_after_tts(
-            interrupted=interrupted,
-            closing_to_standby=False,
-            wakeword_enabled=wakeword_enabled,
-            reengage_after_tts=reengage_after_tts,
-        ):
-            engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds
-        if is_muted:
-            leds.set_state("MUTED")
-            _publish_state("MUTED")
-        elif leds.transition_if("SPEAKING", "LISTENING"):
-            _publish_state(_ready_phase())
-        elif not mouth.is_speaking():
-            _publish_state(_ready_phase())
+        # Only trigger instant <50ms speech cutoff when Gemma-Prime is audibly SPEAKING.
+        # (During silent THINKING prefill, let VAD finish verifying a real spoken utterance so a desk tap never aborts prefill.)
+        if not is_muted and mouth.is_speaking():
+            was_llm, stopped_tts = _abort_inflight_turn_and_tts("voice_onset_while_speaking")
+            if stopped_tts:
+                with state_lock:
+                    if not closing_to_standby:
+                        engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds
+                leds.transition_if("SPEAKING", "LISTENING")
+                _publish_state(_ready_phase())
+                _voice_log(
+                    "Barge-in: interrupted active Kokoro TTS playback (<50ms)"
+                    + (" + aborted in-flight 26B stream" if was_llm else "")
+                )
 
     def _poll_hardware_mute() -> None:
         nonlocal is_muted, last_ctrl_mtime
@@ -2194,7 +2330,7 @@ def run_full_duplex_voice_loop(
             except OSError:
                 pass
         if is_muted:
-            mouth.barge_in()
+            _abort_inflight_turn_and_tts("hardware_mute_button")
             leds.set_state("MUTED")
             sync_powerconf_capture_hardware_mute(cfg, pa_source, muted=True)
             _voice_log("Physical PowerConf button -> Microphone MUTED (Red LED Ring active)")
@@ -2205,6 +2341,231 @@ def run_full_duplex_voice_loop(
             _voice_log("Physical PowerConf button -> Microphone UNMUTED (Listening LED active)")
             _publish_state(_ready_phase())
 
+    def _dispatch_voice_turn_async(safe_utt: str, cap_timings: Dict[str, float]) -> None:
+        """Dispatches 26B streaming turn on a normal-priority worker so 16kHz Ears NEVER blocks!"""
+        nonlocal utterance_gen, thinking_gen, active_turn_cancel, active_turn_worker
+        nonlocal reengage_after_tts, engaged_until_mono
+
+        # Cancel any prior still-running turn cleanly before starting the new one
+        _abort_inflight_turn_and_tts("superseded_by_new_utterance")
+        cancel_ev = threading.Event()
+        with state_lock:
+            utterance_gen += 1
+            my_gen = utterance_gen
+            thinking_gen = my_gen
+            active_turn_cancel = cancel_ev
+
+        upstream_cap_ms = (
+            float(cap_timings.get("speech_audio_ms", 0.0))
+            + float(cap_timings.get("vad_endpoint_ms", 0.0))
+            + float(cap_timings.get("wakeword_ms", 0.0))
+            + float(cap_timings.get("stt_decode_ms", 0.0))
+        )
+        _voice_log(
+            f"Operator (voice) [speech={cap_timings.get('speech_audio_ms', 0):.0f}ms "
+            f"vad={cap_timings.get('vad_endpoint_ms', 0):.0f}ms "
+            f"stt={cap_timings.get('stt_decode_ms', 0):.0f}ms]: {safe_utt}"
+        )
+        leds.set_state("THINKING")
+        _publish_state("THINKING")
+
+        def _turn_worker() -> None:
+            nonlocal turn_seq, recent_turns, thinking_gen, active_turn_cancel
+            nonlocal reengage_after_tts, engaged_until_mono
+            _reset_current_thread_nice_to_normal()
+            if cfg.cpu_pinning_enabled and mouth.tts_cores_spec:
+                apply_thread_or_process_affinity(
+                    mouth.tts_cores_spec,
+                    pid_or_tid=threading.get_native_id(),
+                )
+
+            turn_start_mono = time.monotonic()
+            stream_ctx: Dict[str, Any] = {
+                "stream_id": None,
+                "clauses_fed": 0,
+                "first_clause_mono": None,
+                "tts_first_ms": None,
+                "entry_ref": None,
+                "persisted": False,
+            }
+
+            def _is_still_current() -> bool:
+                with state_lock:
+                    return (not cancel_ev.is_set()) and (utterance_gen == my_gen) and (not is_muted) and (not stop_flag.is_set())
+
+            def _apply_live_tts_timings() -> None:
+                entry_ref = stream_ctx.get("entry_ref")
+                tts_ms = stream_ctx.get("tts_first_ms")
+                if entry_ref is None or tts_ms is None or stream_ctx.get("persisted"):
+                    return
+                stream_ctx["persisted"] = True
+                fc_mono = stream_ctx.get("first_clause_mono")
+                tts_start_ms = (
+                    round(upstream_cap_ms + max(0.0, (float(fc_mono) - turn_start_mono) * 1000.0), 1)
+                    if fc_mono is not None
+                    else None
+                )
+                updated_pt = append_pipeline_tts_stage(
+                    entry_ref.get("pipeline_timings"),
+                    float(tts_ms),
+                    tts_start_ms=tts_start_ms,
+                )
+                entry_ref["pipeline_timings"] = updated_pt
+                if _is_still_current():
+                    _publish_state("SPEAKING" if mouth.is_speaking() else _ready_phase())
+                _voice_log(
+                    f"Pipeline complete -> Speaker Audio Out in {updated_pt['response_after_speech_ms']:.0f}ms "
+                    f"after speech (tts_first={float(tts_ms):.0f}ms, full_span={updated_pt['total_span_ms']:.0f}ms)"
+                )
+                tid_db = int(entry_ref.get("turn_id") or 0)
+                if tid_db > 0:
+                    try:
+                        session.client.call(
+                            "chat_update_timings",
+                            {"turn_id": tid_db, "pipeline_timings": updated_pt},
+                        )
+                    except Exception:
+                        pass
+
+            def _on_streamed_first_audio(tts_ms: float) -> None:
+                stream_ctx["tts_first_ms"] = tts_ms
+                _apply_live_tts_timings()
+
+            def _on_streamed_llm_clause(clause_txt: str) -> None:
+                nonlocal reengage_after_tts, engaged_until_mono, thinking_gen
+                cleaned_clause = (clause_txt or "").strip()
+                if not cleaned_clause or not _is_still_current():
+                    return
+                if stream_ctx["stream_id"] is None:
+                    now_c = time.monotonic()
+                    stream_ctx["first_clause_mono"] = now_c
+                    with state_lock:
+                        if not _is_still_current():
+                            return
+                        if thinking_gen == my_gen:
+                            thinking_gen = 0
+                        reengage_after_tts = True
+                        if wakeword_enabled:
+                            engaged_until_mono = now_c + cfg.voice_conversation_window_seconds
+                    leds.set_state("SPEAKING")
+                    _publish_state("SPEAKING")
+                    stream_ctx["stream_id"] = mouth.begin_streaming_utterance(
+                        on_complete=_make_speech_complete_cb(my_gen),
+                        on_first_audio=_on_streamed_first_audio,
+                        t_req_mono=now_c,
+                    )
+                is_first = stream_ctx["clauses_fed"] == 0
+                stream_ctx["clauses_fed"] += mouth.feed_streaming_clause(
+                    int(stream_ctx["stream_id"]),
+                    cleaned_clause,
+                    is_first=is_first,
+                )
+
+            with recorder.span("VOICE.DUPLEX", "voice_turn_rpc", meta={"chars": len(safe_utt)}) as rpc_meta:
+                turn = session.process_turn(
+                    safe_utt,
+                    channel="VOICE",
+                    upstream_timings=cap_timings,
+                    on_stream_chunk=_on_streamed_llm_clause,
+                    cancel_event=cancel_ev,
+                )
+                rpc_meta["_turn_id"] = int(turn.get("turn_id") or 0)
+                rpc_meta["aborted"] = bool(turn.get("aborted_by_barge_in", False))
+                rpc_meta["clauses_fed"] = int(stream_ctx["clauses_fed"])
+
+            if stream_ctx["stream_id"] is not None:
+                mouth.end_streaming_utterance(int(stream_ctx["stream_id"]))
+
+            with state_lock:
+                if thinking_gen == my_gen:
+                    thinking_gen = 0
+                if active_turn_cancel is cancel_ev:
+                    active_turn_cancel = None
+
+            if turn.get("aborted_by_barge_in") or not _is_still_current():
+                return
+
+            if turn.get("trained_realtime"):
+                _voice_log("Real-time plasticity applied from voice correction")
+
+            reply = str(turn.get("reply") or "").strip()
+            with state_lock:
+                turn_seq += 1
+                turn_entry: Dict[str, Any] = {
+                    "seq": turn_seq,
+                    "turn_id": turn.get("turn_id", 0),
+                    "timestamp_epoch": turn.get("created_at_epoch") or time.time(),
+                    "user_text": safe_utt,
+                    "reply_text": reply,
+                    "frame_id": turn.get("frame_id"),
+                    "recalled_count": turn.get("recalled_count", 0),
+                    "completion_tokens": turn.get("completion_tokens", 0),
+                    "elapsed_ms": turn.get("elapsed_ms", 0.0),
+                    "tokens_per_sec": turn.get("tokens_per_sec", 0.0),
+                    "tool_count": len(turn.get("tool_calls") or []),
+                    "trained_realtime": bool(turn.get("trained_realtime")),
+                    "superseded_node_id": turn.get("superseded_node_id"),
+                    "correction_node_id": turn.get("correction_node_id"),
+                    "pipeline_timings": turn.get("pipeline_timings"),
+                }
+                recent_turns.append(turn_entry)
+                if len(recent_turns) > 20:
+                    recent_turns = recent_turns[-20:]
+
+            if not _is_still_current():
+                return
+
+            if stream_ctx["stream_id"] is not None and stream_ctx["clauses_fed"] > 0:
+                _voice_log(f"Gemma-Prime (voice, streamed {stream_ctx['clauses_fed']} clauses): {reply[:160]}")
+                stream_ctx["entry_ref"] = turn_entry
+                _apply_live_tts_timings()
+                if not mouth.is_speaking() and _is_still_current():
+                    leds.set_state("LISTENING")
+                    _publish_state(_ready_phase())
+            elif reply:
+                with state_lock:
+                    reengage_after_tts = True
+                    if wakeword_enabled:
+                        engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds
+                _voice_log(f"Gemma-Prime (voice): {reply[:160]}")
+                leds.set_state("SPEAKING")
+                _publish_state("SPEAKING")
+
+                def _on_voice_first_audio(tts_ms: float, entry_ref: Dict[str, Any] = turn_entry) -> None:
+                    updated_pt = append_pipeline_tts_stage(entry_ref.get("pipeline_timings"), tts_ms)
+                    entry_ref["pipeline_timings"] = updated_pt
+                    if _is_still_current():
+                        _publish_state("SPEAKING" if mouth.is_speaking() else _ready_phase())
+                    _voice_log(
+                        f"Pipeline complete -> Speaker Audio Out in {updated_pt['response_after_speech_ms']:.0f}ms "
+                        f"after speech (tts_first={tts_ms:.0f}ms, full_span={updated_pt['total_span_ms']:.0f}ms)"
+                    )
+                    tid_db = int(entry_ref.get("turn_id") or 0)
+                    if tid_db > 0:
+                        try:
+                            session.client.call(
+                                "chat_update_timings",
+                                {"turn_id": tid_db, "pipeline_timings": updated_pt},
+                            )
+                        except Exception:
+                            pass
+
+                if not mouth.speak_async(
+                    reply,
+                    on_complete=_make_speech_complete_cb(my_gen),
+                    on_first_audio=_on_voice_first_audio,
+                ):
+                    leds.set_state("LISTENING")
+                    _publish_state(_ready_phase())
+            else:
+                leds.set_state("LISTENING")
+                _publish_state(_ready_phase())
+
+        w = threading.Thread(target=_turn_worker, name=f"voice-turn-{my_gen}", daemon=True)
+        with state_lock:
+            active_turn_worker = w
+        w.start()
+
     try:
         while not stop_flag.is_set():
             _sync_control()
@@ -2213,10 +2574,12 @@ def run_full_duplex_voice_loop(
                 wakeword_enabled
                 and not is_muted
                 and not mouth.is_speaking()
+                and thinking_gen == 0
                 and engaged_until_mono > 0.0
                 and time.monotonic() >= engaged_until_mono
             ):
-                engaged_until_mono = 0.0
+                with state_lock:
+                    engaged_until_mono = 0.0
                 _publish_state("WAKE_STANDBY")
                 _voice_log(
                     f"Conversation window idle ({int(cfg.voice_conversation_window_seconds)}s) -> "
@@ -2226,6 +2589,7 @@ def run_full_duplex_voice_loop(
             in_standby = bool(
                 wakeword_enabled
                 and not mouth.is_speaking()
+                and thinking_gen == 0
                 and time.monotonic() >= engaged_until_mono
             )
             utterance = ears.poll_next_utterance(
@@ -2243,7 +2607,7 @@ def run_full_duplex_voice_loop(
                 wake_matched = True
                 wake_remainder = ""
             now_mono = time.monotonic()
-            currently_engaged = (not wakeword_enabled) or (now_mono < engaged_until_mono)
+            currently_engaged = (not wakeword_enabled) or (now_mono < engaged_until_mono) or (thinking_gen != 0) or mouth.is_speaking()
 
             if wakeword_enabled and not currently_engaged and not wake_matched:
                 _voice_log(f"(wake-standby ignored): {scrub_potential_secrets(utterance)[:110]}")
@@ -2265,36 +2629,46 @@ def run_full_duplex_voice_loop(
                 if toggle_act == "DEBOUNCE_NOOP":
                     continue
                 if toggle_act == "TOGGLE_SLEEP":
-                    closing_to_standby = True
-                    reengage_after_tts = False
-                    engaged_until_mono = 0.0
+                    _abort_inflight_turn_and_tts("wakeword_toggle_sleep")
+                    with state_lock:
+                        utterance_gen += 1
+                        sleep_gen = utterance_gen
+                        closing_to_standby = True
+                        reengage_after_tts = False
+                        engaged_until_mono = 0.0
                     _voice_log(
                         f"Wakeword '{cfg.voice_wakeword_phrase}' [{src_tag}] spoken while awake -> toggling to SLEEP standby"
                     )
                     leds.set_state("SPEAKING")
                     _publish_state("SPEAKING")
-                    if not mouth.speak_async("Standing by.", on_complete=_on_speech_complete):
-                        closing_to_standby = False
+                    if not mouth.speak_async("Standing by.", on_complete=_make_speech_complete_cb(sleep_gen)):
+                        with state_lock:
+                            closing_to_standby = False
                         leds.set_state("LISTENING")
                         _publish_state("WAKE_STANDBY")
                     continue
                 if toggle_act == "WAKE_ACK":
-                    last_wake_engage_mono = now_mono
-                    reengage_after_tts = True
-                    engaged_until_mono = now_mono + cfg.voice_conversation_window_seconds
+                    _abort_inflight_turn_and_tts("wakeword_ack")
+                    with state_lock:
+                        utterance_gen += 1
+                        ack_gen = utterance_gen
+                        last_wake_engage_mono = now_mono
+                        reengage_after_tts = True
+                        engaged_until_mono = now_mono + cfg.voice_conversation_window_seconds
                     _publish_state("LISTENING")
                     ack = "Yes, Alan? I'm listening."
                     _voice_log(f"Wakeword '{cfg.voice_wakeword_phrase}' matched [{src_tag}] -> engaged")
                     leds.set_state("SPEAKING")
                     _publish_state("SPEAKING")
-                    if not mouth.speak_async(ack, on_complete=_on_speech_complete):
+                    if not mouth.speak_async(ack, on_complete=_make_speech_complete_cb(ack_gen)):
                         leds.set_state("LISTENING")
                         _publish_state("LISTENING")
                     continue
                 # WAKE_AND_RUN
-                if not currently_engaged:
-                    last_wake_engage_mono = now_mono
-                engaged_until_mono = now_mono + cfg.voice_conversation_window_seconds
+                with state_lock:
+                    if not currently_engaged:
+                        last_wake_engage_mono = now_mono
+                    engaged_until_mono = now_mono + cfg.voice_conversation_window_seconds
                 _publish_state("LISTENING")
                 _voice_log(
                     f"Wakeword '{cfg.voice_wakeword_phrase}' [{src_tag}] + command -> "
@@ -2303,197 +2677,32 @@ def run_full_duplex_voice_loop(
                 utterance = wake_remainder
 
             if wakeword_enabled and is_sleep_standby_command(utterance):
-                closing_to_standby = True
-                reengage_after_tts = False
-                engaged_until_mono = 0.0
+                _abort_inflight_turn_and_tts("voice_sleep_command")
+                with state_lock:
+                    utterance_gen += 1
+                    sleep_gen = utterance_gen
+                    closing_to_standby = True
+                    reengage_after_tts = False
+                    engaged_until_mono = 0.0
                 _voice_log(f"Operator requested wakeword standby ('{scrub_potential_secrets(utterance)}')")
                 leds.set_state("SPEAKING")
                 _publish_state("SPEAKING")
-                if not mouth.speak_async("Standing by.", on_complete=_on_speech_complete):
-                    closing_to_standby = False
+                if not mouth.speak_async("Standing by.", on_complete=_make_speech_complete_cb(sleep_gen)):
+                    with state_lock:
+                        closing_to_standby = False
                     leds.set_state("LISTENING")
                     _publish_state("WAKE_STANDBY")
                 continue
 
             safe_utt = scrub_potential_secrets(utterance)
             cap_timings = dict(ears.last_capture_timings)
-            upstream_cap_ms = (
-                float(cap_timings.get("speech_audio_ms", 0.0))
-                + float(cap_timings.get("vad_endpoint_ms", 0.0))
-                + float(cap_timings.get("wakeword_ms", 0.0))
-                + float(cap_timings.get("stt_decode_ms", 0.0))
-            )
-            _voice_log(
-                f"Operator (voice) [speech={cap_timings.get('speech_audio_ms', 0):.0f}ms "
-                f"vad={cap_timings.get('vad_endpoint_ms', 0):.0f}ms "
-                f"stt={cap_timings.get('stt_decode_ms', 0):.0f}ms]: {safe_utt}"
-            )
-            leds.set_state("THINKING")
-            _publish_state("THINKING")
-
-            turn_start_mono = time.monotonic()
-            stream_ctx: Dict[str, Any] = {
-                "stream_id": None,
-                "clauses_fed": 0,
-                "first_clause_mono": None,
-                "tts_first_ms": None,
-                "entry_ref": None,
-            }
-
-            def _apply_live_tts_timings() -> None:
-                entry_ref = stream_ctx.get("entry_ref")
-                tts_ms = stream_ctx.get("tts_first_ms")
-                if entry_ref is None or tts_ms is None or stream_ctx.get("persisted"):
-                    return
-                stream_ctx["persisted"] = True
-                fc_mono = stream_ctx.get("first_clause_mono")
-                tts_start_ms = (
-                    round(upstream_cap_ms + max(0.0, (float(fc_mono) - turn_start_mono) * 1000.0), 1)
-                    if fc_mono is not None
-                    else None
-                )
-                updated_pt = append_pipeline_tts_stage(
-                    entry_ref.get("pipeline_timings"),
-                    float(tts_ms),
-                    tts_start_ms=tts_start_ms,
-                )
-                entry_ref["pipeline_timings"] = updated_pt
-                _publish_state("SPEAKING" if mouth.is_speaking() else _ready_phase())
-                _voice_log(
-                    f"Pipeline complete -> Speaker Audio Out in {updated_pt['response_after_speech_ms']:.0f}ms "
-                    f"after speech (tts_first={float(tts_ms):.0f}ms, full_span={updated_pt['total_span_ms']:.0f}ms)"
-                )
-                tid_db = int(entry_ref.get("turn_id") or 0)
-                if tid_db > 0:
-                    try:
-                        session.client.call(
-                            "chat_update_timings",
-                            {"turn_id": tid_db, "pipeline_timings": updated_pt},
-                        )
-                    except Exception:
-                        pass
-
-            def _on_streamed_first_audio(tts_ms: float) -> None:
-                stream_ctx["tts_first_ms"] = tts_ms
-                _apply_live_tts_timings()
-
-            def _on_streamed_llm_clause(clause_txt: str) -> None:
-                cleaned_clause = (clause_txt or "").strip()
-                if not cleaned_clause:
-                    return
-                _sync_control()
-                if is_muted or stop_flag.is_set():
-                    return
-                if stream_ctx["stream_id"] is None:
-                    now_c = time.monotonic()
-                    stream_ctx["first_clause_mono"] = now_c
-                    reengage_after_tts_flag = True
-                    nonlocal reengage_after_tts, engaged_until_mono
-                    reengage_after_tts = reengage_after_tts_flag
-                    if wakeword_enabled:
-                        engaged_until_mono = now_c + cfg.voice_conversation_window_seconds
-                    leds.set_state("SPEAKING")
-                    _publish_state("SPEAKING")
-                    stream_ctx["stream_id"] = mouth.begin_streaming_utterance(
-                        on_complete=_on_speech_complete,
-                        on_first_audio=_on_streamed_first_audio,
-                        t_req_mono=now_c,
-                    )
-                is_first = stream_ctx["clauses_fed"] == 0
-                stream_ctx["clauses_fed"] += mouth.feed_streaming_clause(
-                    int(stream_ctx["stream_id"]),
-                    cleaned_clause,
-                    is_first=is_first,
-                )
-
-            turn = session.process_turn(
-                safe_utt,
-                channel="VOICE",
-                upstream_timings=cap_timings,
-                on_stream_chunk=_on_streamed_llm_clause,
-            )
-            if stream_ctx["stream_id"] is not None:
-                mouth.end_streaming_utterance(int(stream_ctx["stream_id"]))
-
-            if turn.get("trained_realtime"):
-                _voice_log("Real-time plasticity applied from voice correction")
-
-            reply = str(turn.get("reply") or "").strip()
-            turn_seq += 1
-            turn_entry: Dict[str, Any] = {
-                "seq": turn_seq,
-                "turn_id": turn.get("turn_id", 0),
-                "timestamp_epoch": turn.get("created_at_epoch") or time.time(),
-                "user_text": safe_utt,
-                "reply_text": reply,
-                "frame_id": turn.get("frame_id"),
-                "recalled_count": turn.get("recalled_count", 0),
-                "completion_tokens": turn.get("completion_tokens", 0),
-                "elapsed_ms": turn.get("elapsed_ms", 0.0),
-                "tokens_per_sec": turn.get("tokens_per_sec", 0.0),
-                "tool_count": len(turn.get("tool_calls") or []),
-                "trained_realtime": bool(turn.get("trained_realtime")),
-                "superseded_node_id": turn.get("superseded_node_id"),
-                "correction_node_id": turn.get("correction_node_id"),
-                "pipeline_timings": turn.get("pipeline_timings"),
-            }
-            recent_turns.append(turn_entry)
-            if len(recent_turns) > 20:
-                recent_turns = recent_turns[-20:]
-
-            _sync_control()
-            if is_muted or stop_flag.is_set():
-                mouth.barge_in()
-                _publish_state("MUTED" if is_muted else "OFF")
-                continue
-
-            if stream_ctx["stream_id"] is not None and stream_ctx["clauses_fed"] > 0:
-                _voice_log(f"Gemma-Prime (voice, streamed {stream_ctx['clauses_fed']} clauses): {reply[:160]}")
-                stream_ctx["entry_ref"] = turn_entry
-                _apply_live_tts_timings()
-                if not mouth.is_speaking():
-                    leds.set_state("LISTENING")
-                    _publish_state(_ready_phase())
-            elif reply:
-                reengage_after_tts = True
-                if wakeword_enabled:
-                    engaged_until_mono = time.monotonic() + cfg.voice_conversation_window_seconds
-                _voice_log(f"Gemma-Prime (voice): {reply[:160]}")
-                leds.set_state("SPEAKING")
-                _publish_state("SPEAKING")
-
-                def _on_voice_first_audio(tts_ms: float, entry_ref: Dict[str, Any] = turn_entry) -> None:
-                    updated_pt = append_pipeline_tts_stage(entry_ref.get("pipeline_timings"), tts_ms)
-                    entry_ref["pipeline_timings"] = updated_pt
-                    _publish_state("SPEAKING" if mouth.is_speaking() else _ready_phase())
-                    _voice_log(
-                        f"Pipeline complete -> Speaker Audio Out in {updated_pt['response_after_speech_ms']:.0f}ms "
-                        f"after speech (tts_first={tts_ms:.0f}ms, full_span={updated_pt['total_span_ms']:.0f}ms)"
-                    )
-                    tid_db = int(entry_ref.get("turn_id") or 0)
-                    if tid_db > 0:
-                        try:
-                            session.client.call(
-                                "chat_update_timings",
-                                {"turn_id": tid_db, "pipeline_timings": updated_pt},
-                            )
-                        except Exception:
-                            pass
-
-                if not mouth.speak_async(
-                    reply,
-                    on_complete=_on_speech_complete,
-                    on_first_audio=_on_voice_first_audio,
-                ):
-                    leds.set_state("LISTENING")
-                    _publish_state(_ready_phase())
-            else:
-                leds.set_state("LISTENING")
-                _publish_state(_ready_phase())
+            _dispatch_voice_turn_async(safe_utt, cap_timings)
     except KeyboardInterrupt:
         _voice_log("Stopping PowerConf full-duplex voice.")
     finally:
-        mouth.barge_in()
+        _abort_inflight_turn_and_tts("daemon_shutdown")
+        if active_turn_worker is not None and active_turn_worker.is_alive():
+            active_turn_worker.join(timeout=1.5)
         leds.close()
         ears.close()
         if managed and os.path.exists(state_path):

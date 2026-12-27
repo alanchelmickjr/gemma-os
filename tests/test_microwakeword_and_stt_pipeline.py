@@ -53,7 +53,7 @@ class MicroWakeWordAndSttPipelineTest(unittest.TestCase):
         self.assertEqual(parse_cpu_core_set("6, 7, 0-1"), [0, 1, 6, 7])
         self.assertEqual(self.cfg.llm_cpu_range, "0-3")
         self.assertEqual(self.cfg.voice_asr_cpu_cores, "4,5")
-        self.assertEqual(self.cfg.voice_tts_cpu_cores, "2,3,4,5,6,7")
+        self.assertEqual(self.cfg.voice_tts_cpu_cores, "4,5,6,7")
 
         if hasattr(os, "sched_getaffinity"):
             orig_cores = sorted(os.sched_getaffinity(0))

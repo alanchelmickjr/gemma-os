@@ -126,6 +126,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("down", help="Gracefully stop running MasterOrchestrator and child servers")
     sub.add_parser("ps", help="Inspect MasterOrchestrator supervisor health and consolidation cycles")
+    p_diag = sub.add_parser("diag", help="Internal cross-process flight recorder, contention & race X-ray")
+    p_diag.add_argument("--window", type=float, default=600.0, help="Lookback window in seconds")
+    p_diag.add_argument("--events", type=int, default=35, help="Number of tail telemetry events to include")
 
     p_chat = sub.add_parser("chat", help="Interactive conversational REPL with automatic real-time correction plasticity")
     p_chat.add_argument("--think", action="store_true", help="Enable Gemma 4 native thinking trace")
@@ -201,6 +204,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         from .orchestrator import inspect_orchestrator_status
 
         _print_json(inspect_orchestrator_status(cfg))
+        return 0
+
+    if args.cmd == "diag":
+        try:
+            _print_json(
+                BridgeClient(cfg, allow_direct_fallback=False).call(
+                    "orchestrator_diagnostics",
+                    {"window_seconds": args.window, "tail_events": args.events},
+                )
+            )
+        except Exception:
+            from .flight_recorder import analyze_recent_telemetry
+
+            _print_json(
+                analyze_recent_telemetry(
+                    cfg,
+                    window_seconds=args.window,
+                    tail_events=args.events,
+                )
+            )
         return 0
 
     if args.cmd == "chat":

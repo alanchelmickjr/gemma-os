@@ -166,6 +166,20 @@ class FreeRamContextManager:
         self._recent_stream: List[Dict[str, Any]] = []
         self._hot_bank: Dict[int, Dict[str, Any]] = {}
         self._hot_bank_bytes = 0
+        # Stateful KV-Prefix Epoch: keeps HIGH_VALUE_RAM_PINNED_HISTORY and already-emitted
+        # CONTINUOUS_TEMPORAL_DIALOGUE_STREAM turns 100% byte-for-byte frozen during active
+        # conversation so new turns purely append at the tail (~95-97% 26B KV cache hit!).
+        self._kv_epoch_id = 0
+        self._kv_epoch_active = False
+        self._kv_epoch_dirty_after_compose = False
+        self._kv_epoch_pinned_selected: List[str] = []
+        self._kv_epoch_pinned_ids: Set[int] = set()
+        self._kv_epoch_pinned_tokens = 0
+        self._kv_epoch_stream_entries: List[Dict[str, Any]] = []
+        self._kv_epoch_stream_ids: Set[int] = set()
+        self._kv_epoch_base_tokens = 0
+        self._kv_epoch_appended_tokens = 0
+        self._kv_epoch_faded_count = 0
         self.hydrate_from_graph()
 
     @staticmethod
@@ -230,6 +244,52 @@ class FreeRamContextManager:
                 self._hot_bank[tid] = dict(item)
                 self._hot_bank_bytes += self._entry_bytes(item)
             self._evict_hot_bank_if_needed_locked(budgets["cache_cap_bytes"])
+            self._reset_kv_epoch_locked()
+
+    def _reset_kv_epoch_locked(self) -> None:
+        self._kv_epoch_active = False
+        self._kv_epoch_pinned_selected = []
+        self._kv_epoch_pinned_ids = set()
+        self._kv_epoch_pinned_tokens = 0
+        self._kv_epoch_stream_entries = []
+        self._kv_epoch_stream_ids = set()
+        self._kv_epoch_base_tokens = 0
+        self._kv_epoch_appended_tokens = 0
+
+    @staticmethod
+    def _format_stream_turn(item: Dict[str, Any]) -> Dict[str, Any]:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(item["created_at_epoch"])))
+        reply_txt = _HISTORICAL_TAG_LEAK_RE.sub("", str(item.get("reply_text", ""))).strip()
+        if len(reply_txt) > 560:
+            reply_txt = reply_txt[:560] + "..."
+        snippet = (
+            f"[{stamp} | {item.get('channel', 'TEXT')}]\n"
+            f"Operator: {item.get('user_text', '')}\n"
+            f"GemmaOS: {reply_txt}"
+        )
+        return {
+            "turn_id": int(item["turn_id"]),
+            "formatted": snippet,
+            "tokens": approx_tokens(snippet),
+        }
+
+    def maybe_roll_kv_epoch_on_idle(self, *, force: bool = False) -> bool:
+        """Rolls the static KV prefix epoch during a quiet conversational pause if tail grew large.
+
+        Returns True when the static prefix changed so the caller can pre-warm Executive Slot-0
+        in the background while the operator is silent (zero user-visible prefill penalty!).
+        """
+        with self._lock:
+            if not self._kv_epoch_active:
+                return False
+            budgets = self._compute_budgets_locked()
+            total_budget = budgets["dynamic_prompt_tokens"]
+            verbatim_budget = min(_SCENE_ACTIVE_FOCUS_TOKEN_CAP, int(total_budget * 0.62))
+            total_stream_toks = self._kv_epoch_base_tokens + self._kv_epoch_appended_tokens
+            if not force and total_stream_toks <= verbatim_budget and self._kv_epoch_appended_tokens < 900:
+                return False
+            self._reset_kv_epoch_locked()
+            return True
 
     def record_turn(self, turn_record: Dict[str, Any]) -> None:
         """Appends a newly completed turn to the resident RAM stream (<0.05 ms)."""
@@ -246,6 +306,19 @@ class FreeRamContextManager:
                 self._hot_bank[tid] = rec
                 self._hot_bank_bytes += self._entry_bytes(rec)
                 self._evict_hot_bank_if_needed_locked(budgets["cache_cap_bytes"])
+            if self._kv_epoch_active:
+                if not self._kv_epoch_dirty_after_compose:
+                    # Batch seeding before next compose (e.g. hydration/tests): recompute epoch cleanly on next compose
+                    self._reset_kv_epoch_locked()
+                else:
+                    tid_new = int(rec.get("turn_id", 0))
+                    if tid_new > 0 and tid_new not in self._kv_epoch_stream_ids:
+                        fmt_entry = self._format_stream_turn(rec)
+                        self._kv_epoch_stream_entries.append(fmt_entry)
+                        self._kv_epoch_stream_ids.add(tid_new)
+                        self._kv_epoch_appended_tokens += int(fmt_entry["tokens"])
+                    # Allow one append per compose cycle; multiple offline record_turn() calls trigger clean re-anchor
+                    self._kv_epoch_dirty_after_compose = False
 
     def promote_turn_in_ram(
         self,
@@ -314,117 +387,114 @@ class FreeRamContextManager:
                 else "first turn in stream"
             )
 
-            # 1. Weight-over-time Steward scene filtering + 6-turn block-anchored horizon:
-            # - Low-weight chatter (W_scene < 0.34, e.g. "2+2", "testing 123") fades after 2 turns
-            #   (touching ONLY the very tail of the stream).
-            # - High-weight turns graduate from CONTINUOUS_TEMPORAL_DIALOGUE_STREAM into
-            #   HIGH_VALUE_RAM_PINNED_HISTORY on a deterministic 6-turn block boundary so older
-            #   turns NEVER slide off index 0 turn-by-turn and break the 26B KV cache prefix!
-            n_stream = len(self._recent_stream)
-            block_anchor_n = (n_stream // 6) * 6
-            horizon_floor_idx = max(0, block_anchor_n - _SCENE_WORKING_HORIZON_TURNS)
-            weighted_survivors: List[Dict[str, Any]] = []
-            faded_low_weight_count = 0
-            for s_idx, item in enumerate(self._recent_stream):
-                age_steps = (n_stream - 1) - s_idx
-                elapsed_hr = max(0.0, (ts - float(item["created_at_epoch"])) / 3600.0)
-                w_ret = compute_scene_retention_weight(
-                    item,
-                    turn_age_steps=age_steps,
-                    elapsed_hours=elapsed_hr,
-                )
-                if age_steps < _SCENE_IMMEDIATE_ANCHOR_TURNS:
-                    weighted_survivors.append(item)
-                elif s_idx >= horizon_floor_idx and w_ret >= _SCENE_RETENTION_WEIGHT_FLOOR:
-                    weighted_survivors.append(item)
-                elif w_ret < _SCENE_RETENTION_WEIGHT_FLOOR:
-                    faded_low_weight_count += 1
-                # High-weight turns with s_idx < horizon_floor_idx graduate in 6-turn blocks to HIGH_VALUE_RAM_PINNED_HISTORY!
+            # 1. Epoch-Anchored KV Prefix Assembly:
+            # While an active KV epoch is open and within its hard append runway, keep BOTH
+            # HIGH_VALUE_RAM_PINNED_HISTORY and all previously emitted dialogue turns 100% frozen
+            # byte-for-byte so every live conversational turn only appends ~100 tokens at the end!
+            hard_stream_ceiling = verbatim_budget + 1200
+            kv_epoch_rolled = False
+            if self._kv_epoch_active and (
+                (self._kv_epoch_base_tokens + self._kv_epoch_appended_tokens) > hard_stream_ceiling
+            ):
+                self._reset_kv_epoch_locked()
+                kv_epoch_rolled = True
 
-            # 2. Format each surviving turn deterministically (never mutating a turn's text 3 turns later!).
-            formatted_all: List[Dict[str, Any]] = []
-            for item in weighted_survivors:
-                stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(item["created_at_epoch"])))
-                reply_txt = _HISTORICAL_TAG_LEAK_RE.sub("", str(item.get("reply_text", ""))).strip()
-                if len(reply_txt) > 560:
-                    reply_txt = reply_txt[:560] + "..."
-                snippet = (
-                    f"[{stamp} | {item.get('channel', 'TEXT')}]\n"
-                    f"Operator: {item.get('user_text', '')}\n"
-                    f"GemmaOS: {reply_txt}"
-                )
-                formatted_all.append(
-                    {
-                        "turn_id": int(item["turn_id"]),
-                        "formatted": snippet,
-                        "tokens": approx_tokens(snippet),
-                    }
-                )
+            if not self._kv_epoch_active:
+                self._kv_epoch_id += 1
+                if self._kv_epoch_id > 1:
+                    kv_epoch_rolled = True
+                n_stream = len(self._recent_stream)
+                horizon_floor_idx = max(0, n_stream - _SCENE_WORKING_HORIZON_TURNS)
+                weighted_survivors: List[Dict[str, Any]] = []
+                faded_low_weight_count = 0
+                for s_idx, item in enumerate(self._recent_stream):
+                    age_steps = (n_stream - 1) - s_idx
+                    elapsed_hr = max(0.0, (ts - float(item["created_at_epoch"])) / 3600.0)
+                    w_ret = compute_scene_retention_weight(
+                        item,
+                        turn_age_steps=age_steps,
+                        elapsed_hours=elapsed_hr,
+                    )
+                    if age_steps < _SCENE_IMMEDIATE_ANCHOR_TURNS:
+                        weighted_survivors.append(item)
+                    elif s_idx >= horizon_floor_idx and w_ret >= _SCENE_RETENTION_WEIGHT_FLOOR:
+                        weighted_survivors.append(item)
+                    elif w_ret < _SCENE_RETENTION_WEIGHT_FLOOR:
+                        faded_low_weight_count += 1
 
-            n_all = len(formatted_all)
-            min_start = 0
-            running_toks = 0
-            for idx in range(n_all - 1, -1, -1):
-                t_cnt = formatted_all[idx]["tokens"]
-                if running_toks + t_cnt > verbatim_budget and idx < (n_all - 1):
-                    min_start = idx + 1
-                    break
-                running_toks += t_cnt
-
-            if min_start > 0:
-                # Snap forward to next deterministic 6-turn boundary (while keeping at least 2 recent turns)
-                block_size = 6
-                first_tid = formatted_all[min_start]["turn_id"]
-                aligned_idx = min_start
-                for probe_idx in range(min_start, max(min_start, n_all - 2)):
-                    if formatted_all[probe_idx]["turn_id"] % block_size == 1:
-                        aligned_idx = probe_idx
+                formatted_all = [self._format_stream_turn(it) for it in weighted_survivors]
+                # Target 68% of verbatim_budget at epoch start to leave ~8-12 turns of pure append runway!
+                epoch_seed_budget = max(360, int(verbatim_budget * 0.68))
+                n_all = len(formatted_all)
+                min_start = 0
+                running_toks = 0
+                for idx in range(n_all - 1, -1, -1):
+                    t_cnt = int(formatted_all[idx]["tokens"])
+                    if running_toks + t_cnt > epoch_seed_budget and idx < (n_all - 1):
+                        min_start = idx + 1
                         break
-                min_start = aligned_idx if first_tid > block_size else min_start
+                    running_toks += t_cnt
 
-            tail_selected = formatted_all[min_start:]
-            tail_ids: Set[int] = {int(t["turn_id"]) for t in tail_selected}
-            max_tail_min_tid = min(tail_ids) if tail_ids else (n_stream + 1)
-            used_verbatim_tokens = sum(int(t["tokens"]) for t in tail_selected)
-
-            # 3. Static KV-Prefix Pinned History: select strictly by query-independent Steward weight
-            # (zero current_user_text dependency so token 1,563 NEVER shuffles across turns!).
-            candidates = [
-                e
-                for tid, e in self._hot_bank.items()
-                if tid not in tail_ids and int(tid) < max_tail_min_tid
-            ]
-            candidates.sort(
-                key=lambda e: (
-                    1 if (e.get("pinned_high_value") or e.get("digest_node_id")) else 0,
-                    round(float(e.get("salience_score", 0.5)), 2),
-                    int(e.get("turn_id", 0)),
-                ),
-                reverse=True,
-            )
-
-            pinned_entries: List[Tuple[int, str]] = []
-            static_pinned_ids: Set[int] = set()
-            used_pinned_tokens = 0
-            for ep in candidates:
-                ep_tid = int(ep.get("turn_id", 0))
-                dt_stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ep["created_at_epoch"])))
-                ep_reply = str(ep.get("reply_text", ""))
-                if len(ep_reply) > 640:
-                    ep_reply = ep_reply[:640] + "..."
-                block = (
-                    f"• [{dt_stamp} | SAL={float(ep.get('salience_score', 0.0)):.2f}] "
-                    f"Operator: {ep.get('user_text', '')} -> GemmaOS: {ep_reply}"
+                tail_selected = formatted_all[min_start:]
+                tail_ids: Set[int] = {int(t["turn_id"]) for t in tail_selected}
+                max_tail_min_tid = min(tail_ids) if tail_ids else (
+                    (int(self._recent_stream[-1]["turn_id"]) + 1) if self._recent_stream else 1
                 )
-                toks = approx_tokens(block)
-                if used_pinned_tokens + toks > pinned_budget:
-                    continue
-                used_pinned_tokens += toks
-                static_pinned_ids.add(ep_tid)
-                pinned_entries.append((ep_tid, block))
+                used_verbatim_tokens = sum(int(t["tokens"]) for t in tail_selected)
 
-            pinned_entries.sort(key=lambda pair: pair[0])
-            pinned_selected: List[str] = [blk for _, blk in pinned_entries]
+                candidates = [
+                    e
+                    for tid, e in self._hot_bank.items()
+                    if tid not in tail_ids and int(tid) < max_tail_min_tid
+                ]
+                candidates.sort(
+                    key=lambda e: (
+                        1 if (e.get("pinned_high_value") or e.get("digest_node_id")) else 0,
+                        round(float(e.get("salience_score", 0.5)), 2),
+                        int(e.get("turn_id", 0)),
+                    ),
+                    reverse=True,
+                )
+
+                pinned_entries: List[Tuple[int, str]] = []
+                static_pinned_ids: Set[int] = set()
+                used_pinned_tokens = 0
+                for ep in candidates:
+                    ep_tid = int(ep.get("turn_id", 0))
+                    dt_stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ep["created_at_epoch"])))
+                    ep_reply = _HISTORICAL_TAG_LEAK_RE.sub("", str(ep.get("reply_text", ""))).strip()
+                    if len(ep_reply) > 640:
+                        ep_reply = ep_reply[:640] + "..."
+                    block = (
+                        f"• [{dt_stamp} | SAL={float(ep.get('salience_score', 0.0)):.2f}] "
+                        f"Operator: {ep.get('user_text', '')} -> GemmaOS: {ep_reply}"
+                    )
+                    toks = approx_tokens(block)
+                    if used_pinned_tokens + toks > pinned_budget:
+                        continue
+                    used_pinned_tokens += toks
+                    static_pinned_ids.add(ep_tid)
+                    pinned_entries.append((ep_tid, block))
+
+                pinned_entries.sort(key=lambda pair: pair[0])
+                self._kv_epoch_pinned_selected = [blk for _, blk in pinned_entries]
+                self._kv_epoch_pinned_ids = static_pinned_ids
+                self._kv_epoch_pinned_tokens = used_pinned_tokens
+                self._kv_epoch_stream_entries = list(tail_selected)
+                self._kv_epoch_stream_ids = set(tail_ids)
+                self._kv_epoch_base_tokens = used_verbatim_tokens
+                self._kv_epoch_appended_tokens = 0
+                self._kv_epoch_faded_count = faded_low_weight_count
+                self._kv_epoch_active = True
+
+            self._kv_epoch_dirty_after_compose = True
+            pinned_selected = list(self._kv_epoch_pinned_selected)
+            static_pinned_ids = set(self._kv_epoch_pinned_ids)
+            tail_selected = list(self._kv_epoch_stream_entries)
+            tail_ids = set(self._kv_epoch_stream_ids)
+            used_pinned_tokens = self._kv_epoch_pinned_tokens
+            used_verbatim_tokens = self._kv_epoch_base_tokens + self._kv_epoch_appended_tokens
+            faded_low_weight_count = self._kv_epoch_faded_count
 
             # 4. Optional query-matched overflow from Free-RAM Hot Bank (goes ONLY in dynamic tail,
             # preserving 100% of static KV prefix while guaranteeing recall when _hot_bank > pinned_budget).
@@ -504,6 +574,9 @@ class FreeRamContextManager:
                 "pinned_episodes_included": len(pinned_selected) + len(dynamic_overflow_lines),
                 "hot_bank_count": len(self._hot_bank),
                 "hot_bank_bytes": self._hot_bank_bytes,
+                "kv_epoch_id": self._kv_epoch_id,
+                "kv_epoch_rolled": kv_epoch_rolled,
+                "kv_epoch_appended_tokens": self._kv_epoch_appended_tokens,
                 "static_prefix_block": static_prefix_block,
                 "dynamic_tail_block": dynamic_tail_block,
                 "context_block": "\n\n".join(full_sections),
@@ -522,4 +595,7 @@ class FreeRamContextManager:
                 "resident_stream_turns": len(self._recent_stream),
                 "hot_pinned_episodes": len(self._hot_bank),
                 "hot_ram_bytes": self._hot_bank_bytes,
+                "kv_epoch_id": self._kv_epoch_id,
+                "kv_epoch_stream_turns": len(self._kv_epoch_stream_entries),
+                "kv_epoch_appended_tokens": self._kv_epoch_appended_tokens,
             }

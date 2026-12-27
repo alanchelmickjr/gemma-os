@@ -192,6 +192,7 @@ class GemmaOSConfig:
     steward_preturn_sync: bool
     steward_postturn_digest_enabled: bool
     steward_digest_timeout_seconds: float
+    steward_quiet_gap_seconds: float
 
     def validate(self) -> None:
         weight_sum = (
@@ -237,8 +238,8 @@ class GemmaOSConfig:
             raise ValueError("SANDBOX_MAX_OUTPUT_CHARS >= 256 and SANDBOX_MAX_TOOL_STEPS >= 1 required")
         if self.ram_context_min_prompt_tokens < 256 or self.ram_context_max_prompt_tokens < self.ram_context_min_prompt_tokens:
             raise ValueError("Expected 256 <= RAM_CONTEXT_MIN_PROMPT_TOKENS <= RAM_CONTEXT_MAX_PROMPT_TOKENS")
-        if self.steward_digest_timeout_seconds <= 0.0:
-            raise ValueError("STEWARD_DIGEST_TIMEOUT_SECONDS must be positive")
+        if self.steward_digest_timeout_seconds <= 0.0 or self.steward_quiet_gap_seconds < 0.0:
+            raise ValueError("STEWARD_DIGEST_TIMEOUT_SECONDS > 0 and STEWARD_QUIET_GAP_SECONDS >= 0 required")
 
     @classmethod
     def from_env(cls, dotenv_path: Optional[str] = None) -> "GemmaOSConfig":
@@ -372,7 +373,7 @@ class GemmaOSConfig:
             vad_max_speech_seconds=float(get_str("VAD_MAX_SPEECH_SECONDS", "20.0")),
             tts_voice_name=get_str("TTS_VOICE_NAME", "af_heart"),
             tts_speed=float(get_str("TTS_SPEED", "1.05")),
-            tts_num_threads=int(get_str("TTS_NUM_THREADS", "6")),
+            tts_num_threads=int(get_str("TTS_NUM_THREADS", "4")),
             voice_wakeword_enabled=_parse_bool(get_str("VOICE_WAKEWORD_ENABLED", "true")),
             voice_wakeword_phrase=get_str("VOICE_WAKEWORD_PHRASE", "Hello Gemma-Prime").strip(),
             voice_conversation_window_seconds=float(get_str("VOICE_CONVERSATION_WINDOW_SECONDS", "45.0")),
@@ -418,7 +419,7 @@ class GemmaOSConfig:
             voice_stt_precedence_threads=int(get_str("VOICE_STT_PRECEDENCE_THREADS", "6")),
             voice_realtime_nice=int(get_str("VOICE_REALTIME_NICE", "-14")),
             voice_background_nice=int(get_str("VOICE_BACKGROUND_NICE", "10")),
-            voice_tts_cpu_cores=get_str("VOICE_TTS_CPU_CORES", "2,3,4,5,6,7").strip(),
+            voice_tts_cpu_cores=get_str("VOICE_TTS_CPU_CORES", "4,5,6,7").strip(),
             dashboard_enabled=_parse_bool(get_str("DASHBOARD_ENABLED", "true")),
             dashboard_host=get_str("DASHBOARD_HOST", "127.0.0.1"),
             dashboard_port=int(get_str("DASHBOARD_PORT", "8095")),
@@ -439,6 +440,7 @@ class GemmaOSConfig:
             steward_preturn_sync=_parse_bool(get_str("STEWARD_PRETURN_SYNC", "false")),
             steward_postturn_digest_enabled=_parse_bool(get_str("STEWARD_POSTTURN_DIGEST_ENABLED", "true")),
             steward_digest_timeout_seconds=float(get_str("STEWARD_DIGEST_TIMEOUT_SECONDS", "18.0")),
+            steward_quiet_gap_seconds=float(get_str("STEWARD_QUIET_GAP_SECONDS", "5.5")),
         )
         cfg.validate()
         return cfg

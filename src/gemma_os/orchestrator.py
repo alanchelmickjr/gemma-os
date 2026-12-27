@@ -46,10 +46,11 @@ class _ActivityTrackingService(GemmaOSService):
         params: Optional[Dict[str, Any]] = None,
         *,
         on_stream_chunk: Optional[Any] = None,
+        should_abort: Optional[Any] = None,
     ) -> Dict[str, Any]:
         if method not in ("status", "training_status", "graph_telemetry", "vault_list", "orchestrator_diagnostics"):
             self.last_activity_monotonic = time.monotonic()
-        return super().handle(method, params, on_stream_chunk=on_stream_chunk)
+        return super().handle(method, params, on_stream_chunk=on_stream_chunk, should_abort=should_abort)
 
 
 class LongTermConsolidationWorker:
@@ -224,11 +225,14 @@ class MasterOrchestrator:
         if role == "steward":
             cmd.extend(self.lora_manager.build_steward_cli_args())
 
+        target_nice = 6 if role == "steward" else 0
+
         def _child_preexec() -> None:
-            try:
-                os.nice(4)
-            except OSError:
-                pass
+            if target_nice > 0:
+                try:
+                    os.nice(target_nice)
+                except OSError:
+                    pass
 
         proc = subprocess.Popen(
             cmd,

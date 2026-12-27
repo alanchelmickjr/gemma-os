@@ -436,6 +436,61 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
             "required": ["work_order_id", "decision"],
         },
     },
+    {
+        "name": "gemma_orchestrator_diagnostics",
+        "description": "Internal cross-process flight recorder, KV-epoch hit ratio, Steward FIFO queue, GPU lock, and overlap/race analyzer.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_seconds": {"type": "number", "description": "Lookback window in seconds (default: 600)."},
+                "tail_events": {"type": "integer", "description": "Recent telemetry events to include (default: 35)."},
+            },
+        },
+    },
+    {
+        "name": "gemma_herdr_status",
+        "description": "Inspect live local Herdr workspaces, panes, and coding agents (agy, codex, claude) with lifecycle states.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "gemma_herdr_read",
+        "description": "Read recent unwrapped terminal output from a Herdr coding agent ('agy', 'codex') or pane ID ('w7:p5').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Agent kind ('agy', 'codex'), agent name, or pane ID ('w7:p5')."},
+                "lines": {"type": "integer", "description": "Lines of recent unwrapped output (default: 80)."},
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "gemma_herdr_prompt",
+        "description": "Send a PM/Pacer directive into an idle/done Herdr coding agent pane (refuses safely if blocked or actively working).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Agent kind ('agy', 'codex'), agent name, or pane ID."},
+                "prompt": {"type": "string", "description": "Prompt text to send to the agent."},
+                "wait": {"type": "boolean", "description": "Wait for settled idle/done/blocked state."},
+                "timeout_ms": {"type": "integer", "description": "Wait timeout in ms (default: 30000)."},
+            },
+            "required": ["target", "prompt"],
+        },
+    },
+    {
+        "name": "gemma_consolidate_day",
+        "description": "Write a persistent dated Daily Chronicle on SSD, store a CRITICAL_LOCKED compounding decision node, and export LoRA lessons.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "description": "High-level daily synthesis summary."},
+                "milestones": {"type": "array", "items": {"type": "string"}, "description": "Key milestones & learnings."},
+                "date": {"type": "string", "description": "Optional YYYY-MM-DD date override."},
+            },
+            "required": ["summary"],
+        },
+    },
 ]
 
 _TOOL_TO_RPC_METHOD = {
@@ -471,6 +526,11 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_work_order_submit": "work_order_submit",
     "gemma_work_order_assign": "work_order_assign",
     "gemma_work_order_review": "work_order_review",
+    "gemma_orchestrator_diagnostics": "orchestrator_diagnostics",
+    "gemma_herdr_status": "herdr_status",
+    "gemma_herdr_read": "herdr_read",
+    "gemma_herdr_prompt": "herdr_prompt",
+    "gemma_consolidate_day": "consolidate_day",
 }
 
 

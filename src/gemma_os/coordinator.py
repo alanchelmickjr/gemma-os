@@ -10,6 +10,7 @@ import contextlib
 import fcntl
 import json
 import os
+import queue
 import re
 import threading
 import time
@@ -18,6 +19,7 @@ import urllib.request
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple
 
 from .config import GemmaOSConfig
+from .flight_recorder import ProcessFlightRecorder
 from .gates import StorageBoundaryGate
 from .mcp_client import OutboundMcpClientHub
 from .memory_graph import PRIORITY_TIERS, SalienceMemoryGraph
@@ -27,6 +29,7 @@ from .ram_context import FreeRamContextManager, approx_tokens
 from .salience import SalienceSignals
 from .sandbox import GemmaToolHarness, extract_executive_tool_call
 from .vault import scrub_potential_secrets
+from .wakeword import is_voice_precedence_active
 
 _STEWARD_SYSTEM_PROMPT = (
     "You are the Cooperative Memory Steward & Rule Navigator for GemmaOS. "
@@ -39,9 +42,10 @@ _STEWARD_SYSTEM_PROMPT = (
 
 _STEWARD_POSTTURN_DIGEST_PROMPT = (
     "You are the 24/7 Memory Steward & Culler for GemmaOS. Digest the completed conversation turn "
-    "between Alan (Operator) and GemmaOS. Cull trivial small-talk (should_store=false), but ALWAYS store "
-    "and pin commitments/reminders/plans ('order drive tomorrow' -> kind='OPEN_LOOP', commitment_loop=0.95), "
-    "operator preferences/corrections (kind='CORRECTION'), architectural/hardware facts (kind='CONCEPT' or 'DECISION'), "
+    "between Alan (Operator) and GemmaOS. Cull trivial small-talk or routine acknowledgments (should_store=false, pin_high_value=false). "
+    "Store meaningful technical/philosophical episodes as EPISODE (pin_high_value=false unless pivotal). "
+    "Reserve pin_high_value=true STRICTLY for explicit commitments/reminders ('order drive tomorrow' -> kind='OPEN_LOOP', commitment_loop=0.95), "
+    "operator preferences/corrections/rules (kind='CORRECTION'), or enduring architectural/hardware decisions (kind='DECISION' or 'CONCEPT'), "
     "and mark resolved open loops via resolved_loop_id when completed.\n"
     "Return ONLY compact JSON:\n"
     '{"should_store": bool, "kind": "OPEN_LOOP"|"DECISION"|"CORRECTION"|"CONCEPT"|"EPISODE", '
@@ -52,10 +56,15 @@ _STEWARD_POSTTURN_DIGEST_PROMPT = (
 )
 
 _EXECUTIVE_TOOLS_PROMPT = (
-    "\n\nBUBBLEWRAP SANDBOX, PROJECT/TASK JOB SPINE, MCP CLIENT & LAN/INTERNET TOOLS:\n"
-    "You have an isolated Linux Bubblewrap (`bwrap`) sandbox (`/workspace` & `/tmp` on SSD RW; `/home/robot/<repo>` & SSD repos RO), "
+    "\n\nBUBBLEWRAP SANDBOX, HERDR AGENT HARNESS, PROJECT/TASK JOB SPINE, MCP CLIENT & LAN/INTERNET TOOLS:\n"
+    "You have an isolated Linux Bubblewrap (`bwrap`) sandbox (`/workspace` & `/tmp` on SSD RW; `/home/robot/<repo>` & SSD repos RO; "
+    "local `herdr` v0.8.2 binary & `/home/robot/.config/herdr/herdr.sock` bridged with `HERDR_ENV=1`), "
+    "a direct Herdr PM & Pacer Bridge (`herdr_status`, `herdr_read`, `herdr_prompt`), "
     "a relational Project/Repo & AI PM Job Spine, an outbound MCP Client Hub, and full LAN + Internet access.\n"
-    "When you need live facts or want to manage tasks/repos, emit ONLY ONE `<tool_call>` block and stop:\n"
+    "When you need live facts or want to supervise/drive agents & tasks, emit ONLY ONE `<tool_call>` block and stop:\n"
+    '  <tool_call>{"tool": "herdr_status", "args": {}}</tool_call>\n'
+    '  <tool_call>{"tool": "herdr_read", "args": {"target": "agy", "lines": 80}}</tool_call>\n'
+    '  <tool_call>{"tool": "herdr_prompt", "args": {"target": "agy", "prompt": "Read AGY_INBOX.md and execute WO-005", "wait": false}}</tool_call>\n'
     '  <tool_call>{"tool": "sandbox_exec", "args": {"command": "git status -sb", "cwd": "/home/robot/gemma-os"}}</tool_call>\n'
     '  <tool_call>{"tool": "repo_read", "args": {"path": "/home/robot/gemma-os/README.md", "start_line": 1, "end_line": 80}}</tool_call>\n'
     '  <tool_call>{"tool": "symbol_outline", "args": {"path": "/home/robot/gemma-os/src/gemma_os/coordinator.py"}}</tool_call>\n'
@@ -71,49 +80,82 @@ _EXECUTIVE_TOOLS_PROMPT = (
     '  <tool_call>{"tool": "rule_add", "args": {"rule_id": "R-NO-HARDCODED-TIME", "summary": "Never hardcode time in code"}}</tool_call>\n'
     '  <tool_call>{"tool": "loop_close", "args": {"loop_id": "mem_...", "resolution_summary": "Completed by operator"}}</tool_call>\n'
     '  <tool_call>{"tool": "memory_store", "args": {"kind": "CONCEPT", "priority": "CRITICAL_LOCKED", "summary": "..."}}</tool_call>\n'
+    '  <tool_call>{"tool": "consolidate_day", "args": {"summary": "Daily synthesis...", "milestones": ["..."]}}</tool_call>\n'
     '  <tool_call>{"tool": "lora_status", "args": {}}</tool_call>\n'
     '  <tool_call>{"tool": "speak_aloud", "args": {"text": "Brief spoken summary for the speakerphone"}}</tool_call>\n'
     '  <tool_call>{"tool": "mcp_list", "args": {}}</tool_call>\n'
     '  <tool_call>{"tool": "mcp_call", "args": {"server": "name", "tool": "tool_name", "arguments": {}}}</tool_call>\n'
     '  <tool_call>{"tool": "net_fetch", "args": {"url": "https://example.com", "method": "GET"}}</tool_call>\n'
     '  <tool_call>{"tool": "web_search", "args": {"query": "topic", "max_results": 4}}</tool_call>\n'
-    "MANDATORY LIVE TOOL & SUPERVISION RULES:\n"
+    "MANDATORY LIVE TOOL, HERDR PM & SUPERVISION RULES:\n"
     "1. Whenever the operator asks for today's news, latest updates, web research, or to find/search something online, "
     "you MUST emit a fresh `web_search` (and optionally `net_fetch`) `<tool_call>` FIRST—NEVER recycle prior conversation turns or answer from memory.\n"
     "2. Whenever the operator states a `new rule:` or asks to register an enforced rule, emit a `rule_add` `<tool_call>`.\n"
-    "3. AI PM & SUPERVISION PROTOCOL: You are the Co-Architect & Supervisor—assign coding implementation tasks to Antigravity "
-    "in Alan's `herdr` window via `work_order_assign` (which queues into `/home/robot/gemma-os/data/work_orders/AGY_INBOX.md` for manual read). "
-    "NEVER mark a task `IN_PROGRESS` yourself unless a real worker has claimed it. When `AGY@HERDR` submits work (`VERIFYING` / `pending_supervision`), "
-    "inspect the commit/diff via `git_inspect` or `repo_read` and approve or request changes via `work_order_review`.\n"
+    "3. AI PM, PACER & HERDR SUPERVISION PROTOCOL: You are Alan's Co-Architect, PM, and Pacer driving terminal coding agents (`agy` = Antigravity, `codex`, `claude`) inside local `herdr` (v0.8.2). "
+    "Use `herdr_status` to inspect live panes & `agent_status` (`idle`, `working`, `blocked`, `done`), `herdr_read` (`target`: `'agy'`, `'codex'`, or pane ID like `'w7:p5'`) to read their terminal output, "
+    "`work_order_assign` to write structured specs into `/home/robot/gemma-os/data/work_orders/AGY_INBOX.md`, and `herdr_prompt` to dispatch directives directly into an `idle`/`done` agent pane (never run bare `herdr` TUI or `herdr server stop`). "
+    "When an agent finishes work (`VERIFYING` / `done`), inspect via `herdr_read`, `git_inspect`, or `repo_read` and approve or request changes via `work_order_review`.\n"
     "Wait for `<tool_result>` before answering. If no tool is needed, answer directly without `<tool_call>`."
 )
+
+
+class StreamAbortedByClientError(RuntimeError):
+    """Raised when a streaming client disconnects/barges in mid-generation so CUDA0 frees immediately."""
 
 
 class SingleBusGpuArbiter:
     """Cross-thread and cross-process mutex preventing simultaneous GPU bus contention."""
 
-    def __init__(self, cfg: GemmaOSConfig) -> None:
+    def __init__(self, cfg: GemmaOSConfig, recorder: Optional[ProcessFlightRecorder] = None) -> None:
+        self.cfg = cfg
         self.enabled = cfg.gpu_arbitration_enabled
+        self.recorder = recorder
         self._thread_lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._active_phase: str = ""
         gate = StorageBoundaryGate(cfg)
         os.makedirs(cfg.tmp_dir, exist_ok=True)
         self._lock_file_path = os.path.join(cfg.tmp_dir, "gemma_os_gpu_bus.lock")
         gate.assert_allowed_storage_path(self._lock_file_path, purpose="create GPU bus lockfile")
 
+    @property
+    def active_phase(self) -> str:
+        with self._state_lock:
+            return self._active_phase
+
     @contextlib.contextmanager
     def acquire_gpu_phase(self, phase_name: str) -> Iterator[float]:
         """Acquires cross-process GPU phase mutex and yields lock wait duration in ms."""
         t_wait0 = time.monotonic()
+        wait_start_ep = time.time()
         if not self.enabled:
             yield 0.0
             return
+        with self._state_lock:
+            contended_phase = self._active_phase
         with self._thread_lock:
             fd = os.open(self._lock_file_path, os.O_CREAT | os.O_RDWR, 0o600)
+            hold_t0 = time.monotonic()
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
-                wait_ms = round((time.monotonic() - t_wait0) * 1000.0, 2)
+                hold_t0 = time.monotonic()
+                wait_ms = round((hold_t0 - t_wait0) * 1000.0, 2)
+                with self._state_lock:
+                    self._active_phase = phase_name
+                if self.recorder is not None and wait_ms >= 5.0:
+                    self.recorder.emit(
+                        "COORD.GPU_ARBITER",
+                        "gpu_lock_wait",
+                        start_epoch=wait_start_ep,
+                        end_epoch=time.time(),
+                        duration_ms=wait_ms,
+                        meta={"phase": phase_name, "contended_with": contended_phase or "external_proc"},
+                    )
                 yield wait_ms
             finally:
+                with self._state_lock:
+                    if self._active_phase == phase_name:
+                        self._active_phase = ""
                 try:
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 finally:
@@ -277,15 +319,15 @@ def pop_streamable_speech_clause(
         if len(candidate) >= 4:
             return candidate, buffer[m_sent.end() :]
 
-    if first_clause and len(buffer) >= 34:
-        m_clause = _FIRST_CLAUSE_BREAK_RE.search(buffer, 18)
-        if m_clause is not None and (len(buffer) - m_clause.end()) >= 5:
+    if first_clause and len(buffer) >= 24:
+        m_clause = _FIRST_CLAUSE_BREAK_RE.search(buffer, 14)
+        if m_clause is not None and (len(buffer) - m_clause.end()) >= 4:
             cut_end = m_clause.start(0) + len(m_clause.group(1).rstrip())
             candidate = buffer[:cut_end].strip()
-            if len(candidate) >= 14:
+            if len(candidate) >= 12:
                 return candidate, buffer[m_clause.end() :]
-        if len(buffer) >= 86:
-            sp = buffer.rfind(" ", 32, 80)
+        if len(buffer) >= 60:
+            sp = buffer.rfind(" ", 26, 56)
             if sp > 0:
                 return buffer[:sp].strip(), buffer[sp + 1 :]
 
@@ -356,7 +398,10 @@ class CooperativeCoordinator:
     ) -> None:
         self.cfg = cfg
         self.graph = graph
-        self.arbiter = arbiter or SingleBusGpuArbiter(cfg)
+        self.recorder = ProcessFlightRecorder(cfg, proc_name="orchestrator")
+        self.arbiter = arbiter or SingleBusGpuArbiter(cfg, recorder=self.recorder)
+        if getattr(self.arbiter, "recorder", None) is None:
+            self.arbiter.recorder = self.recorder
         self.spine = spine or ProjectJobSpine(cfg, graph)
         self.mcp_client = mcp_client or OutboundMcpClientHub(cfg)
         self.tool_harness = tool_harness or GemmaToolHarness(
@@ -370,6 +415,136 @@ class CooperativeCoordinator:
         self._executive_diag_ring: Deque[Dict[str, Any]] = collections.deque(maxlen=30)
         self._steward_diag_ring: Deque[Dict[str, Any]] = collections.deque(maxlen=30)
         self._steward_inflight = 0
+        self._steward_deferred_holding = 0
+        self._executive_active = 0
+        self._last_executive_end_mono = 0.0
+        self._frozen_rules_epoch_id = -1
+        self._frozen_rules_list: List[str] = []
+        self._closed = threading.Event()
+        self._steward_queue: "queue.Queue[Optional[Tuple[Dict[str, Any], Optional[str]]]]" = queue.Queue()
+        self._steward_worker: Optional[threading.Thread] = None
+
+    def _ensure_steward_worker(self) -> None:
+        with self._diag_lock:
+            if self._closed.is_set():
+                return
+            if self._steward_worker is not None and self._steward_worker.is_alive():
+                return
+            self._steward_worker = threading.Thread(
+                target=self._steward_fifo_loop,
+                name="gemma-steward-fifo",
+                daemon=True,
+            )
+            self._steward_worker.start()
+
+    def _is_quiet_for_background_steward(self, *, queue_depth: int) -> Tuple[bool, str]:
+        """Defers non-critical Steward CUDA0 work while Executive, Kokoro TTS, or active reply window is busy."""
+        with self._diag_lock:
+            if self._executive_active > 0:
+                return False, "executive_active"
+            since_exec = (time.monotonic() - self._last_executive_end_mono) if self._last_executive_end_mono > 0.0 else 999.0
+
+        # Prevent unbounded backlog if operator talks non-stop for >6 turns
+        if queue_depth >= 6 and since_exec >= 1.5:
+            return True, "backlog_flush"
+
+        voice_on, v_phase = is_voice_precedence_active(self.cfg)
+        if voice_on:
+            if v_phase in ("THINKING", "SPEAKING", "STARTING"):
+                return False, f"voice_{v_phase.lower()}"
+            if v_phase in ("WAKE_STANDBY", "MUTED", "OFF"):
+                return True, f"voice_{v_phase.lower()}"
+            # In active LISTENING window: wait for voice_state updated_at_epoch + steward_quiet_gap_seconds
+            v_state_path = os.path.join(self.cfg.data_dir, "voice_state.json")
+            if os.path.isfile(v_state_path):
+                try:
+                    with open(v_state_path, "r", encoding="utf-8") as fh:
+                        vst = json.load(fh)
+                    since_v_upd = max(0.0, time.time() - float(vst.get("updated_at_epoch", 0.0)))
+                    if since_v_upd < self.cfg.steward_quiet_gap_seconds:
+                        return False, "voice_post_speech_quiet_gap"
+                except (OSError, ValueError, TypeError):
+                    pass
+
+        if since_exec < self.cfg.steward_quiet_gap_seconds:
+            return False, "post_turn_quiet_gap"
+        return True, "quiet_window_ready"
+
+    def _steward_fifo_loop(self) -> None:
+        while not self._closed.is_set():
+            try:
+                item = self._steward_queue.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            if item is None or self._closed.is_set():
+                self._steward_queue.task_done()
+                break
+
+            turn_rec, pre_node = item
+            turn_id = int(turn_rec.get("turn_id") or 0)
+            with self._diag_lock:
+                self._steward_deferred_holding = 1
+            defer_logged = False
+            try:
+                while not self._closed.is_set():
+                    q_depth = self._steward_queue.qsize() + 1
+                    ready, reason = self._is_quiet_for_background_steward(queue_depth=q_depth)
+                    if ready:
+                        break
+                    if not defer_logged:
+                        defer_logged = True
+                        self.recorder.emit(
+                            "COORD.STEWARD",
+                            "steward_deferred",
+                            turn_id=turn_id,
+                            meta={"reason": reason, "queue_depth": q_depth},
+                        )
+                    if self._closed.wait(timeout=0.35):
+                        break
+
+                with self._diag_lock:
+                    self._steward_deferred_holding = 0
+
+                if not self._closed.is_set():
+                    try:
+                        self.digest_completed_turn(turn_rec, pre_ingested_node_id=pre_node)
+                    except Exception as exc:
+                        self.recorder.emit(
+                            "COORD.STEWARD",
+                            "steward_error",
+                            turn_id=turn_id,
+                            meta={"error": f"{type(exc).__name__}: {str(exc)[:140]}"},
+                        )
+            finally:
+                with self._diag_lock:
+                    self._steward_deferred_holding = 0
+                self._steward_queue.task_done()
+
+            # Once queue drains during a quiet pause, check if KV prefix epoch wants a zero-lag rollover + pre-warm!
+            if not self._closed.is_set() and self._steward_queue.empty():
+                ready_after, _ = self._is_quiet_for_background_steward(queue_depth=0)
+                if ready_after and self.ram_context.maybe_roll_kv_epoch_on_idle(force=False):
+                    try:
+                        with self.recorder.span("COORD.EXECUTIVE", "idle_kv_epoch_prewarm"):
+                            self.run_executive_turn(
+                                "standby",
+                                persist_to_stream=False,
+                                async_steward_digest=False,
+                                max_tokens=1,
+                            )
+                    except Exception:
+                        pass
+
+    def shutdown(self, timeout_sec: float = 2.5) -> None:
+        """Cleanly drains/stops background Steward worker before SQLite graph closes."""
+        self._closed.set()
+        try:
+            self._steward_queue.put_nowait(None)
+        except queue.Full:
+            pass
+        w = self._steward_worker
+        if w is not None and w.is_alive():
+            w.join(timeout=timeout_sec)
 
     def get_diagnostics_snapshot(self) -> Dict[str, Any]:
         """High-level Orchestrator, Executive KV-Cache, Steward Digest, and GPU-Arbiter X-ray telemetry."""
@@ -377,9 +552,14 @@ class CooperativeCoordinator:
             exec_events = list(self._executive_diag_ring)
             steward_events = list(self._steward_diag_ring)
             inflight = self._steward_inflight
+            holding = self._steward_deferred_holding
+            exec_active = self._executive_active
         return {
             "timestamp_epoch": time.time(),
+            "executive_active": exec_active,
+            "gpu_active_phase": self.arbiter.active_phase,
             "steward_digests_inflight": inflight,
+            "steward_queue_depth": self._steward_queue.qsize() + holding,
             "executive_recent": exec_events[-12:],
             "steward_recent": steward_events[-12:],
             "ram_context": self.ram_context.get_status(),
@@ -425,6 +605,7 @@ class CooperativeCoordinator:
         temperature: float,
         timeout_sec: float,
         on_text_chunk: Optional[Callable[[str], None]] = None,
+        should_abort: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """Streams SSE tokens from llama-server, emitting spoken clauses mid-generation while guarding <tool_call>."""
         # Respect unit-test monkeypatches on self._post_chat_completion transparently
@@ -471,11 +652,15 @@ class CooperativeCoordinator:
         suppress_audio = False
         emitted_clauses = 0
         first_chunk_mono: Optional[float] = None
+        aborted_by_client = False
         last_usage: Dict[str, Any] = {}
         last_timings: Dict[str, Any] = {}
 
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             for raw_bytes in resp:
+                if should_abort is not None and should_abort():
+                    aborted_by_client = True
+                    break
                 line = raw_bytes.decode("utf-8", errors="replace").strip()
                 if not line or not line.startswith("data:"):
                     continue
@@ -522,16 +707,20 @@ class CooperativeCoordinator:
                             if first_chunk_mono is None:
                                 first_chunk_mono = time.monotonic()
                             emitted_clauses += 1
-                            on_text_chunk(prefix_clean)
+                            try:
+                                on_text_chunk(prefix_clean)
+                            except StreamAbortedByClientError:
+                                aborted_by_client = True
+                                break
                     stream_buf = ""
                     continue
 
-                # Hold back the first ~24 non-whitespace chars (~5 tokens) to rule out tool JSON or echoed [CHANNEL=...] tag
-                if emitted_clauses == 0 and len(lead) < 24:
+                # Hold back only the first 12 non-whitespace chars (~2-3 tokens) to rule out <tool_call or [CHANNEL=
+                if emitted_clauses == 0 and len(lead) < 12:
                     continue
                 if emitted_clauses == 0 and "[" in stream_buf[:12]:
                     stream_buf = strip_leading_envelope_echo(stream_buf)
-                    if len(stream_buf.strip()) < 16:
+                    if len(stream_buf.strip()) < 10:
                         continue
 
                 while True:
@@ -545,9 +734,15 @@ class CooperativeCoordinator:
                     if first_chunk_mono is None:
                         first_chunk_mono = time.monotonic()
                     emitted_clauses += 1
-                    on_text_chunk(clause)
+                    try:
+                        on_text_chunk(clause)
+                    except StreamAbortedByClientError:
+                        aborted_by_client = True
+                        break
+                if aborted_by_client:
+                    break
 
-        if not suppress_audio and stream_buf.strip():
+        if not aborted_by_client and not suppress_audio and stream_buf.strip():
             rem = strip_leading_envelope_echo(stream_buf).strip()
             if "<tool_call" in rem:
                 rem = rem.split("<tool_call", 1)[0].strip()
@@ -555,7 +750,10 @@ class CooperativeCoordinator:
                 if first_chunk_mono is None:
                     first_chunk_mono = time.monotonic()
                 emitted_clauses += 1
-                on_text_chunk(rem)
+                try:
+                    on_text_chunk(rem)
+                except StreamAbortedByClientError:
+                    aborted_by_client = True
 
         return {
             "choices": [
@@ -570,6 +768,7 @@ class CooperativeCoordinator:
             "timings": last_timings,
             "_first_chunk_mono": first_chunk_mono,
             "_emitted_clauses": emitted_clauses,
+            "_aborted_by_client": aborted_by_client,
         }
 
     def curate_pre_turn_frame(
@@ -697,35 +896,42 @@ class CooperativeCoordinator:
         parsed: Optional[Dict[str, Any]] = None
         steward_wait_ms = 0.0
         steward_eval_ms = 0.0
-        if self.cfg.steward_postturn_digest_enabled:
+        if self.cfg.steward_postturn_digest_enabled and not self._closed.is_set():
             with self._diag_lock:
                 self._steward_inflight += 1
             try:
                 with self.arbiter.acquire_gpu_phase("PHASE_STEWARD_DIGEST") as lock_wait_ms:
                     steward_wait_ms = float(lock_wait_ms)
-                    t_st0 = time.monotonic()
-                    resp = self._post_chat_completion(
-                        host=self.cfg.steward_host,
-                        port=self.cfg.steward_port,
-                        messages=[
-                            {"role": "system", "content": _STEWARD_POSTTURN_DIGEST_PROMPT},
-                            {
-                                "role": "user",
-                                "content": (
-                                    f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(turn_record.get('created_at_epoch', time.time()))))}\n"
-                                    f"Channel: {turn_record.get('channel', 'TEXT')} | Tools used: {turn_record.get('tool_count', 0)}\n"
-                                    f"Active Open Loops: {json.dumps(loops_compact)}\n"
-                                    f"Operator: {user_txt[:900]}\n"
-                                    f"GemmaOS: {reply_txt[:900]}"
-                                ),
-                            },
-                        ],
-                        enable_thinking=False,
-                        max_tokens=220,
-                        temperature=0.1,
-                        timeout_sec=self.cfg.steward_digest_timeout_seconds,
-                    )
-                    steward_eval_ms = round((time.monotonic() - t_st0) * 1000.0, 1)
+                    with self.recorder.span(
+                        "COORD.STEWARD",
+                        "steward_gpu_eval",
+                        turn_id=turn_id,
+                        meta={"gpu_lock_wait_ms": steward_wait_ms},
+                    ) as st_meta:
+                        t_st0 = time.monotonic()
+                        resp = self._post_chat_completion(
+                            host=self.cfg.steward_host,
+                            port=self.cfg.steward_port,
+                            messages=[
+                                {"role": "system", "content": _STEWARD_POSTTURN_DIGEST_PROMPT},
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(turn_record.get('created_at_epoch', time.time()))))}\n"
+                                        f"Channel: {turn_record.get('channel', 'TEXT')} | Tools used: {turn_record.get('tool_count', 0)}\n"
+                                        f"Active Open Loops: {json.dumps(loops_compact)}\n"
+                                        f"Operator: {user_txt[:760]}\n"
+                                        f"GemmaOS: {reply_txt[:760]}"
+                                    ),
+                                },
+                            ],
+                            enable_thinking=False,
+                            max_tokens=140,
+                            temperature=0.1,
+                            timeout_sec=self.cfg.steward_digest_timeout_seconds,
+                        )
+                        steward_eval_ms = round((time.monotonic() - t_st0) * 1000.0, 1)
+                        st_meta["steward_eval_ms"] = steward_eval_ms
                 raw_content = str(resp["choices"][0]["message"].get("content") or "")
                 parsed = _extract_first_json_object(raw_content)
             except (OSError, urllib.error.URLError, KeyError, ValueError):
@@ -816,13 +1022,13 @@ class CooperativeCoordinator:
             # Steward judged this exchange trivial/ephemeral: down-weight so it fades from active scene focus
             sal_est = round(min(0.12, 0.25 * pred_err), 4)
         else:
-            sal_est = round(
-                min(
-                    1.0,
-                    0.25 * pred_err + 0.25 * conseq + 0.25 * u_corr + 0.15 * c_loop + 0.10 * r_touch + (0.25 if pin_hv else 0.0),
-                ),
-                4,
+            raw_sig_sal = (
+                0.25 * pred_err + 0.25 * conseq + 0.25 * u_corr + 0.15 * c_loop + 0.10 * r_touch
             )
+            # Only lock into resident High-Value RAM Bank when genuinely anchored (commitments/corrections/decisions/tools)
+            if kind not in ("OPEN_LOOP", "CORRECTION", "DECISION") and int(turn_record.get("tool_count", 0)) == 0 and raw_sig_sal < 0.45:
+                pin_hv = False
+            sal_est = round(min(1.0, max(0.36 if should_store else 0.12, raw_sig_sal + (0.20 if pin_hv else 0.0))), 4)
         if turn_id > 0:
             try:
                 self.graph.update_dialogue_turn_digest(
@@ -867,14 +1073,19 @@ class CooperativeCoordinator:
         turn_record: Dict[str, Any],
         *,
         pre_ingested_node_id: Optional[str] = None,
-    ) -> threading.Thread:
-        th = threading.Thread(
-            target=self.digest_completed_turn,
-            kwargs={"turn_record": turn_record, "pre_ingested_node_id": pre_ingested_node_id},
-            daemon=True,
+    ) -> Optional[threading.Thread]:
+        """Enqueues completed turn into the ordered, voice-quiet-gap Steward FIFO worker."""
+        if self._closed.is_set():
+            return None
+        self._ensure_steward_worker()
+        self._steward_queue.put((dict(turn_record), pre_ingested_node_id))
+        self.recorder.emit(
+            "COORD.STEWARD",
+            "steward_enqueued",
+            turn_id=int(turn_record.get("turn_id") or 0),
+            meta={"queue_depth": self._steward_queue.qsize()},
         )
-        th.start()
-        return th
+        return self._steward_worker
 
     def run_executive_turn(
         self,
@@ -890,8 +1101,47 @@ class CooperativeCoordinator:
         temperature: float = 0.2,
         upstream_timings: Optional[Dict[str, Any]] = None,
         on_text_chunk: Optional[Callable[[str], None]] = None,
+        should_abort: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """PHASE_EXECUTIVE: Executive 26B-A4B with continuous Free-RAM temporal context & bwrap tools."""
+        with self._diag_lock:
+            self._executive_active += 1
+        try:
+            return self._run_executive_turn_body(
+                user_message,
+                attention_frame=attention_frame,
+                enable_thinking=enable_thinking,
+                enable_sandbox_tools=enable_sandbox_tools,
+                channel=channel,
+                persist_to_stream=persist_to_stream,
+                async_steward_digest=async_steward_digest,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                upstream_timings=upstream_timings,
+                on_text_chunk=on_text_chunk,
+                should_abort=should_abort,
+            )
+        finally:
+            with self._diag_lock:
+                self._executive_active = max(0, self._executive_active - 1)
+                self._last_executive_end_mono = time.monotonic()
+
+    def _run_executive_turn_body(
+        self,
+        user_message: str,
+        *,
+        attention_frame: Optional[Dict[str, Any]] = None,
+        enable_thinking: bool = False,
+        enable_sandbox_tools: Optional[bool] = None,
+        channel: str = "TEXT",
+        persist_to_stream: bool = True,
+        async_steward_digest: bool = True,
+        max_tokens: int = 1024,
+        temperature: float = 0.2,
+        upstream_timings: Optional[Dict[str, Any]] = None,
+        on_text_chunk: Optional[Callable[[str], None]] = None,
+        should_abort: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
         turn_t0 = time.monotonic()
         now_epoch = time.time()
         safe_message = scrub_potential_secrets(user_message)
@@ -908,16 +1158,26 @@ class CooperativeCoordinator:
         memory_frame_ms = round((time.monotonic() - t_mem0) * 1000.0, 2)
 
         # 1. 100% KV-Prefix-Stable System Message:
-        # Static Identity + Unified Voice/STT Rule + Tool Schemas + Sorted Rules + Sorted Open Loops +
-        # Query-Independent RAM-Pinned History + Block-Anchored Append-Only Dialogue Stream!
+        # Static Identity + Unified Voice/STT Rule + Tool Schemas + Epoch-Frozen Standing Rules +
+        # Epoch-Frozen RAM-Pinned History + Append-Only Dialogue Stream!
+        # (Volatile OPEN_COMMITMENT_LOOPS & mid-epoch rule additions live in the compact user tail
+        # so creating/refining/closing a loop NEVER invalidates 4,000+ tokens at token 1,750!)
         rules_list = sorted(str(r) for r in (frame.get("enforced_rules") or []) if r)
-        loops_list = sorted(
-            (
-                f"{lp.get('loop_id', '')}: {lp.get('summary', '')}"
-                for lp in (frame.get("open_loops") or [])
-                if isinstance(lp, dict)
-            )
-        )
+        cur_kv_ep = int(temporal_ctx.get("kv_epoch_id") or 0)
+        with self._diag_lock:
+            if cur_kv_ep != self._frozen_rules_epoch_id or not self._frozen_rules_list:
+                self._frozen_rules_epoch_id = cur_kv_ep
+                self._frozen_rules_list = list(rules_list)
+            frozen_rules = list(self._frozen_rules_list)
+        extra_rules = [r for r in rules_list if r not in frozen_rules]
+
+        loop_cap = 2 if ch == "VOICE" else 6
+        loop_char_cap = 100 if ch == "VOICE" else 170
+        loops_list = [
+            f"{lp.get('loop_id', '')}: {str(lp.get('summary', ''))[:loop_char_cap]}"
+            for lp in (frame.get("open_loops") or [])[:loop_cap]
+            if isinstance(lp, dict)
+        ]
         static_sys_parts: List[str] = [
             "You are Gemma-Prime (GemmaOS 26B-A4B Executive ML & Code Co-Architect running locally on Alan's 64 GB Jetson AGX Xavier; "
             f"voice wake-phrase: '{self.cfg.voice_wakeword_phrase}'). "
@@ -930,10 +1190,8 @@ class CooperativeCoordinator:
             "'waycor' -> 'wakeword', 'b wrap' -> 'bwrap', 'jim a prime' -> 'Gemma-Prime') without pedantic clarification unless an action would be destructive."
             + (_EXECUTIVE_TOOLS_PROMPT if tools_active else "")
         ]
-        if rules_list:
-            static_sys_parts.append("ENFORCED_STANDING_RULES:\n" + "\n".join(f"- {r}" for r in rules_list))
-        if loops_list:
-            static_sys_parts.append("OPEN_COMMITMENT_LOOPS:\n" + "\n".join(f"- {lp}" for lp in loops_list))
+        if frozen_rules:
+            static_sys_parts.append("ENFORCED_STANDING_RULES:\n" + "\n".join(f"- {r}" for r in frozen_rules))
         static_hist = str(temporal_ctx.get("static_prefix_block") or "").strip()
         if static_hist:
             static_sys_parts.append(static_hist)
@@ -941,21 +1199,33 @@ class CooperativeCoordinator:
 
         # 2. Compact Per-Turn User Envelope (~110-160 tokens on VOICE at the very tail of KV cache):
         prop = frame.get("proprioception") or {}
-        recall_cap = 3 if ch == "VOICE" else 6
-        rec_char_cap = 135 if ch == "VOICE" else 210
+        recall_cap = 2 if ch == "VOICE" else 6
+        rec_char_cap = 115 if ch == "VOICE" else 210
         recalls_raw = (frame.get("causal_recalls") or [])[:recall_cap]
         recall_lines = [
             f"- [{rc.get('kind', 'MEM')} {rc.get('node_id', '')}] {str(rc.get('summary', ''))[:rec_char_cap]}"
             for rc in recalls_raw
             if isinstance(rc, dict)
         ]
+        tail_block = str(temporal_ctx.get("dynamic_tail_block") or "")
+        if ch == "VOICE" and "\n" in tail_block:
+            # Keep only the 1-line temporal/RAM header on VOICE (pinned history is already in cached system prefix)
+            tail_block = tail_block.splitlines()[-1]
         user_env_parts: List[str] = [
             f"Scene (channel={ch}, mode={frame.get('mode', 'ARCHITECT_READ_ONLY')}, "
-            f"branch={prop.get('git_branch', 'unknown')}, {temporal_ctx.get('dynamic_tail_block', '')})"
+            f"branch={prop.get('git_branch', 'unknown')}, {tail_block})"
         ]
+        if extra_rules:
+            user_env_parts.append("NEW_STANDING_RULES:\n" + "\n".join(f"- {r}" for r in extra_rules))
+        if loops_list:
+            user_env_parts.append("OPEN_COMMITMENT_LOOPS:\n" + "\n".join(f"- {lp}" for lp in loops_list))
         if recall_lines:
             user_env_parts.append("ACTIVE_CAUSAL_RECALLS:\n" + "\n".join(recall_lines))
-        if frame.get("job_spine_active"):
+        low_msg = safe_message.lower()
+        want_spine = (ch != "VOICE") or any(
+            kw in low_msg for kw in ("task", "spine", "project", "work order", "inbox", "herdr", "agy", "codex", "status")
+        )
+        if want_spine and frame.get("job_spine_active"):
             spine_brief = "; ".join(
                 f"{t.get('task_id')}:{t.get('state')} ({str(t.get('title', ''))[:60]})"
                 for t in (frame.get("job_spine_active") or [])[:4]
@@ -987,10 +1257,19 @@ class CooperativeCoordinator:
         total_tool_ms = 0.0
         total_gpu_wait_ms = 0.0
         first_chunk_ms: Optional[float] = None
+        aborted_by_client = False
+        contended_with_phase = ""
 
         for step_idx in range(max_steps + 1):
+            if should_abort is not None and should_abort():
+                aborted_by_client = True
+                break
             step_t0 = time.monotonic()
+            step_ep0 = time.time()
+            prior_holder = self.arbiter.active_phase
             with self.arbiter.acquire_gpu_phase("PHASE_EXECUTIVE") as gpu_wait:
+                if float(gpu_wait) >= 5.0 and prior_holder:
+                    contended_with_phase = prior_holder
                 total_gpu_wait_ms += float(gpu_wait)
                 if on_text_chunk is not None:
                     resp = self._post_chat_completion_streaming(
@@ -1002,6 +1281,7 @@ class CooperativeCoordinator:
                         temperature=temperature,
                         timeout_sec=self.cfg.http_request_timeout_seconds,
                         on_text_chunk=on_text_chunk,
+                        should_abort=should_abort,
                     )
                 else:
                     resp = self._post_chat_completion(
@@ -1014,6 +1294,9 @@ class CooperativeCoordinator:
                         timeout_sec=self.cfg.http_request_timeout_seconds,
                     )
             step_ms = (time.monotonic() - step_t0) * 1000.0
+            step_ep1 = time.time()
+            if resp.get("_aborted_by_client"):
+                aborted_by_client = True
             if first_chunk_ms is None and resp.get("_first_chunk_mono") is not None:
                 first_chunk_ms = round((float(resp["_first_chunk_mono"]) - turn_t0) * 1000.0, 1)
 
@@ -1033,7 +1316,7 @@ class CooperativeCoordinator:
             c_tok = int(
                 usage.get("completion_tokens")
                 or timings.get("predicted_n")
-                or approx_tokens(content_str + reasoning_str)
+                or (approx_tokens(content_str + reasoning_str) if (content_str or reasoning_str) else 0)
             )
             if "prompt_ms" in timings or "predicted_ms" in timings:
                 pref_ms = float(timings.get("prompt_ms") or 0.0)
@@ -1047,6 +1330,35 @@ class CooperativeCoordinator:
             total_completion_tokens += c_tok
             total_prefill_ms += max(0.1, pref_ms)
             total_pred_ms += max(0.5, pred_ms)
+
+            step_kv_denom = max(1, cache_n + eval_p_n)
+            step_kv_hit = round(cache_n / float(step_kv_denom), 4) if cache_n > 0 else 0.0
+            self.recorder.emit(
+                "COORD.EXECUTIVE",
+                "executive_llm_step",
+                start_epoch=step_ep0,
+                end_epoch=step_ep1,
+                duration_ms=round(step_ms, 1),
+                meta={
+                    "channel": ch,
+                    "step": step_idx + 1,
+                    "gpu_lock_wait_ms": round(float(gpu_wait), 2),
+                    "contended_with_phase": contended_with_phase,
+                    "cached_tokens": cache_n,
+                    "eval_prompt_tokens": eval_p_n,
+                    "kv_hit_ratio": step_kv_hit,
+                    "kv_epoch_id": temporal_ctx.get("kv_epoch_id", 0),
+                    "kv_epoch_rolled": bool(temporal_ctx.get("kv_epoch_rolled", False)),
+                    "prefill_ms": round(pref_ms, 1),
+                    "decode_ms": round(pred_ms, 1),
+                    "first_chunk_ms": first_chunk_ms,
+                    "completion_tokens": c_tok,
+                    "tokens_per_sec": round((c_tok * 1000.0) / max(1.0, pred_ms), 1),
+                    "aborted_by_client": aborted_by_client,
+                },
+            )
+            if aborted_by_client:
+                break
 
             parsed_call = extract_executive_tool_call(content_str) if (tools_active and step_idx < max_steps) else None
             if parsed_call is None:
@@ -1078,7 +1390,7 @@ class CooperativeCoordinator:
             )
             messages.append({"role": "user", "content": follow_up})
 
-        if not content_str and reasoning_str:
+        if not aborted_by_client and not content_str and reasoning_str:
             # Thinking trace hit max_tokens before closing </thought> (common after rich web_search/tool_result).
             # Run a fast deterministic enable_thinking=False finalization pass so the operator always receives
             # a clean grounded answer instead of a raw truncated thinking dump.
@@ -1141,7 +1453,9 @@ class CooperativeCoordinator:
         )
 
         turn_id = 0
-        if persist_to_stream and safe_message.strip():
+        # If barged-in before any spoken clause was produced, skip persisting an empty turn
+        should_persist = persist_to_stream and bool(safe_message.strip()) and (not aborted_by_client or bool(content_str))
+        if should_persist:
             recalls_cnt = len(frame.get("causal_recalls") or [])
             pre_node = frame.get("pre_ingested_node_id")
             turn_rec = self.graph.append_dialogue_turn(
@@ -1155,7 +1469,7 @@ class CooperativeCoordinator:
                 tokens_per_sec=tok_per_sec,
                 recalled_count=recalls_cnt,
                 tool_count=len(tool_trace),
-                salience_score=0.75 if pre_node else 0.25,
+                salience_score=0.75 if pre_node else 0.38,
                 pinned_high_value=bool(pre_node or tool_trace),
                 digest_node_id=pre_node,
                 pipeline_timings=pipeline_timings,
@@ -1168,6 +1482,9 @@ class CooperativeCoordinator:
                     self.digest_completed_turn_async(turn_rec, pre_ingested_node_id=pre_node)
                 else:
                     self.digest_completed_turn(turn_rec, pre_ingested_node_id=pre_node)
+        elif persist_to_stream and aborted_by_client:
+            # Reset dirty compose latch so the next turn reuses the untouched KV epoch cleanly
+            self.ram_context._kv_epoch_dirty_after_compose = False
 
         denom_kv = max(1, total_cached_tokens + total_eval_prompt_tokens)
         kv_hit_ratio = round(total_cached_tokens / float(denom_kv), 4) if total_cached_tokens > 0 else 0.0
@@ -1182,6 +1499,8 @@ class CooperativeCoordinator:
                     "cached_tokens": total_cached_tokens,
                     "eval_prompt_tokens": total_eval_prompt_tokens,
                     "kv_hit_ratio": kv_hit_ratio,
+                    "kv_epoch_id": temporal_ctx.get("kv_epoch_id", 0),
+                    "kv_epoch_rolled": bool(temporal_ctx.get("kv_epoch_rolled", False)),
                     "prefill_ms": round(total_prefill_ms, 1),
                     "first_chunk_ms": first_chunk_ms,
                     "decode_ms": round(total_pred_ms, 1),
@@ -1189,6 +1508,7 @@ class CooperativeCoordinator:
                     "completion_tokens": total_completion_tokens,
                     "tokens_per_sec": tok_per_sec,
                     "tool_steps": len(tool_trace),
+                    "aborted_by_client": aborted_by_client,
                 }
             )
 

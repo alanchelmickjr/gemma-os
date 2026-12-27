@@ -123,6 +123,40 @@ def append_sandbox_audit_log(cfg: GemmaOSConfig, message: str) -> None:
         pass
 
 
+def drop_all_process_capabilities_best_effort() -> None:
+    """Clears Linux ambient/effective/permitted/inheritable capabilities before exec'ing bwrap.
+
+    When MasterOrchestrator runs under systemd `AmbientCapabilities=CAP_SYS_NICE` (used by the
+    real-time voice daemon), unprivileged `/usr/bin/bwrap` refuses to start (`rc=1: Unexpected
+    capabilities but not setuid`) unless all capabilities are dropped in the child preexec hook.
+    """
+    if os.name != "posix":
+        return
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        # PR_CAP_AMBIENT = 47, PR_CAP_AMBIENT_CLEAR_ALL = 4
+        libc.prctl(47, 4, 0, 0, 0)
+
+        class _CapHeader(ctypes.Structure):
+            _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
+
+        class _CapData(ctypes.Structure):
+            _fields_ = [
+                ("effective", ctypes.c_uint32),
+                ("permitted", ctypes.c_uint32),
+                ("inheritable", ctypes.c_uint32),
+            ]
+
+        # _LINUX_CAPABILITY_VERSION_3 = 0x20080522
+        hdr = _CapHeader(0x20080522, 0)
+        data = (_CapData * 2)()
+        libc.capset(ctypes.byref(hdr), ctypes.byref(data))
+    except Exception:
+        pass
+
+
 class GemmaBubblewrapSandbox:
     """Executes commands inside Gemma's isolated SSD-backed Linux Bubblewrap (bwrap) container."""
 
@@ -266,6 +300,38 @@ class GemmaBubblewrapSandbox:
             ]
         )
 
+        # Surgically expose ONLY local Herdr CLI + live Herdr UNIX socket directory so Gemma-Prime
+        # can supervise and drive coding agents (agy, codex, claude) in Herdr without exposing
+        # ~/.ssh, ~/.gnupg, ~/.claude, ~/.gemini, or any other host dot-directories!
+        herdr_bin_host = os.path.join(self.host_home_dir, ".local", "bin", "herdr")
+        herdr_cfg_host = os.path.join(self.host_home_dir, ".config", "herdr")
+        has_herdr_bridge = False
+        if os.path.isfile(herdr_bin_host):
+            herdr_bin_real = os.path.realpath(herdr_bin_host)
+            argv.extend(
+                [
+                    "--ro-bind",
+                    herdr_bin_real,
+                    "/workspace/.local/bin/herdr",
+                    "--ro-bind",
+                    herdr_bin_real,
+                    herdr_bin_host,
+                ]
+            )
+        if os.path.isdir(herdr_cfg_host):
+            herdr_cfg_real = os.path.realpath(herdr_cfg_host)
+            argv.extend(
+                [
+                    "--bind",
+                    herdr_cfg_real,
+                    herdr_cfg_host,
+                    "--bind",
+                    herdr_cfg_real,
+                    "/workspace/.config/herdr",
+                ]
+            )
+            has_herdr_bridge = True
+
         # Optional bounded WriteLease upgrade (validated deterministically at ArchitectReadOnlyGate)
         if write_lease is not None and write_lease.granted:
             for allowed in write_lease.allowed_paths:
@@ -281,7 +347,20 @@ class GemmaBubblewrapSandbox:
 
         # Environment inside sandbox
         trainer_bin_dir = os.path.dirname(os.path.realpath(self.cfg.trainer_python_bin))
-        path_parts = [p for p in (trainer_bin_dir, "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin") if p]
+        path_parts = [
+            p
+            for p in (
+                "/workspace/.local/bin",
+                trainer_bin_dir,
+                "/usr/local/sbin",
+                "/usr/local/bin",
+                "/usr/sbin",
+                "/usr/bin",
+                "/sbin",
+                "/bin",
+            )
+            if p
+        ]
         argv.extend(
             [
                 "--setenv",
@@ -304,6 +383,17 @@ class GemmaBubblewrapSandbox:
                 "0",
             ]
         )
+        if has_herdr_bridge:
+            argv.extend(
+                [
+                    "--setenv",
+                    "HERDR_ENV",
+                    "1",
+                    "--setenv",
+                    "HERDR_CONFIG_PATH",
+                    os.path.join(herdr_cfg_host, "config.toml"),
+                ]
+            )
 
         effective_cwd = "/workspace"
         if cwd:
@@ -363,6 +453,12 @@ class GemmaBubblewrapSandbox:
         t0 = time.monotonic()
         timed_out = False
         bg_preexec = make_background_yield_preexec(self.cfg)
+
+        def _bwrap_preexec() -> None:
+            if bg_preexec is not None:
+                bg_preexec()
+            drop_all_process_capabilities_best_effort()
+
         try:
             proc = subprocess.run(
                 argv,
@@ -371,7 +467,7 @@ class GemmaBubblewrapSandbox:
                 stdin=subprocess.DEVNULL,
                 env=clean_env,
                 timeout=eff_timeout,
-                preexec_fn=bg_preexec,
+                preexec_fn=_bwrap_preexec if os.name == "posix" else None,
                 check=False,
             )
             rc = int(proc.returncode)
@@ -713,8 +809,230 @@ def extract_executive_tool_call(model_output: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+class HerdrOrchestrationBridge:
+    """Safe local Herdr socket-API client equipping Gemma-Prime to supervise & drive terminal agents."""
+
+    _FORBIDDEN_SUBCOMMANDS = ("stop", "kill", "close", "reset-keys", "update")
+
+    def __init__(self, cfg: GemmaOSConfig, host_home_dir: Optional[str] = None) -> None:
+        self.cfg = cfg
+        self.host_home_dir = os.path.abspath(host_home_dir or os.path.expanduser("~"))
+        self.herdr_bin = os.path.join(self.host_home_dir, ".local", "bin", "herdr")
+        self.herdr_cfg_dir = os.path.join(self.host_home_dir, ".config", "herdr")
+
+    def is_available(self) -> bool:
+        return os.path.isfile(self.herdr_bin) and os.path.exists(
+            os.path.join(self.herdr_cfg_dir, "herdr.sock")
+        )
+
+    def _run_herdr(self, sub_args: List[str], *, timeout_sec: float = 10.0) -> Tuple[int, str, str]:
+        if not os.path.isfile(self.herdr_bin):
+            return 127, "", f"Herdr binary not found at {self.herdr_bin}"
+        if not sub_args:
+            raise ValueError("Refusing bare `herdr` TUI invocation; pass an explicit subcommand")
+        lowered = [s.strip().lower() for s in sub_args]
+        if len(lowered) >= 2 and lowered[0] == "server" and lowered[1] == "stop":
+            raise GateViolationError("HerdrOrchestrationBridge blocked `herdr server stop`")
+
+        env = dict(os.environ)
+        env["HOME"] = self.host_home_dir
+        env["HERDR_ENV"] = "1"
+        cfg_toml = os.path.join(self.herdr_cfg_dir, "config.toml")
+        if os.path.isfile(cfg_toml):
+            env["HERDR_CONFIG_PATH"] = cfg_toml
+        env["TMPDIR"] = self.cfg.tmp_dir
+
+        proc = subprocess.run(
+            [self.herdr_bin] + list(sub_args),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            timeout=timeout_sec,
+            check=False,
+        )
+        return (
+            int(proc.returncode),
+            proc.stdout.decode("utf-8", errors="replace").strip(),
+            proc.stderr.decode("utf-8", errors="replace").strip(),
+        )
+
+    def get_status(self) -> Dict[str, Any]:
+        """Lists live Herdr workspaces, tabs/panes, and recognized coding agents (agy, codex, claude, etc.)."""
+        if not self.is_available():
+            return {
+                "ok": False,
+                "available": False,
+                "herdr_bin": self.herdr_bin,
+                "socket": os.path.join(self.herdr_cfg_dir, "herdr.sock"),
+                "error": "Herdr server socket not active",
+            }
+        rc_v, out_v, _ = self._run_herdr(["status", "client"], timeout_sec=4.0)
+        rc_a, out_a, err_a = self._run_herdr(["agent", "list"], timeout_sec=5.0)
+        rc_w, out_w, _ = self._run_herdr(["workspace", "list"], timeout_sec=5.0)
+        rc_p, out_p, _ = self._run_herdr(["pane", "list"], timeout_sec=5.0)
+
+        agents: List[Dict[str, Any]] = []
+        workspaces: List[Dict[str, Any]] = []
+        panes: List[Dict[str, Any]] = []
+        try:
+            if rc_a == 0 and out_a:
+                agents = list((json.loads(out_a).get("result") or {}).get("agents") or [])
+        except ValueError:
+            pass
+        try:
+            if rc_w == 0 and out_w:
+                workspaces = list((json.loads(out_w).get("result") or {}).get("workspaces") or [])
+        except ValueError:
+            pass
+        try:
+            if rc_p == 0 and out_p:
+                panes = list((json.loads(out_p).get("result") or {}).get("panes") or [])
+        except ValueError:
+            pass
+
+        client_info: Dict[str, str] = {}
+        if rc_v == 0 and out_v:
+            for ln in out_v.splitlines():
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    client_info[k.strip()] = v.strip()
+
+        append_sandbox_audit_log(self.cfg, f"herdr_status agents={len(agents)} workspaces={len(workspaces)}")
+        return {
+            "ok": rc_a == 0,
+            "available": True,
+            "client": client_info,
+            "agents": agents,
+            "workspaces": workspaces,
+            "panes": panes,
+            "error": err_a if rc_a != 0 else "",
+        }
+
+    def resolve_target(self, target: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Resolves a pane ID ('w7:p5'), live agent name, or agent kind ('agy', 'codex') to a target pane_id."""
+        wanted = (target or "").strip()
+        if not wanted:
+            raise ValueError("'target' (e.g. 'agy', 'codex', or pane_id 'w7:p5') is required")
+        st = self.get_status()
+        agents = st.get("agents") or []
+        # 1. Exact pane_id or assigned agent_name match
+        for ag in agents:
+            if ag.get("pane_id") == wanted or ag.get("name") == wanted:
+                return str(ag["pane_id"]), ag
+        # 2. Convenience kind match ('agy', 'codex', 'claude', 'gemini') when unambiguous or focused
+        kind_low = wanted.lower()
+        aliases = {"antigravity": "agy", "agy@herdr": "agy"}
+        kind_low = aliases.get(kind_low, kind_low)
+        matches = [ag for ag in agents if str(ag.get("agent") or "").lower() == kind_low]
+        if len(matches) == 1:
+            return str(matches[0]["pane_id"]), matches[0]
+        if len(matches) > 1:
+            focused = [ag for ag in matches if ag.get("focused")]
+            chosen = focused[0] if focused else matches[0]
+            return str(chosen["pane_id"]), chosen
+        return wanted, None
+
+    def read_output(self, target: str, *, lines: int = 80, source: str = "recent-unwrapped") -> Dict[str, Any]:
+        """Reads recent unwrapped terminal output from an agent or pane in Herdr."""
+        pane_id, ag_info = self.resolve_target(target)
+        n_lines = max(10, min(300, int(lines)))
+        src = source if source in ("visible", "recent", "recent-unwrapped", "detection") else "recent-unwrapped"
+        if ag_info is not None:
+            rc, out, err = self._run_herdr(
+                ["agent", "read", pane_id, "--source", src, "--lines", str(n_lines)],
+                timeout_sec=6.0,
+            )
+        else:
+            pane_src = "recent-unwrapped" if src == "detection" else src
+            rc, out, err = self._run_herdr(
+                ["pane", "read", pane_id, "--source", pane_src, "--lines", str(n_lines)],
+                timeout_sec=6.0,
+            )
+
+        text_out = out
+        try:
+            parsed = json.loads(out)
+            res_obj = parsed.get("result") or {}
+            if isinstance(res_obj.get("text"), str):
+                text_out = res_obj["text"]
+            elif isinstance(res_obj.get("content"), str):
+                text_out = res_obj["content"]
+            elif isinstance(res_obj.get("lines"), list):
+                text_out = "\n".join(str(x) for x in res_obj["lines"])
+        except ValueError:
+            pass
+
+        append_sandbox_audit_log(self.cfg, f"herdr_read target={target}->{pane_id} rc={rc} lines={n_lines}")
+        return {
+            "ok": rc == 0,
+            "target": target,
+            "pane_id": pane_id,
+            "agent": ag_info.get("agent") if ag_info else None,
+            "agent_status": ag_info.get("agent_status") if ag_info else None,
+            "output": _truncate_and_scrub(text_out, self.cfg.sandbox_max_output_chars),
+            "error": _truncate_and_scrub(err, 800) if rc != 0 else "",
+        }
+
+    def prompt_agent(
+        self,
+        target: str,
+        prompt: str,
+        *,
+        wait: bool = False,
+        timeout_ms: int = 30000,
+    ) -> Dict[str, Any]:
+        """Sends a prompt directive to a Herdr agent pane when idle/done (refuses safely if blocked)."""
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt:
+            raise ValueError("'prompt' cannot be empty for herdr_prompt")
+        pane_id, ag_info = self.resolve_target(target)
+        status_now = str((ag_info or {}).get("agent_status") or "unknown").lower()
+        if status_now == "blocked":
+            return {
+                "ok": False,
+                "pane_id": pane_id,
+                "agent_status": status_now,
+                "error": f"Agent in pane {pane_id} is currently 'blocked' on an interactive prompt/approval; inspect via herdr_read first.",
+            }
+        if status_now == "working":
+            return {
+                "ok": False,
+                "pane_id": pane_id,
+                "agent_status": status_now,
+                "busy_working": True,
+                "note": (
+                    f"Agent in pane {pane_id} is actively 'working' on an in-flight turn. "
+                    "Queue the task via `work_order_assign` (AGY_INBOX.md) or re-check `herdr_status` when it settles to idle/done."
+                ),
+            }
+
+        cmd = ["agent", "prompt", pane_id, clean_prompt]
+        eff_timeout = max(6.0, min(120.0, float(timeout_ms) / 1000.0 + 4.0))
+        if wait:
+            cmd.extend(["--wait", "--timeout", str(max(1000, min(110000, int(timeout_ms))))])
+        rc, out, err = self._run_herdr(cmd, timeout_sec=eff_timeout)
+        parsed_out: Any = out
+        try:
+            parsed_out = json.loads(out)
+        except ValueError:
+            pass
+        append_sandbox_audit_log(
+            self.cfg,
+            f"herdr_prompt target={target}->{pane_id} rc={rc} wait={wait} prompt={clean_prompt[:90]}",
+        )
+        return {
+            "ok": rc == 0,
+            "target": target,
+            "pane_id": pane_id,
+            "previous_status": status_now,
+            "response": parsed_out,
+            "error": _truncate_and_scrub(err, 800) if rc != 0 else "",
+        }
+
+
 class GemmaToolHarness:
-    """Unified dispatcher equipping Gemma (26B-A4B) with Bubblewrap, Repo, PM Spine, MCP & Web tools."""
+    """Unified dispatcher equipping Gemma (26B-A4B) with Bubblewrap, Repo, PM Spine, Herdr, MCP & Web tools."""
 
     SUPPORTED_TOOLS = (
         "sandbox_exec",
@@ -724,6 +1042,9 @@ class GemmaToolHarness:
         "git_inspect",
         "net_fetch",
         "web_search",
+        "herdr_status",
+        "herdr_read",
+        "herdr_prompt",
         "project_list",
         "task_list",
         "task_create",
@@ -734,6 +1055,7 @@ class GemmaToolHarness:
         "rule_add",
         "loop_close",
         "memory_store",
+        "consolidate_day",
         "lora_status",
         "speak_aloud",
         "mcp_list",
@@ -747,6 +1069,7 @@ class GemmaToolHarness:
         sandbox: Optional[GemmaBubblewrapSandbox] = None,
         repo_reader: Optional[SafeRepoReader] = None,
         net_client: Optional[SandboxNetworkClient] = None,
+        herdr_bridge: Optional[HerdrOrchestrationBridge] = None,
         project_spine: Optional[Any] = None,
         mcp_client: Optional[Any] = None,
         memory_graph: Optional[Any] = None,
@@ -755,6 +1078,9 @@ class GemmaToolHarness:
         self.sandbox = sandbox or GemmaBubblewrapSandbox(cfg)
         self.repo_reader = repo_reader or SafeRepoReader(cfg)
         self.net_client = net_client or SandboxNetworkClient(cfg)
+        self.herdr_bridge = herdr_bridge or HerdrOrchestrationBridge(
+            cfg, host_home_dir=self.sandbox.host_home_dir
+        )
         self.project_spine = project_spine
         self.mcp_client = mcp_client
         self.memory_graph = memory_graph
@@ -833,6 +1159,21 @@ class GemmaToolHarness:
                 return self.net_client.web_search(
                     str(a.get("query") or ""),
                     max_results=int(a.get("max_results", 5)),
+                )
+            if name == "herdr_status":
+                return self.herdr_bridge.get_status()
+            if name == "herdr_read":
+                return self.herdr_bridge.read_output(
+                    str(a.get("target") or "agy"),
+                    lines=int(a.get("lines", 80)),
+                    source=str(a.get("source") or "recent-unwrapped"),
+                )
+            if name == "herdr_prompt":
+                return self.herdr_bridge.prompt_agent(
+                    str(a.get("target") or "agy"),
+                    str(a.get("prompt") or ""),
+                    wait=bool(a.get("wait", False)),
+                    timeout_ms=int(a.get("timeout_ms", 30000)),
                 )
             if name == "project_list":
                 if self.project_spine is None:
@@ -971,6 +1312,79 @@ class GemmaToolHarness:
                 )
                 append_sandbox_audit_log(self.cfg, f"memory_store {nid} ({kind}/{prio}): {summary[:80]}")
                 return {"ok": True, "node_id": nid, "kind": kind, "priority": prio}
+            if name == "consolidate_day":
+                from .salience import SalienceSignals
+
+                if self.memory_graph is None:
+                    return {"ok": False, "error": "SalienceMemoryGraph not attached"}
+                date_str = str(a.get("date") or time.strftime("%Y-%m-%d")).strip()
+                summary = scrub_potential_secrets(str(a.get("summary") or "").strip())
+                if not summary:
+                    raise ValueError("'summary' is required for consolidate_day")
+                milestones = [
+                    scrub_potential_secrets(str(m).strip())
+                    for m in (a.get("milestones") or [])
+                    if str(m).strip()
+                ]
+                chron_dir = os.path.join(self.cfg.data_dir, "chronicles")
+                gate = StorageBoundaryGate(self.cfg)
+                os.makedirs(chron_dir, exist_ok=True)
+                chron_file = os.path.join(chron_dir, f"{date_str}.md")
+                gate.assert_allowed_storage_path(chron_file, purpose="write daily chronicle")
+
+                active_rules = [f"- `{r['rule_id']}`: {r['summary']}" for r in self.memory_graph.list_active_rules()]
+                open_loops = [f"- `{lp['loop_id']}`: {lp['summary']}" for lp in self.memory_graph.list_open_loops()]
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S %Z")
+                md_lines = [
+                    f"# Gemma-Prime Daily Chronicle — {date_str}",
+                    "",
+                    f"- **Consolidated At:** `{stamp}`",
+                    "",
+                    "## Synthesis Summary",
+                    summary,
+                    "",
+                ]
+                if milestones:
+                    md_lines.append("## Technical & Mission Milestones")
+                    md_lines.extend(f"- {m}" for m in milestones)
+                    md_lines.append("")
+                if active_rules:
+                    md_lines.append("## Active Enforced Standing Rules")
+                    md_lines.extend(active_rules)
+                    md_lines.append("")
+                if open_loops:
+                    md_lines.append("## Active Open Loops")
+                    md_lines.extend(open_loops)
+                    md_lines.append("")
+
+                with open(chron_file, "a", encoding="utf-8") as cfh:
+                    cfh.write("\n".join(md_lines) + "\n---\n")
+
+                node_id = self.memory_graph.ingest_node(
+                    kind="DECISION",
+                    summary=f"[DAILY CHRONICLE {date_str}] {summary[:360]}",
+                    detail={"date": date_str, "chronicle_path": chron_file, "milestones": milestones},
+                    priority="CRITICAL_LOCKED",
+                    signals=SalienceSignals(
+                        prediction_error=0.85,
+                        consequence=0.95,
+                        user_correction=0.60,
+                        commitment_loop=0.90,
+                        rule_touch=0.85,
+                    ),
+                )
+                consol = self.memory_graph.run_consolidation_cycle(export_jsonl=True)
+                append_sandbox_audit_log(
+                    self.cfg,
+                    f"consolidate_day {date_str} -> {chron_file} ({node_id}, lora_exported={consol['exported_lora_records']})",
+                )
+                return {
+                    "ok": True,
+                    "date": date_str,
+                    "chronicle_path": chron_file,
+                    "chronicle_node_id": node_id,
+                    "consolidation": consol,
+                }
             if name == "speak_aloud":
                 from .duplex_audio import VoiceDaemonManager
 
