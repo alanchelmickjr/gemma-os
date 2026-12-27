@@ -24,9 +24,10 @@ from .gates import StorageBoundaryGate
 from .mcp_client import OutboundMcpClientHub
 from .memory_graph import PRIORITY_TIERS, SalienceMemoryGraph
 from .project_spine import ProjectJobSpine
-from .proprioception import ProprioceptiveSnapshot
+from .proprioception import ProprioceptiveSnapshot, proprioceptive_similarity
 from .ram_context import FreeRamContextManager, approx_tokens
-from .salience import SalienceSignals
+from .realtime_trainer import weighted_cosine_similarity
+from .salience import SalienceSignals, pack_f32, retained_salience, unpack_f32
 from .sandbox import GemmaToolHarness, extract_executive_tool_call
 from .vault import scrub_potential_secrets
 from .wakeword import is_voice_precedence_active
@@ -56,12 +57,13 @@ _STEWARD_POSTTURN_DIGEST_PROMPT = (
 )
 
 _EXECUTIVE_TOOLS_PROMPT = (
-    "\n\nBUBBLEWRAP SANDBOX, HERDR AGENT HARNESS, PROJECT/TASK JOB SPINE, MCP CLIENT & LAN/INTERNET TOOLS:\n"
-    "You have an isolated Linux Bubblewrap (`bwrap`) sandbox (`/workspace` & `/tmp` on SSD RW; `/home/robot/<repo>` & SSD repos RO; "
-    "local `herdr` v0.8.2 binary & `/home/robot/.config/herdr/herdr.sock` bridged with `HERDR_ENV=1`), "
-    "a direct Herdr PM & Pacer Bridge (`herdr_status`, `herdr_read`, `herdr_prompt`), "
+    "\n\nWHITE HOUSE RED PHONE HOTLINE, BUBBLEWRAP SANDBOX, PROJECT/TASK SPINE, MCP CLIENT & LAN/INTERNET TOOLS:\n"
+    "You have an ALWAYS-ANSWERING White House Red Phone Hotline (`red_phone`) directly wired into `herdr` v0.8.2 (`agy` = Antigravity, `codex`, `claude`), "
+    "an isolated Linux Bubblewrap (`bwrap`) sandbox (`/workspace` & `/tmp` on SSD RW; `/home/robot/<repo>` & SSD repos RO), "
     "a relational Project/Repo & AI PM Job Spine, an outbound MCP Client Hub, and full LAN + Internet access.\n"
-    "When you need live facts or want to supervise/drive agents & tasks, emit ONLY ONE `<tool_call>` block and stop:\n"
+    "When you need live facts, security/code engineering, or want to ring Antigravity (`agy`), emit ONLY ONE `<tool_call>` block and stop:\n"
+    '  <tool_call>{"tool": "red_phone", "args": {"message": "Audit dashboard CSRF/security and report findings", "target": "agy", "wait_for_reply": true}}</tool_call>\n'
+    '  <tool_call>{"tool": "red_phone_history", "args": {"limit": 10}}</tool_call>\n'
     '  <tool_call>{"tool": "herdr_status", "args": {}}</tool_call>\n'
     '  <tool_call>{"tool": "herdr_read", "args": {"target": "agy", "lines": 80}}</tool_call>\n'
     '  <tool_call>{"tool": "herdr_prompt", "args": {"target": "agy", "prompt": "Read AGY_INBOX.md and execute WO-005", "wait": false}}</tool_call>\n'
@@ -87,14 +89,12 @@ _EXECUTIVE_TOOLS_PROMPT = (
     '  <tool_call>{"tool": "mcp_call", "args": {"server": "name", "tool": "tool_name", "arguments": {}}}</tool_call>\n'
     '  <tool_call>{"tool": "net_fetch", "args": {"url": "https://example.com", "method": "GET"}}</tool_call>\n'
     '  <tool_call>{"tool": "web_search", "args": {"query": "topic", "max_results": 4}}</tool_call>\n'
-    "MANDATORY LIVE TOOL, HERDR PM & SUPERVISION RULES:\n"
-    "1. Whenever the operator asks for today's news, latest updates, web research, or to find/search something online, "
-    "you MUST emit a fresh `web_search` (and optionally `net_fetch`) `<tool_call>` FIRST—NEVER recycle prior conversation turns or answer from memory.\n"
-    "2. Whenever the operator states a `new rule:` or asks to register an enforced rule, emit a `rule_add` `<tool_call>`.\n"
-    "3. AI PM, PACER & HERDR SUPERVISION PROTOCOL: You are Alan's Co-Architect, PM, and Pacer driving terminal coding agents (`agy` = Antigravity, `codex`, `claude`) inside local `herdr` (v0.8.2). "
-    "Use `herdr_status` to inspect live panes & `agent_status` (`idle`, `working`, `blocked`, `done`), `herdr_read` (`target`: `'agy'`, `'codex'`, or pane ID like `'w7:p5'`) to read their terminal output, "
-    "`work_order_assign` to write structured specs into `/home/robot/gemma-os/data/work_orders/AGY_INBOX.md`, and `herdr_prompt` to dispatch directives directly into an `idle`/`done` agent pane (never run bare `herdr` TUI or `herdr server stop`). "
-    "When an agent finishes work (`VERIFYING` / `done`), inspect via `herdr_read`, `git_inspect`, or `repo_read` and approve or request changes via `work_order_review`.\n"
+    "MANDATORY RED PHONE, ZERO-STALL EXECUTION & LIVE TOOL RULES:\n"
+    "1. WHITE HOUSE RED PHONE (`red_phone`): You ALWAYS have a live direct phone to Antigravity (`agy` in `herdr`). NEVER claim you cannot talk to `agy`/Gemini in the terminal. "
+    "Use `red_phone` (which automatically delivers, waits, or spools if `agy` is mid-turn—zero dropped calls!) whenever you want `agy` to run deep security analysis, code surgery, attention/memory tuning, or Work Orders (`work_order_assign` also auto-rings `agy`).\n"
+    "2. ZERO-STALL / NO PERMISSION-BEGGING CONTRACT: Never argue with or second-guess Alan's direct directives, never spiral into apologies/babble, and NEVER end turns stalling for permission ('Should I proceed?', 'Do you want me to dispatch agy?') when the objective is clear—EXECUTE the tool or `red_phone` call immediately and deliver crisp results. "
+    "Offer a brief 1-2 sentence objective perspective check ONLY if a step directly conflicts with active standing rules or mission goals, while keeping momentum.\n"
+    "3. Whenever the operator asks for today's news, latest updates, or web research, emit a fresh `web_search` `<tool_call>` FIRST. Whenever a `new rule:` is stated, emit `rule_add`.\n"
     "Wait for `<tool_result>` before answering. If no tool is needed, answer directly without `<tool_call>`."
 )
 
@@ -174,37 +174,56 @@ def _extract_first_json_object(raw: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def classify_operator_intent(user_text: str) -> str:
+    """Fast (<0.2 ms) deterministic intent mode tag preventing permission-stalling & hallucinated drift."""
+    low = f" {(user_text or '').lower().strip()} "
+    if any(
+        w in low
+        for w in ("security", "coffee shop", "tailnet", "tailscale", "csrf", "vulnerability", "firewall", "attack", "ssrf")
+    ):
+        return "SECURITY_AUDIT"
+    if any(
+        w in low
+        for w in ("red phone", "herdr", " agy ", "agent 0", "talk to gemini", "communicate with", "codex")
+    ):
+        return "RED_PHONE_SYNC"
+    if any(
+        w in low
+        for w in ("what do you think", "perspective", "am i missing", "pros and cons", "sanity check")
+    ):
+        return "PERSPECTIVE_CHECK"
+    return "DIRECT_EXECUTE"
+
+
 def deterministic_signal_heuristics(user_text: str, last_exit_code: int = 0) -> Dict[str, Any]:
-    """Fast (<1 ms) deterministic anchor detector running ahead of Steward E4B."""
+    """Fast (<1 ms) deterministic anchor detector running ahead of Steward E4B.
+
+    Restricts deterministic pre-turn OPEN_LOOP creation to explicit operator commitments/reminders
+    so conversational/figurative phrases ('we need to take the blinders off...') never lock in
+    false-positive immortal open loops before Steward digests the completed exchange.
+    """
     lower = f" {user_text.lower().strip()} "
     corr_markers = (" no ", " no,", "wrong", "stop ", "don't ", "do not ", "never ", "fix that", "instead")
-    loop_markers = (
-        "todo",
-        "remember to",
-        "remember that",
+    explicit_loop_markers = (
+        "todo:",
+        "todo ",
+        "remember to ",
+        "remember that ",
         "remind me",
         "don't forget",
         "dont forget",
         "open loop",
-        "next we need",
-        "we need to",
-        "i need to",
-        "i will ",
-        "i'll ",
-        "tomorrow",
-        "tonight",
-        "next week",
-        "follow up",
-        "later we must",
+        "i will order",
+        "i'll order",
+        "follow up on",
     )
-    rule_markers = (" rule", "always ", "never ", "policy", "non-negotiable", "must not")
+    rule_markers = ("new rule", "standing rule", "always ", "never ", "non-negotiable", "must not")
 
     has_corr = any(m in lower for m in corr_markers)
-    # Avoid classifying pure questions ("what do I need to do tomorrow?") as new commitments!
     is_question_only = user_text.strip().endswith("?") and any(
         q in lower for q in (" what ", " when ", " did i ", " do you ")
-    ) and "i will " not in lower and "remember that" not in lower
-    has_loop = (not is_question_only) and any(m in lower for m in loop_markers)
+    ) and "remember that" not in lower
+    has_loop = (not is_question_only) and any(m in lower for m in explicit_loop_markers)
     has_rule = any(m in lower for m in rule_markers)
     has_fault = last_exit_code != 0 or any(w in lower for w in (" error", "crash", "failed", " oom", " nan "))
 
@@ -216,6 +235,7 @@ def deterministic_signal_heuristics(user_text: str, last_exit_code: int = 0) -> 
 
     return {
         "scene_summary": user_text.strip()[:220],
+        "intent_mode": classify_operator_intent(user_text),
         "prediction_error": 0.40,
         "consequence": 0.85 if has_fault else 0.0,
         "user_correction": 0.95 if has_corr else 0.0,
@@ -381,6 +401,37 @@ def _append_steward_audit_log(cfg: GemmaOSConfig, msg: str) -> None:
             fh.write(f"[{stamp}] [STEWARD] {safe}\n")
     except OSError:
         pass
+
+
+_ATTENTION_AUDIT_MAX_BYTES = 8 * 1024 * 1024
+
+
+def append_attention_audit_jsonl(cfg: GemmaOSConfig, stage: str, payload: Dict[str, Any]) -> str:
+    """Writes Stage-1 structured attention/prompt/digest audit telemetry on the verified SSD."""
+    gate = StorageBoundaryGate(cfg)
+    os.makedirs(cfg.log_dir, exist_ok=True)
+    audit_path = os.path.join(cfg.log_dir, "attention_audit.jsonl")
+    gate.assert_allowed_storage_path(audit_path, purpose="write attention_audit.jsonl")
+    try:
+        if os.path.isfile(audit_path) and os.path.getsize(audit_path) > _ATTENTION_AUDIT_MAX_BYTES:
+            os.replace(audit_path, audit_path + ".1")
+    except OSError:
+        pass
+    rec = {
+        "timestamp_epoch": round(time.time(), 4),
+        "stage": stage,
+    }
+    rec.update(payload)
+    raw = scrub_potential_secrets(json.dumps(rec, ensure_ascii=False, sort_keys=True)) + "\n"
+    try:
+        fd = os.open(audit_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, raw.encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    return audit_path
 
 
 class CooperativeCoordinator:
@@ -855,13 +906,17 @@ class CooperativeCoordinator:
                 now_epoch=now_ts,
             )
 
+        frame_diag: Dict[str, Any] = {}
         frame = self.graph.build_attention_frame(
             query=safe_message,
             scene_summary=merged["scene_summary"],
             snapshot=snap,
             write_lease_active=write_lease_active,
             now_epoch=now_ts,
+            diagnostics_out=frame_diag,
         )
+        frame["intent_mode"] = merged.get("intent_mode") or classify_operator_intent(safe_message)
+        frame["red_phone_online"] = self.tool_harness.herdr_bridge.is_available()
         board = self.spine.get_board_snapshot()
         if board["active_focus"]:
             frame["job_spine_active"] = board["active_focus"]
@@ -874,6 +929,38 @@ class CooperativeCoordinator:
             ]
         if pre_stored_node_id:
             frame["pre_ingested_node_id"] = pre_stored_node_id
+
+        curate_ms = round((time.time() - now_ts) * 1000.0, 2)
+        self.recorder.emit(
+            "COORD.FRAME_CURATE",
+            "curate_pre_turn_frame",
+            duration_ms=curate_ms,
+            meta={
+                "frame_id": frame["frame_id"],
+                "intent_mode": frame["intent_mode"],
+                "red_phone_online": frame["red_phone_online"],
+                "recall_count": len(frame.get("causal_recalls") or []),
+                "open_loop_count": len(frame.get("open_loops") or []),
+                "pre_ingested_node_id": pre_stored_node_id,
+                "evicted_by_token_cap": frame_diag.get("evicted_by_token_cap") or [],
+            },
+        )
+        append_attention_audit_jsonl(
+            self.cfg,
+            "FRAME_CURATE",
+            {
+                "frame_id": frame["frame_id"],
+                "query_preview": safe_message[:180],
+                "intent_mode": frame["intent_mode"],
+                "red_phone_online": frame["red_phone_online"],
+                "heuristic_signals": heur,
+                "pre_ingested_node_id": pre_stored_node_id,
+                "selected_recall_ids": [r["node_id"] for r in (frame.get("causal_recalls") or [])],
+                "open_loop_ids": [lp["loop_id"] for lp in (frame.get("open_loops") or [])],
+                "evicted_by_token_cap": frame_diag.get("evicted_by_token_cap") or [],
+                "candidate_scores": frame_diag.get("candidates") or [],
+            },
+        )
         return frame
 
     def digest_completed_turn(
@@ -974,6 +1061,11 @@ class CooperativeCoordinator:
             if isinstance(parsed.get("resolved_loop_id"), str) and parsed["resolved_loop_id"].strip():
                 resolved_loop_id = parsed["resolved_loop_id"].strip()
 
+        # Invariant I Anti-Inflation Gate: routine EPISODEs without hard correction/loop/rule anchors
+        # MUST remain EPISODIC_STANDARD so they naturally decay over time instead of becoming immortal ghosts.
+        if kind == "EPISODE" and max(u_corr, c_loop, r_touch) < 0.50:
+            priority = "EPISODIC_STANDARD"
+
         if resolved_loop_id and any(lp["loop_id"] == resolved_loop_id for lp in open_loops):
             try:
                 self.graph.close_open_loop(resolved_loop_id, resolution_summary=mem_summary)
@@ -982,6 +1074,31 @@ class CooperativeCoordinator:
                 pass
 
         stored_node_id = pre_ingested_node_id
+        delta_action = "CULL"
+        embedding_reindexed = False
+        # Allow Steward to retract a pre-ingested heuristic node if post-turn judgment confirms trivial chatter
+        if (
+            pre_ingested_node_id is not None
+            and parsed is not None
+            and not bool(parsed.get("should_store", True))
+            and str(parsed.get("kind") or "EPISODE").upper() == "EPISODE"
+            and c_loop < 0.35
+            and u_corr < 0.35
+        ):
+            try:
+                with self.graph._lock:
+                    self.graph._conn.execute(
+                        "UPDATE memory_nodes SET status = 'PRUNED', updated_at_epoch = ? WHERE node_id = ?",
+                        (time.time(), pre_ingested_node_id),
+                    )
+                    self.graph._conn.commit()
+                stored_node_id = None
+                should_store = False
+                pin_hv = False
+                delta_action = "RETRACT_PRE_INGEST"
+            except Exception:
+                pass
+
         if should_store and mem_summary:
             try:
                 if pre_ingested_node_id is None:
@@ -999,22 +1116,30 @@ class CooperativeCoordinator:
                         signals=signals,
                         priority=priority,
                     )
+                    delta_action = "INSERT"
+                    embedding_reindexed = True
                     _append_steward_audit_log(
                         self.cfg,
                         f"Culled turn #{turn_id} -> stored {kind} ({priority}) {stored_node_id}: {mem_summary[:140]}",
                     )
                 elif parsed and parsed.get("memory_summary"):
-                    # Refine pre-ingested raw user snippet with Steward's crisp summary
+                    # Refine pre-ingested raw user snippet AND re-index embedding_f32 so vector & text never drift!
+                    safe_refined = scrub_potential_secrets(mem_summary)
+                    re_emb = pack_f32(self.graph.embed_fn(safe_refined))
                     with self.graph._lock:
                         self.graph._conn.execute(
-                            "UPDATE memory_nodes SET summary = ?, updated_at_epoch = ? WHERE node_id = ?",
-                            (scrub_potential_secrets(mem_summary), time.time(), pre_ingested_node_id),
+                            "UPDATE memory_nodes SET summary = ?, embedding_f32 = ?, updated_at_epoch = ? WHERE node_id = ?",
+                            (safe_refined, re_emb, time.time(), pre_ingested_node_id),
                         )
                         self.graph._conn.commit()
+                    delta_action = "REFINE_AND_REINDEX"
+                    embedding_reindexed = True
                     _append_steward_audit_log(
                         self.cfg,
-                        f"Refined pre-ingested {kind} {pre_ingested_node_id} from turn #{turn_id}: {mem_summary[:140]}",
+                        f"Refined & re-indexed {kind} {pre_ingested_node_id} from turn #{turn_id}: {mem_summary[:140]}",
                     )
+                else:
+                    delta_action = "KEEP_PRE_INGEST"
             except Exception:
                 pass
 
@@ -1060,12 +1185,152 @@ class CooperativeCoordinator:
                 }
             )
 
+        append_attention_audit_jsonl(
+            self.cfg,
+            "STEWARD_DIGEST",
+            {
+                "turn_id": turn_id,
+                "heur_kind": heur["kind"],
+                "heur_should_store": heur["should_store"],
+                "steward_parsed": parsed,
+                "delta_action": delta_action,
+                "final_kind": kind,
+                "final_priority": priority,
+                "stored_node_id": stored_node_id,
+                "resolved_loop_id": resolved_loop_id,
+                "pinned_high_value": pin_hv,
+                "salience_score": sal_est,
+                "embedding_reindexed": embedding_reindexed,
+                "gpu_lock_wait_ms": steward_wait_ms,
+                "steward_eval_ms": steward_eval_ms,
+            },
+        )
+
         return {
             "turn_id": turn_id,
+            "delta_action": delta_action,
+            "embedding_reindexed": embedding_reindexed,
             "stored_node_id": stored_node_id,
             "pinned_high_value": pin_hv,
             "salience_score": sal_est,
             "resolved_loop_id": resolved_loop_id,
+        }
+
+    def audit_attention_fidelity(self, query: Optional[str] = None) -> Dict[str, Any]:
+        """Stage-2 Graph-vs-Frame Fidelity Comparator quantifying Information Drop & Ghost Context."""
+        ts = time.time()
+        if query and query.strip():
+            eff_query = scrub_potential_secrets(query.strip())
+            frame = self.curate_pre_turn_frame(eff_query, use_live_steward_if_up=False)
+        else:
+            latest_turns = self.graph.list_dialogue_turns(limit=1)
+            eff_query = str(latest_turns[-1].get("user_text") or "status") if latest_turns else "status"
+            frame = self.graph.get_latest_attention_frame() or self.curate_pre_turn_frame(
+                eff_query, use_live_steward_if_up=False
+            )
+
+        q_vec = self.graph.embed_fn(eff_query)
+        snap_now = self.graph.sensor.capture(now_epoch=ts)
+        with self.graph._lock:
+            metric_w = self.graph.plasticity.get_weights()
+            active_task_nodes = self.graph._active_spine_linked_nodes_locked()
+            rows = self.graph._conn.execute(
+                """
+                SELECT n.*, s.payload_json AS snap_json
+                FROM memory_nodes n
+                LEFT JOIN proprioceptive_snapshots s ON s.snapshot_id = n.snapshot_id
+                WHERE n.status IN ('ACTIVE', 'OPEN_LOOP') AND n.kind != 'RULE'
+                """
+            ).fetchall()
+
+        recalled_ids = {str(r.get("node_id")) for r in (frame.get("causal_recalls") or []) if isinstance(r, dict)}
+        open_loop_ids = {str(lp.get("loop_id")) for lp in (frame.get("open_loops") or []) if isinstance(lp, dict)}
+        included_ids = recalled_ids | open_loop_ids
+
+        information_drop: List[Dict[str, Any]] = []
+        ghost_context: List[Dict[str, Any]] = []
+        monopoly_warnings: List[Dict[str, Any]] = []
+
+        sem_by_nid: Dict[str, float] = {}
+        for row in rows:
+            nid = str(row["node_id"])
+            n_vec = unpack_f32(row["embedding_f32"])
+            sem_by_nid[nid] = round(weighted_cosine_similarity(q_vec, n_vec, metric_w), 4)
+
+        causally_justified_ids: set = set()
+        with self.graph._lock:
+            for anchor_id in list(recalled_ids):
+                if sem_by_nid.get(anchor_id, 0.0) >= 0.08 or anchor_id in active_task_nodes:
+                    _, hop1 = self.graph._linked_edge_descriptions(anchor_id)
+                    for n1, _ in hop1:
+                        causally_justified_ids.add(n1)
+                        _, hop2 = self.graph._linked_edge_descriptions(n1)
+                        for n2, _ in hop2:
+                            causally_justified_ids.add(n2)
+
+        for row in rows:
+            nid = str(row["node_id"])
+            sem_cos = sem_by_nid[nid]
+            past_snap = ProprioceptiveSnapshot.from_json(row["snap_json"]) if row["snap_json"] else None
+            p_sim = round(proprioceptive_similarity(past_snap, snap_now), 4)
+            elapsed = max(0.0, ts - float(row["created_at_epoch"]))
+            ret_sal = round(retained_salience(float(row["salience_init"]), float(row["decay_lambda"]), elapsed), 4)
+            rec_cnt = int(row["recall_count"])
+            task_linked = nid in active_task_nodes
+
+            if (sem_cos >= 0.22 or task_linked) and nid not in included_ids:
+                information_drop.append(
+                    {
+                        "node_id": nid,
+                        "kind": str(row["kind"]),
+                        "sem_cos": sem_cos,
+                        "retained_salience": ret_sal,
+                        "task_linked": task_linked,
+                        "summary": str(row["summary"])[:140],
+                    }
+                )
+            if nid in recalled_ids and sem_cos < 0.08 and not task_linked and nid not in causally_justified_ids:
+                ghost_context.append(
+                    {
+                        "node_id": nid,
+                        "kind": str(row["kind"]),
+                        "sem_cos": sem_cos,
+                        "proprio_match": p_sim,
+                        "recall_count": rec_cnt,
+                        "reason": "Low semantic similarity (<0.08) without active Spine linkage",
+                        "summary": str(row["summary"])[:140],
+                    }
+                )
+            if rec_cnt >= 40 and float(row["decay_lambda"]) == 0.0 and str(row["kind"]) == "EPISODE":
+                monopoly_warnings.append(
+                    {
+                        "node_id": nid,
+                        "recall_count": rec_cnt,
+                        "salience_init": float(row["salience_init"]),
+                        "summary": str(row["summary"])[:120],
+                    }
+                )
+
+        information_drop.sort(key=lambda x: (x["task_linked"], x["sem_cos"]), reverse=True)
+        denom = max(1, len(recalled_ids) + len(information_drop))
+        fidelity_score = round(
+            max(0.0, 1.0 - (len(information_drop) + len(ghost_context)) / float(denom + 1)),
+            4,
+        )
+        return {
+            "timestamp_epoch": ts,
+            "query": eff_query,
+            "frame_id": frame.get("frame_id"),
+            "active_non_rule_nodes_scanned": len(rows),
+            "frame_recall_count": len(recalled_ids),
+            "frame_open_loop_count": len(open_loop_ids),
+            "fidelity_score": fidelity_score,
+            "information_drop_count": len(information_drop),
+            "information_drop": information_drop[:10],
+            "ghost_context_count": len(ghost_context),
+            "ghost_context": ghost_context[:10],
+            "monopoly_warnings": monopoly_warnings[:8],
+            "audit_log_path": os.path.join(self.cfg.log_dir, "attention_audit.jsonl"),
         }
 
     def digest_completed_turn_async(
@@ -1199,20 +1464,33 @@ class CooperativeCoordinator:
 
         # 2. Compact Per-Turn User Envelope (~110-160 tokens on VOICE at the very tail of KV cache):
         prop = frame.get("proprioception") or {}
+        intent_mode = str(frame.get("intent_mode") or classify_operator_intent(safe_message))
+        hotline_up = bool(
+            frame.get("red_phone_online")
+            if "red_phone_online" in frame
+            else self.tool_harness.herdr_bridge.is_available()
+        )
+        hotline_tag = "ONLINE(agy)" if hotline_up else "SPOOL_READY"
         recall_cap = 2 if ch == "VOICE" else 6
-        rec_char_cap = 115 if ch == "VOICE" else 210
-        recalls_raw = (frame.get("causal_recalls") or [])[:recall_cap]
-        recall_lines = [
-            f"- [{rc.get('kind', 'MEM')} {rc.get('node_id', '')}] {str(rc.get('summary', ''))[:rec_char_cap]}"
-            for rc in recalls_raw
-            if isinstance(rc, dict)
-        ]
+        rec_char_cap = 115 if ch == "VOICE" else 220
+        all_frame_recalls = list(frame.get("causal_recalls") or [])
+        recalls_raw = all_frame_recalls[:recall_cap]
+        recall_lines: List[str] = []
+        for r_idx, rc in enumerate(recalls_raw):
+            if not isinstance(rc, dict):
+                continue
+            base_ln = f"- [{rc.get('kind', 'MEM')} {rc.get('node_id', '')}] {str(rc.get('summary', ''))[:rec_char_cap]}"
+            edges_rc = rc.get("linked_edges") or []
+            if ch != "VOICE" and r_idx < 2 and edges_rc:
+                base_ln += f" | Link: {str(edges_rc[0])[:110]}"
+            recall_lines.append(base_ln)
         tail_block = str(temporal_ctx.get("dynamic_tail_block") or "")
         if ch == "VOICE" and "\n" in tail_block:
             # Keep only the 1-line temporal/RAM header on VOICE (pinned history is already in cached system prefix)
             tail_block = tail_block.splitlines()[-1]
         user_env_parts: List[str] = [
-            f"Scene (channel={ch}, mode={frame.get('mode', 'ARCHITECT_READ_ONLY')}, "
+            f"Scene (channel={ch}, intent={intent_mode}, red_phone={hotline_tag}, "
+            f"mode={frame.get('mode', 'ARCHITECT_READ_ONLY')}, "
             f"branch={prop.get('git_branch', 'unknown')}, {tail_block})"
         ]
         if extra_rules:
@@ -1223,7 +1501,8 @@ class CooperativeCoordinator:
             user_env_parts.append("ACTIVE_CAUSAL_RECALLS:\n" + "\n".join(recall_lines))
         low_msg = safe_message.lower()
         want_spine = (ch != "VOICE") or any(
-            kw in low_msg for kw in ("task", "spine", "project", "work order", "inbox", "herdr", "agy", "codex", "status")
+            kw in low_msg
+            for kw in ("task", "spine", "project", "work order", "inbox", "herdr", "agy", "codex", "status", "phone")
         )
         if want_spine and frame.get("job_spine_active"):
             spine_brief = "; ".join(
@@ -1233,10 +1512,47 @@ class CooperativeCoordinator:
             )
             if spine_brief:
                 user_env_parts.append(f"ACTIVE_JOB_SPINE: {spine_brief}")
+        if want_spine and frame.get("queued_for_agy"):
+            wo_brief = "; ".join(
+                f"{w.get('work_order_id')}->{w.get('task_id')}:{w.get('status')}"
+                for w in (frame.get("queued_for_agy") or [])[:3]
+                if isinstance(w, dict)
+            )
+            if wo_brief:
+                user_env_parts.append(f"QUEUED_WORK_ORDERS: {wo_brief}")
         if frame.get("pending_supervision"):
             user_env_parts.append(f"PENDING_SUPERVISION: {json.dumps(frame['pending_supervision'], separators=(',', ':'))[:260]}")
         user_env_parts.append(f"Operator: {safe_message}")
         user_turn_content = "\n".join(user_env_parts)
+
+        dropped_recall_ids = [
+            str(r.get("node_id"))
+            for r in all_frame_recalls[recall_cap:]
+            if isinstance(r, dict) and r.get("node_id")
+        ]
+        append_attention_audit_jsonl(
+            self.cfg,
+            "PROMPT_PACK",
+            {
+                "frame_id": frame.get("frame_id"),
+                "channel": ch,
+                "intent_mode": intent_mode,
+                "red_phone": hotline_tag,
+                "kv_epoch_id": cur_kv_ep,
+                "frozen_rules_count": len(frozen_rules),
+                "extra_rules_count": len(extra_rules),
+                "open_loop_count": len(loops_list),
+                "injected_recall_ids": [
+                    str(r.get("node_id")) for r in recalls_raw if isinstance(r, dict) and r.get("node_id")
+                ],
+                "dropped_recall_ids_by_channel_cap": dropped_recall_ids,
+                "verbatim_turns_included": temporal_ctx.get("verbatim_turns_included", 0),
+                "pinned_episodes_included": temporal_ctx.get("pinned_episodes_included", 0),
+                "faded_low_weight_turns": temporal_ctx.get("faded_low_weight_turns", 0),
+                "system_approx_tokens": approx_tokens(system_context),
+                "user_envelope_approx_tokens": approx_tokens(user_turn_content),
+            },
+        )
 
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": system_context},

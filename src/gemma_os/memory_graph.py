@@ -635,6 +635,24 @@ class SalienceMemoryGraph:
 
         return descriptions, active_neighbors
 
+    def _active_spine_linked_nodes_locked(self) -> set:
+        """Returns memory node_ids tied to active Job Spine tasks so task context stays decay-exempt."""
+        linked: set = set()
+        try:
+            rows = self._conn.execute(
+                """
+                SELECT linked_node_id FROM job_tasks
+                WHERE linked_node_id IS NOT NULL
+                  AND state IN ('READY', 'IN_PROGRESS', 'VERIFYING', 'BLOCKED')
+                """
+            ).fetchall()
+            for r in rows:
+                if r["linked_node_id"]:
+                    linked.add(str(r["linked_node_id"]))
+        except sqlite3.OperationalError:
+            pass
+        return linked
+
     @_locked
     def recall(
         self,
@@ -644,12 +662,19 @@ class SalienceMemoryGraph:
         max_slots: Optional[int] = None,
         now_epoch: Optional[float] = None,
         record_reinforcement: bool = True,
+        for_attention_frame: bool = False,
+        diagnostics_out: Optional[List[Dict[str, Any]]] = None,
     ) -> List[RecalledMemory]:
-        """Ranks active non-rule memories by decayed salience, query match, proprioception, and 1-hop graph links."""
+        """Ranks active non-rule memories by relevance-gated salience, proprioception, task links, and 2-hop graph spreading."""
         ts = now_epoch if now_epoch is not None else time.time()
         limit = max_slots if max_slots is not None else self.cfg.attention_frame_max_recall_slots
         snap_now = current_snapshot or self.sensor.capture(now_epoch=ts)
         q_vec = self.embed_fn(query)
+        q_low = (query or "").lower()
+        want_vault_ptr = any(
+            kw in q_low for kw in ("vault", "sudo", "password", "secret", "credential", "root", "key")
+        )
+        active_task_nodes = self._active_spine_linked_nodes_locked()
 
         rows = self._conn.execute(
             """
@@ -661,12 +686,21 @@ class SalienceMemoryGraph:
         ).fetchall()
 
         base_scores: Dict[str, float] = {}
+        sem_map: Dict[str, float] = {}
+        proprio_map: Dict[str, float] = {}
         node_rows: Dict[str, sqlite3.Row] = {}
         retained_map: Dict[str, float] = {}
         metric_w = self.plasticity.get_weights()
 
         for row in rows:
             nid = str(row["node_id"])
+            # In AttentionFrame assembly, OPEN_LOOP nodes already have their own dedicated section,
+            # and VAULT_REF capability pointers only enter recalls when security/vault topics are queried.
+            if for_attention_frame:
+                if str(row["status"]) == "OPEN_LOOP":
+                    continue
+                if nid.startswith("VAULT_REF:") and not want_vault_ptr:
+                    continue
             node_rows[nid] = row
             elapsed = max(0.0, ts - float(row["created_at_epoch"]))
             past_snap = (
@@ -677,37 +711,86 @@ class SalienceMemoryGraph:
             p_sim = proprioceptive_similarity(past_snap, snap_now)
             n_vec = unpack_f32(row["embedding_f32"])
             sem_cos = weighted_cosine_similarity(q_vec, n_vec, metric_w)
-            ret_sal = retained_salience(
-                float(row["salience_init"]), float(row["decay_lambda"]), elapsed
-            )
+            is_task_linked = nid in active_task_nodes
+            eff_lambda = 0.0 if is_task_linked else float(row["decay_lambda"])
+            ret_sal = retained_salience(float(row["salience_init"]), eff_lambda, elapsed)
             retained_map[nid] = ret_sal
-            base_scores[nid] = compute_recall_score(
+            sem_map[nid] = sem_cos
+            proprio_map[nid] = p_sim
+            score = compute_recall_score(
                 is_active=True,
                 salience_init=float(row["salience_init"]),
-                decay_lambda_per_hour=float(row["decay_lambda"]),
+                decay_lambda_per_hour=eff_lambda,
                 elapsed_seconds=elapsed,
                 recall_count=int(row["recall_count"]),
                 semantic_cosine=sem_cos,
                 proprio_match=p_sim,
                 cfg=self.cfg,
             )
+            if is_task_linked:
+                score += 0.16 * max(0.25, ret_sal)
+            base_scores[nid] = score
 
-        # 1-hop causal spreading boost from top seed candidates
+        # Damped 2-hop causal spreading boost from topically grounded seed candidates
         final_scores = dict(base_scores)
+        spread_boost_map: Dict[str, float] = {nid: 0.0 for nid in base_scores}
         edge_desc_cache: Dict[str, List[str]] = {}
-        top_seeds = sorted(base_scores.items(), key=lambda kv: kv[1], reverse=True)[: limit * 2]
+        top_seeds = [
+            (sid, sc)
+            for sid, sc in sorted(base_scores.items(), key=lambda kv: kv[1], reverse=True)
+            if sem_map.get(sid, 0.0) >= 0.10 or sid in active_task_nodes
+        ][: limit * 2]
         for seed_id, seed_score in top_seeds:
-            descs, neighbors = self._linked_edge_descriptions(seed_id)
+            seed_drive = max(seed_score, 0.55 * max(0.0, sem_map.get(seed_id, 0.0)))
+            descs, hop1_neighbors = self._linked_edge_descriptions(seed_id)
             edge_desc_cache[seed_id] = descs
-            for nbr_id, edge_w in neighbors:
-                if nbr_id in final_scores:
-                    final_scores[nbr_id] += 0.20 * seed_score * min(1.0, max(0.0, edge_w))
+            for nbr1_id, w1 in hop1_neighbors:
+                clamped_w1 = min(1.0, max(0.0, w1))
+                if nbr1_id in final_scores:
+                    nbr1_sal = max(0.35, retained_map.get(nbr1_id, 0.35))
+                    b1 = 0.35 * seed_drive * clamped_w1 * nbr1_sal
+                    final_scores[nbr1_id] += b1
+                    spread_boost_map[nbr1_id] = spread_boost_map.get(nbr1_id, 0.0) + b1
+                # 2nd-hop damped spreading weighted by target node's retained salience
+                if nbr1_id not in edge_desc_cache:
+                    d2, hop2_neighbors = self._linked_edge_descriptions(nbr1_id)
+                    edge_desc_cache[nbr1_id] = d2
+                else:
+                    _, hop2_neighbors = self._linked_edge_descriptions(nbr1_id)
+                for nbr2_id, w2 in hop2_neighbors:
+                    if nbr2_id != seed_id and nbr2_id in final_scores:
+                        nbr2_sal = max(0.35, retained_map.get(nbr2_id, 0.35))
+                        b2 = 0.20 * seed_drive * clamped_w1 * min(1.0, max(0.0, w2)) * nbr2_sal
+                        final_scores[nbr2_id] += b2
+                        spread_boost_map[nbr2_id] = spread_boost_map.get(nbr2_id, 0.0) + b2
 
+        min_score_floor = 0.025 if for_attention_frame else 0.0
+        sorted_all = sorted(final_scores.items(), key=lambda kv: kv[1], reverse=True)
         ranked_ids = [
-            nid
-            for nid, sc in sorted(final_scores.items(), key=lambda kv: kv[1], reverse=True)
-            if sc > 0.0
+            nid for nid, sc in sorted_all if sc > min_score_floor
         ][:limit]
+
+        if diagnostics_out is not None:
+            selected_set = set(ranked_ids)
+            for nid, sc in sorted_all[: max(limit * 3, 12)]:
+                r_diag = node_rows[nid]
+                diagnostics_out.append(
+                    {
+                        "node_id": nid,
+                        "kind": str(r_diag["kind"]),
+                        "priority": _extract_node_priority(str(r_diag["kind"]), nid, r_diag["detail_json"]),
+                        "selected": nid in selected_set,
+                        "sem_cos": round(sem_map.get(nid, 0.0), 4),
+                        "proprio_match": round(proprio_map.get(nid, 0.0), 4),
+                        "retained_salience": round(retained_map.get(nid, 0.0), 4),
+                        "recall_count": int(r_diag["recall_count"]),
+                        "task_linked": nid in active_task_nodes,
+                        "base_score": round(base_scores.get(nid, 0.0), 5),
+                        "spread_boost": round(spread_boost_map.get(nid, 0.0), 5),
+                        "final_score": round(sc, 5),
+                        "summary_preview": str(r_diag["summary"])[:110],
+                    }
+                )
 
         results: List[RecalledMemory] = []
         for nid in ranked_ids:
@@ -730,18 +813,24 @@ class SalienceMemoryGraph:
             )
 
         if record_reinforcement and ranked_ids:
-            with self._conn:
-                for nid in ranked_ids:
-                    self._conn.execute(
-                        """
-                        UPDATE memory_nodes
-                        SET recall_count = recall_count + 1,
-                            last_recall_epoch = ?,
-                            updated_at_epoch = ?
-                        WHERE node_id = ?
-                        """,
-                        (ts, ts, nid),
-                    )
+            # Only reinforce genuinely relevant recalls (sem_cos >= 0.10 or task-linked)
+            # so zero-overlap fallback tie-breaks never accumulate a recall_count monopoly.
+            reinforced_ids = [
+                nid for nid in ranked_ids if sem_map.get(nid, 0.0) >= 0.10 or nid in active_task_nodes
+            ]
+            if reinforced_ids:
+                with self._conn:
+                    for nid in reinforced_ids:
+                        self._conn.execute(
+                            """
+                            UPDATE memory_nodes
+                            SET recall_count = recall_count + 1,
+                                last_recall_epoch = ?,
+                                updated_at_epoch = ?
+                            WHERE node_id = ?
+                            """,
+                            (ts, ts, nid),
+                        )
         return results
 
     @_locked
@@ -789,6 +878,7 @@ class SalienceMemoryGraph:
         snapshot: Optional[ProprioceptiveSnapshot] = None,
         write_lease_active: bool = False,
         now_epoch: Optional[float] = None,
+        diagnostics_out: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Constructs, token-budgets, and persists the pre-turn AttentionFrame."""
         ts = now_epoch if now_epoch is not None else time.time()
@@ -797,11 +887,14 @@ class SalienceMemoryGraph:
 
         rules = self.list_active_rules(max_rules=self.cfg.attention_frame_max_rules)
         open_loops = self.list_open_loops()
+        cand_diag: List[Dict[str, Any]] = []
         recalls = self.recall(
             query,
             current_snapshot=snap,
             max_slots=self.cfg.attention_frame_max_recall_slots,
             now_epoch=ts,
+            for_attention_frame=True,
+            diagnostics_out=cand_diag if diagnostics_out is not None else None,
         )
 
         mode = (
@@ -846,11 +939,18 @@ class SalienceMemoryGraph:
         }
 
         # Enforce hard ATTENTION_FRAME_MAX_TOKENS ceiling by evicting lowest-ranked recalls first
+        evicted_by_token_cap: List[str] = []
         while (
             frame["causal_recalls"]
             and _approx_token_count(json.dumps(frame)) > self.cfg.attention_frame_max_tokens
         ):
-            frame["causal_recalls"].pop()
+            dropped = frame["causal_recalls"].pop()
+            if isinstance(dropped, dict) and dropped.get("node_id"):
+                evicted_by_token_cap.append(str(dropped["node_id"]))
+
+        if diagnostics_out is not None:
+            diagnostics_out["candidates"] = cand_diag
+            diagnostics_out["evicted_by_token_cap"] = evicted_by_token_cap
 
         serialized = json.dumps(frame, sort_keys=True)
         with self._conn:

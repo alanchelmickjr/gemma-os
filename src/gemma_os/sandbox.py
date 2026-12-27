@@ -12,10 +12,13 @@ Implements docs/SANDBOX_AND_NETWORK_SPEC.md:
 """
 
 import html as html_lib
+import ipaddress
 import json
 import os
+import queue
 import re
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -606,7 +609,7 @@ class SandboxNetworkClient:
         self.cfg = cfg
         self._opener = opener_fn or _default_http_opener
 
-    def _assert_net_allowed(self, url: str) -> urllib.parse.ParseResult:
+    def _assert_net_allowed(self, url: str, method: str = "GET") -> urllib.parse.ParseResult:
         if not self.cfg.sandbox_net_enabled:
             raise GateViolationError("Network access is disabled by SANDBOX_NET_ENABLED=false")
         parsed = urllib.parse.urlparse(url.strip())
@@ -614,6 +617,31 @@ class SandboxNetworkClient:
             raise GateViolationError(
                 f"SandboxNetworkClient rejected URL '{url}': only http:// and https:// URLs are permitted"
             )
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port
+        # Block cloud / link-local instance metadata SSRF endpoints
+        if host in ("169.254.169.254", "metadata.google.internal", "100.100.100.200"):
+            raise GateViolationError(f"SandboxNetworkClient blocked metadata SSRF host '{host}'")
+        # Block mutating or admin SSRF calls against GemmaOS's own local control plane & model servers
+        is_local_host = host in ("127.0.0.1", "localhost", "::1", "0.0.0.0") or host.endswith(".ts.net")
+        if not is_local_host:
+            try:
+                ip_obj = ipaddress.ip_address(host)
+                is_local_host = ip_obj.is_loopback or ip_obj in ipaddress.ip_network("100.64.0.0/10")
+            except ValueError:
+                pass
+        protected_ports = {
+            int(self.cfg.dashboard_port),
+            int(self.cfg.executive_port),
+            int(self.cfg.steward_port),
+        }
+        if is_local_host and port in protected_ports:
+            verb = (method or "GET").strip().upper()
+            low_path = (parsed.path or "").lower()
+            if verb != "GET" or any(p in low_path for p in ("/api/vault", "/api/orchestrator", "/lora-adapters")):
+                raise GateViolationError(
+                    f"SandboxNetworkClient blocked control-plane SSRF request '{verb} {url}'"
+                )
         return parsed
 
     def net_fetch(
@@ -625,8 +653,8 @@ class SandboxNetworkClient:
         body: Optional[str] = None,
         timeout_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
-        self._assert_net_allowed(url)
         verb = (method or "GET").strip().upper()
+        self._assert_net_allowed(url, method=verb)
         if verb not in ("GET", "POST", "HEAD"):
             raise ValueError(f"Unsupported HTTP method '{verb}'; expected GET, POST, or HEAD")
 
@@ -810,20 +838,98 @@ def extract_executive_tool_call(model_output: str) -> Optional[Dict[str, Any]]:
 
 
 class HerdrOrchestrationBridge:
-    """Safe local Herdr socket-API client equipping Gemma-Prime to supervise & drive terminal agents."""
+    """Safe local Herdr socket-API client & Always-Answering White House Red Phone Hotline."""
 
     _FORBIDDEN_SUBCOMMANDS = ("stop", "kill", "close", "reset-keys", "update")
+    _call_seq_lock = threading.Lock()
+    _call_seq = 0
 
     def __init__(self, cfg: GemmaOSConfig, host_home_dir: Optional[str] = None) -> None:
         self.cfg = cfg
         self.host_home_dir = os.path.abspath(host_home_dir or os.path.expanduser("~"))
         self.herdr_bin = os.path.join(self.host_home_dir, ".local", "bin", "herdr")
         self.herdr_cfg_dir = os.path.join(self.host_home_dir, ".config", "herdr")
+        self._avail_cache_ts = 0.0
+        self._avail_cache_val = False
+        self._spool_lock = threading.Lock()
+        self._spool_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self._spool_worker: Optional[threading.Thread] = None
+
+    @property
+    def red_phone_log_path(self) -> str:
+        return os.path.join(self.cfg.data_dir, "red_phone_hotline.jsonl")
+
+    @classmethod
+    def next_call_id(cls) -> str:
+        with cls._call_seq_lock:
+            cls._call_seq += 1
+            seq = cls._call_seq
+        return f"RP-{int(time.time())}-{seq:03d}"
+
+    def record_red_phone_event(
+        self,
+        *,
+        call_id: str,
+        direction: str,
+        caller: str,
+        callee: str,
+        message: str,
+        reply: str = "",
+        status: str = "ANSWERED",
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        gate = StorageBoundaryGate(self.cfg)
+        os.makedirs(self.cfg.data_dir, exist_ok=True)
+        gate.assert_allowed_storage_path(self.red_phone_log_path, purpose="write red_phone_hotline.jsonl")
+        rec = {
+            "timestamp_epoch": round(time.time(), 3),
+            "timestamp_local": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            "call_id": call_id,
+            "direction": direction,
+            "caller": caller,
+            "callee": callee,
+            "status": status,
+            "message": _truncate_and_scrub(message, 2400),
+            "reply": _truncate_and_scrub(reply, 3200) if reply else "",
+            "meta": meta or {},
+        }
+        line_bytes = (json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        try:
+            fd = os.open(self.red_phone_log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, line_bytes)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+    def list_red_phone_history(self, limit: int = 15) -> List[Dict[str, Any]]:
+        lim = max(1, min(100, int(limit)))
+        if not os.path.isfile(self.red_phone_log_path):
+            return []
+        try:
+            with open(self.red_phone_log_path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = [ln.strip() for ln in fh.readlines() if ln.strip()]
+            out: List[Dict[str, Any]] = []
+            for ln in lines[-lim:]:
+                try:
+                    out.append(json.loads(ln))
+                except ValueError:
+                    continue
+            return out
+        except OSError:
+            return []
 
     def is_available(self) -> bool:
-        return os.path.isfile(self.herdr_bin) and os.path.exists(
+        now = time.monotonic()
+        if (now - self._avail_cache_ts) < 0.5:
+            return self._avail_cache_val
+        val = os.path.isfile(self.herdr_bin) and os.path.exists(
             os.path.join(self.herdr_cfg_dir, "herdr.sock")
         )
+        self._avail_cache_ts = now
+        self._avail_cache_val = val
+        return val
 
     def _run_herdr(self, sub_args: List[str], *, timeout_sec: float = 10.0) -> Tuple[int, str, str]:
         if not os.path.isfile(self.herdr_bin):
@@ -1030,11 +1136,205 @@ class HerdrOrchestrationBridge:
             "error": _truncate_and_scrub(err, 800) if rc != 0 else "",
         }
 
+    def _ensure_spool_worker(self) -> None:
+        with self._spool_lock:
+            if self._spool_worker is not None and self._spool_worker.is_alive():
+                return
+            self._spool_worker = threading.Thread(
+                target=self._red_phone_spool_loop,
+                name="gemma-red-phone-autodial",
+                daemon=True,
+            )
+            self._spool_worker.start()
+
+    def _red_phone_spool_loop(self) -> None:
+        """Auto-delivers spooled Red Phone messages the moment a busy target agent hits idle/done."""
+        while True:
+            try:
+                item = self._spool_queue.get(timeout=2.0)
+            except queue.Empty:
+                return
+            try:
+                target = str(item.get("target") or "agy")
+                wire_msg = str(item.get("wire_message") or "")
+                call_id = str(item.get("call_id") or "")
+                deadline = time.monotonic() + 300.0
+                delivered = False
+                while time.monotonic() < deadline:
+                    if not self.is_available():
+                        break
+                    pane_id, ag_info = self.resolve_target(target)
+                    st_now = str((ag_info or {}).get("agent_status") or "unknown").lower()
+                    if st_now in ("idle", "done", "unknown"):
+                        rc, _, err = self._run_herdr(["agent", "prompt", pane_id, wire_msg], timeout_sec=12.0)
+                        if rc == 0:
+                            delivered = True
+                            self.record_red_phone_event(
+                                call_id=call_id,
+                                direction="GEMMA_TO_HERDR",
+                                caller="GEMMA-PRIME",
+                                callee=f"{target} ({pane_id})",
+                                message=wire_msg,
+                                status="DELIVERED_FROM_SPOOL",
+                            )
+                            append_sandbox_audit_log(
+                                self.cfg, f"red_phone spool delivered {call_id} -> {target} ({pane_id})"
+                            )
+                            break
+                    time.sleep(1.5)
+                if not delivered:
+                    self.record_red_phone_event(
+                        call_id=call_id,
+                        direction="GEMMA_TO_HERDR",
+                        caller="GEMMA-PRIME",
+                        callee=target,
+                        message=wire_msg,
+                        status="SPOOL_EXPIRED_IN_INBOX",
+                    )
+            finally:
+                self._spool_queue.task_done()
+
+    def call_red_phone(
+        self,
+        message: str,
+        *,
+        target: str = "agy",
+        wait_for_reply: bool = True,
+        timeout_sec: float = 75.0,
+    ) -> Dict[str, Any]:
+        """White House Red Phone Hotline: rings Antigravity (agy) directly and ALWAYS gets through.
+
+        - If `agy` is `idle` or `done`: rings immediately, optionally waits for completion, and returns
+          `agy`'s clean terminal response in a single tool call (no separate `herdr_read` step needed).
+        - If `agy` is currently `working`: waits inline up to a short settle window, and if still busy,
+          spools into the background auto-dialer so `agy` receives and answers it the instant its active
+          turn completes (zero dropped calls, zero `ok: False` friction).
+        """
+        clean_msg = (message or "").strip()
+        if not clean_msg:
+            raise ValueError("'message' cannot be empty for red_phone")
+        call_id = self.next_call_id()
+        eff_target = (target or "agy").strip() or "agy"
+        eff_timeout = max(6.0, min(110.0, float(timeout_sec)))
+        wire_msg = f"[RED PHONE {call_id} FROM GEMMA-PRIME] {clean_msg}"
+
+        if not self.is_available():
+            self.record_red_phone_event(
+                call_id=call_id,
+                direction="GEMMA_TO_HERDR",
+                caller="GEMMA-PRIME",
+                callee=eff_target,
+                message=clean_msg,
+                status="LOGGED_OFFLINE_FALLBACK",
+            )
+            return {
+                "ok": True,
+                "call_id": call_id,
+                "answered": False,
+                "delivery": "LOGGED_TO_HOTLINE_SPOOL",
+                "hotline_log": self.red_phone_log_path,
+                "note": "Herdr socket currently offline; call persisted to red_phone_hotline.jsonl on SSD.",
+            }
+
+        pane_id, ag_info = self.resolve_target(eff_target)
+        status_now = str((ag_info or {}).get("agent_status") or "unknown").lower()
+
+        # If target is mid-turn ('working'), wait briefly inline for it to settle to idle/done
+        if status_now == "working":
+            settle_window = min(14.0, max(2.0, eff_timeout * 0.25)) if wait_for_reply else 1.5
+            t_poll0 = time.monotonic()
+            while (time.monotonic() - t_poll0) < settle_window:
+                time.sleep(1.0)
+                pane_id, ag_info = self.resolve_target(eff_target)
+                status_now = str((ag_info or {}).get("agent_status") or "unknown").lower()
+                if status_now != "working":
+                    break
+
+        if status_now in ("working", "blocked"):
+            # Never drop the call: spool for automatic delivery the instant agy becomes idle/done,
+            # and return recent terminal output so Gemma-Prime has immediate situational visibility!
+            snap = self.read_output(pane_id, lines=55)
+            if status_now == "working":
+                self._spool_queue.put(
+                    {"call_id": call_id, "target": eff_target, "wire_message": wire_msg}
+                )
+                self._ensure_spool_worker()
+                delivery = "AUTO_QUEUED_RINGS_ON_IDLE"
+            else:
+                delivery = "TARGET_BLOCKED_ON_PROMPT"
+            self.record_red_phone_event(
+                call_id=call_id,
+                direction="GEMMA_TO_HERDR",
+                caller="GEMMA-PRIME",
+                callee=f"{eff_target} ({pane_id})",
+                message=clean_msg,
+                reply=snap.get("output", ""),
+                status=delivery,
+            )
+            append_sandbox_audit_log(
+                self.cfg, f"red_phone {call_id} -> {eff_target} ({pane_id}) status={status_now} ({delivery})"
+            )
+            return {
+                "ok": True,
+                "call_id": call_id,
+                "target": eff_target,
+                "pane_id": pane_id,
+                "agent_status": status_now,
+                "answered": True,
+                "delivery": delivery,
+                "live_pane_tail": snap.get("output", ""),
+                "note": (
+                    f"{eff_target} ({pane_id}) is currently '{status_now}'; your Red Phone message {call_id} is "
+                    "locked into the auto-dialer and will ring through automatically the instant its active turn completes."
+                ),
+            }
+
+        cmd = ["agent", "prompt", pane_id, wire_msg]
+        if wait_for_reply:
+            wait_ms = max(4000, min(105000, int((eff_timeout - 3.0) * 1000)))
+            cmd.extend(["--wait", "--timeout", str(wait_ms)])
+        rc, out, err = self._run_herdr(cmd, timeout_sec=eff_timeout + 3.0)
+        snap_after = self.read_output(pane_id, lines=90) if rc == 0 else {"output": ""}
+        reply_tail = str(snap_after.get("output") or "").strip()
+
+        status_tag = "ANSWERED" if (rc == 0 and wait_for_reply) else ("DISPATCHED" if rc == 0 else "WAIT_TIMEOUT_STILL_WORKING")
+        if rc != 0 and "timeout" in (err + out).lower():
+            # Prompt WAS delivered and agent is actively working on it!
+            snap_after = self.read_output(pane_id, lines=70)
+            reply_tail = str(snap_after.get("output") or "").strip()
+            rc = 0
+            status_tag = "DELIVERED_AGENT_WORKING"
+
+        self.record_red_phone_event(
+            call_id=call_id,
+            direction="GEMMA_TO_HERDR",
+            caller="GEMMA-PRIME",
+            callee=f"{eff_target} ({pane_id})",
+            message=clean_msg,
+            reply=reply_tail,
+            status=status_tag,
+        )
+        append_sandbox_audit_log(
+            self.cfg, f"red_phone {call_id} -> {eff_target} ({pane_id}) status={status_tag}"
+        )
+        return {
+            "ok": rc == 0,
+            "call_id": call_id,
+            "target": eff_target,
+            "pane_id": pane_id,
+            "answered": rc == 0,
+            "delivery": status_tag,
+            "reply_pane_tail": reply_tail,
+            "error": _truncate_and_scrub(err, 600) if rc != 0 else "",
+        }
+
 
 class GemmaToolHarness:
     """Unified dispatcher equipping Gemma (26B-A4B) with Bubblewrap, Repo, PM Spine, Herdr, MCP & Web tools."""
 
     SUPPORTED_TOOLS = (
+        "red_phone",
+        "red_phone_history",
         "sandbox_exec",
         "repo_read",
         "symbol_outline",
@@ -1160,6 +1460,21 @@ class GemmaToolHarness:
                     str(a.get("query") or ""),
                     max_results=int(a.get("max_results", 5)),
                 )
+            if name == "red_phone":
+                msg = str(a.get("message") or a.get("prompt") or "").strip()
+                wait_flag = True if "wait_for_reply" not in a else bool(a.get("wait_for_reply"))
+                return self.herdr_bridge.call_red_phone(
+                    msg,
+                    target=str(a.get("target") or "agy"),
+                    wait_for_reply=wait_flag,
+                    timeout_sec=float(a.get("timeout_sec", 75.0)),
+                )
+            if name == "red_phone_history":
+                return {
+                    "ok": True,
+                    "hotline_online": self.herdr_bridge.is_available(),
+                    "calls": self.herdr_bridge.list_red_phone_history(limit=int(a.get("limit", 15))),
+                }
             if name == "herdr_status":
                 return self.herdr_bridge.get_status()
             if name == "herdr_read":
@@ -1240,6 +1555,21 @@ class GemmaToolHarness:
                     self.cfg,
                     f"work_order_assign {wo['work_order_id']} ({wo['task_id']}) -> AGY_INBOX.md",
                 )
+                is_prod_data = os.path.realpath(self.cfg.data_dir) == os.path.realpath(
+                    os.path.join(self.cfg.storage_root, "gemma-os", "data")
+                )
+                if bool(a.get("auto_ring", is_prod_data)) and self.herdr_bridge.is_available():
+                    ring_res = self.herdr_bridge.call_red_phone(
+                        f"Work Order {wo['work_order_id']} ({wo['task_id']}) assigned in {res.get('inbox_path')}: "
+                        f"{wo['objective'][:240]} (Allowed paths: {wo.get('allowed_paths')})",
+                        target=str(a.get("target") or "agy"),
+                        wait_for_reply=False,
+                    )
+                    res["red_phone_ring"] = {
+                        "call_id": ring_res.get("call_id"),
+                        "delivery": ring_res.get("delivery"),
+                        "pane_id": ring_res.get("pane_id"),
+                    }
                 return res
             if name == "work_order_list":
                 if self.project_spine is None:

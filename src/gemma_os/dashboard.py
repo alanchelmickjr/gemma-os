@@ -10,6 +10,7 @@ Implements docs/STEAMPUNK_DASHBOARD_SPEC.md:
   and <5 ms real-time correction plasticity.
 """
 
+import ipaddress
 import json
 import os
 import socket
@@ -564,6 +565,53 @@ class DashboardStateController:
         raise ValueError(f"Unknown spine action '{act}'")
 
 
+_TAILSCALE_IPV4_NET = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_IPV6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+_MAX_DASHBOARD_POST_BYTES = 262_144
+_DASHBOARD_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'"
+)
+
+
+def is_trusted_dashboard_host(raw_host_header: Optional[str]) -> bool:
+    """Validates Host / Origin host against DNS-rebinding attacks over public/coffee-shop Wi-Fi."""
+    if not raw_host_header:
+        return True
+    raw = raw_host_header.strip().lower()
+    if not raw:
+        return True
+    # Strip port from IPv6 [addr]:port or IPv4/hostname:port
+    if raw.startswith("["):
+        end_br = raw.find("]")
+        if end_br == -1:
+            return False
+        host_only = raw[1:end_br]
+    elif raw.count(":") == 1:
+        host_only = raw.split(":", 1)[0]
+    else:
+        host_only = raw
+
+    local_hostname = socket.gethostname().strip().lower()
+    if host_only in ("127.0.0.1", "localhost", "::1", "0.0.0.0", local_hostname, f"{local_hostname}.local"):
+        return True
+    if host_only.endswith(".ts.net"):
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(host_only)
+        if ip_obj.is_loopback or ip_obj in _TAILSCALE_IPV4_NET or ip_obj in _TAILSCALE_IPV6_NET:
+            return True
+    except ValueError:
+        pass
+    return False
+
+
 class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -607,6 +655,57 @@ class GemmaOSDashboardServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
+            def _send_security_headers(self, *, is_html: bool = False) -> None:
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                if is_html:
+                    self.send_header("Content-Security-Policy", _DASHBOARD_CSP)
+
+            def _assert_trusted_host(self) -> bool:
+                host_hdr = self.headers.get("Host")
+                if not is_trusted_dashboard_host(host_hdr):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "Blocked untrusted Host header (DNS-rebinding protection)"},
+                    )
+                    return False
+                return True
+
+            def _assert_csrf_safe_post(self) -> bool:
+                if not self._assert_trusted_host():
+                    return False
+                sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if sec_site and sec_site not in ("same-origin", "none"):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": f"Blocked cross-origin request (Sec-Fetch-Site={sec_site})"},
+                    )
+                    return False
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin:
+                    if origin.lower() == "null":
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"ok": False, "error": "Blocked sandboxed null Origin POST (CSRF protection)"},
+                        )
+                        return False
+                    parsed_orig = urllib.parse.urlparse(origin)
+                    if not parsed_orig.netloc or not is_trusted_dashboard_host(parsed_orig.netloc):
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"ok": False, "error": "Blocked untrusted Origin header (CSRF protection)"},
+                        )
+                        return False
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    self._send_json(
+                        HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                        {"ok": False, "error": "POST /api/* requires Content-Type: application/json"},
+                    )
+                    return False
+                return True
+
             def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
                 body = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
                 try:
@@ -614,6 +713,7 @@ class GemmaOSDashboardServer:
                     self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
                     self.send_header("Cache-Control", "no-store")
+                    self._send_security_headers(is_html=False)
                     self.end_headers()
                     self.wfile.write(body)
                 except (BrokenPipeError, ConnectionResetError, OSError):
@@ -623,10 +723,14 @@ class GemmaOSDashboardServer:
                 length = int(self.headers.get("Content-Length", "0"))
                 if length <= 0:
                     return {}
+                if length > _MAX_DASHBOARD_POST_BYTES:
+                    raise OverflowError(f"Request body exceeds {_MAX_DASHBOARD_POST_BYTES} byte limit")
                 raw = self.rfile.read(length)
                 return json.loads(raw.decode("utf-8"))
 
             def do_GET(self) -> None:  # noqa: N802
+                if not self._assert_trusted_host():
+                    return
                 parsed = urllib.parse.urlparse(self.path)
                 path = parsed.path
                 if path in ("/", "/index.html"):
@@ -640,6 +744,7 @@ class GemmaOSDashboardServer:
                         self.send_header("Content-Type", "text/html; charset=utf-8")
                         self.send_header("Content-Length", str(len(html_bytes)))
                         self.send_header("Cache-Control", "no-store")
+                        self._send_security_headers(is_html=True)
                         self.end_headers()
                         self.wfile.write(html_bytes)
                     except (BrokenPipeError, ConnectionResetError, OSError):
@@ -698,9 +803,14 @@ class GemmaOSDashboardServer:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint {path}"})
 
             def do_POST(self) -> None:  # noqa: N802
+                if not self._assert_csrf_safe_post():
+                    return
                 path = self.path.split("?", 1)[0]
                 try:
                     payload = self._read_json_body()
+                except OverflowError as exc:
+                    self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(exc)})
+                    return
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid JSON: {exc}"})
                     return

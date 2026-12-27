@@ -491,6 +491,32 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
             "required": ["summary"],
         },
     },
+    {
+        "name": "gemma_red_phone",
+        "description": (
+            "White House Red Phone Hotline to local Gemma-Prime (26B-A4B): Gemma-Prime always answers, "
+            "persists the call to red_phone_hotline.jsonl on SSD, and displays it live in the Command Deck."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message": {"type": "string", "description": "Direct hotline message or engineering sync for Gemma-Prime."},
+                "caller": {"type": "string", "description": "Caller handle (default: AGY@HERDR)."},
+                "enable_thinking": {"type": "boolean", "description": "Enable Gemma 4 thinking trace."},
+            },
+            "required": ["message"],
+        },
+    },
+    {
+        "name": "gemma_attention_audit",
+        "description": "Run Stage-2 Graph-vs-Frame Attention Fidelity Comparator quantifying Information Drop and Ghost Context.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional query to audit against the full SalienceMemoryGraph."}
+            },
+        },
+    },
 ]
 
 _TOOL_TO_RPC_METHOD = {
@@ -531,6 +557,8 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_herdr_read": "herdr_read",
     "gemma_herdr_prompt": "herdr_prompt",
     "gemma_consolidate_day": "consolidate_day",
+    "gemma_red_phone": "red_phone_to_gemma",
+    "gemma_attention_audit": "attention_audit",
 }
 
 

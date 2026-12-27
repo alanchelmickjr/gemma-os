@@ -257,11 +257,11 @@ class FreeRamContextManager:
         self._kv_epoch_appended_tokens = 0
 
     @staticmethod
-    def _format_stream_turn(item: Dict[str, Any]) -> Dict[str, Any]:
+    def _format_stream_turn(item: Dict[str, Any], *, max_reply_chars: int = 1200) -> Dict[str, Any]:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(item["created_at_epoch"])))
         reply_txt = _HISTORICAL_TAG_LEAK_RE.sub("", str(item.get("reply_text", ""))).strip()
-        if len(reply_txt) > 560:
-            reply_txt = reply_txt[:560] + "..."
+        if len(reply_txt) > max_reply_chars:
+            reply_txt = reply_txt[:max_reply_chars] + "..."
         snippet = (
             f"[{stamp} | {item.get('channel', 'TEXT')}]\n"
             f"Operator: {item.get('user_text', '')}\n"

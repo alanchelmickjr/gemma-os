@@ -2137,7 +2137,9 @@
       if (ep > 0) {
         const clock = new Date(ep * 1000).toLocaleTimeString();
         const ch = el.getAttribute("data-channel") || "";
-        const prefix = ch === "VOICE" ? "VOICE \u2022 " : "";
+        const prefix = ch === "VOICE"
+          ? "VOICE \u2022 "
+          : (ch === "RED_PHONE" ? "\u260E RED PHONE \u2022 " : "");
         el.textContent = `${prefix}${clock} (${formatRelativeAge(ep)})`;
       }
     });
@@ -2783,7 +2785,9 @@
     div.className = `msg-card ${role}` + (options.ephemeral ? " ephemeral" : "");
     const title = role === "operator" ? "OPERATOR" : "GEMMA-OS";
     const clock = new Date(epochSec * 1000).toLocaleTimeString();
-    const chPrefix = channel === "VOICE" ? "VOICE \u2022 " : "";
+    const chPrefix = channel === "VOICE"
+      ? "VOICE \u2022 "
+      : (channel === "RED_PHONE" ? "\u260E RED PHONE \u2022 " : "");
     const timeLabel = `${chPrefix}${clock} (${formatRelativeAge(epochSec)})`;
 
     div.innerHTML = `

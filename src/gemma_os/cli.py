@@ -126,9 +126,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("down", help="Gracefully stop running MasterOrchestrator and child servers")
     sub.add_parser("ps", help="Inspect MasterOrchestrator supervisor health and consolidation cycles")
-    p_diag = sub.add_parser("diag", help="Internal cross-process flight recorder, contention & race X-ray")
+    p_diag = sub.add_parser("diag", help="Internal cross-process flight recorder, contention & attention X-ray")
     p_diag.add_argument("--window", type=float, default=600.0, help="Lookback window in seconds")
     p_diag.add_argument("--events", type=int, default=35, help="Number of tail telemetry events to include")
+    p_diag.add_argument("--attention", action="store_true", help="Include Graph-vs-Frame attention fidelity audit")
+    p_diag.add_argument("--query", default=None, help="Optional query to evaluate in attention fidelity audit")
+
+    p_rp = sub.add_parser(
+        "red-phone",
+        help="White House Red Phone Hotline: ring Gemma-Prime directly (always answers & logs to Command Deck)",
+    )
+    p_rp.add_argument("message", nargs="?", default=None, help="Direct message to Gemma-Prime (omit with --history)")
+    p_rp.add_argument("--caller", default="AGY@HERDR", help="Caller handle shown on Red Phone")
+    p_rp.add_argument("--history", action="store_true", help="Show recent Red Phone hotline call log")
+    p_rp.add_argument("--limit", type=int, default=15, help="Max hotline entries when --history is set")
+    p_rp.add_argument("--think", action="store_true", help="Enable Gemma 4 thinking trace on reply")
 
     p_chat = sub.add_parser("chat", help="Interactive conversational REPL with automatic real-time correction plasticity")
     p_chat.add_argument("--think", action="store_true", help="Enable Gemma 4 native thinking trace")
@@ -209,9 +221,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "diag":
         try:
             _print_json(
-                BridgeClient(cfg, allow_direct_fallback=False).call(
-                    "orchestrator_diagnostics",
-                    {"window_seconds": args.window, "tail_events": args.events},
+                BridgeClient(cfg, allow_direct_fallback=bool(args.attention)).call(
+                    "attention_audit" if (args.attention and args.query) else "orchestrator_diagnostics",
+                    {"query": args.query}
+                    if (args.attention and args.query)
+                    else {
+                        "window_seconds": args.window,
+                        "tail_events": args.events,
+                        "include_attention_audit": bool(args.attention),
+                        "query": args.query,
+                    },
                 )
             )
         except Exception:
@@ -408,6 +427,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                 {"work_order_id": args.work_order_id, "summary": args.summary, "commit_sha": args.commit},
             )
         )
+    elif args.cmd == "red-phone":
+        if args.history or not args.message:
+            _print_json(client.call("red_phone_history", {"limit": args.limit}))
+        else:
+            _print_json(
+                client.call(
+                    "red_phone_to_gemma",
+                    {
+                        "message": args.message,
+                        "caller": args.caller,
+                        "enable_thinking": args.think,
+                    },
+                )
+            )
     return 0
 
 

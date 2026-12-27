@@ -1,0 +1,367 @@
+"""Tests for Bidirectional White House Red Phone, Coffee-Shop Security Guards, and 3-Stage Attention Tuning."""
+
+import dataclasses
+import json
+import os
+import shutil
+import unittest
+import urllib.error
+import urllib.request
+from typing import Any, Dict, List, Tuple
+
+from gemma_os.config import GemmaOSConfig
+from gemma_os.coordinator import classify_operator_intent, deterministic_signal_heuristics
+from gemma_os.dashboard import DashboardStateController, GemmaOSDashboardServer, is_trusted_dashboard_host
+from gemma_os.gates import GateViolationError
+from gemma_os.mcp_server import GemmaOSMcpServer
+from gemma_os.proprioception import ProprioceptiveSnapshot
+from gemma_os.salience import SalienceSignals, compute_recall_score, unpack_f32
+from gemma_os.sandbox import HerdrOrchestrationBridge, SandboxNetworkClient
+from gemma_os.socket_bridge import GemmaOSService
+
+_VERIFIED_SSD_TMP = "/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/dexter-work-20260912/tmp"
+
+
+class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
+    def setUp(self) -> None:
+        base_tmp = _VERIFIED_SSD_TMP if os.path.isdir(_VERIFIED_SSD_TMP) else os.environ.get("TMPDIR", "")
+        self.assertTrue(base_tmp and os.path.isdir(base_tmp), "Verified SSD TMPDIR must exist")
+        self.test_root = os.path.join(base_tmp, f"gos_rp_sec_attn_{os.getpid()}_{id(self)}")
+        if os.path.exists(self.test_root):
+            shutil.rmtree(self.test_root)
+        os.makedirs(self.test_root, exist_ok=True)
+
+        base_cfg = GemmaOSConfig.from_env()
+        data_dir = os.path.join(self.test_root, "data")
+        log_dir = os.path.join(self.test_root, "logs")
+        tmp_dir = os.path.join(self.test_root, "tmp")
+        self.cfg = dataclasses.replace(
+            base_cfg,
+            storage_root=self.test_root,
+            data_dir=data_dir,
+            log_dir=log_dir,
+            tmp_dir=tmp_dir,
+            memory_graph_db_path=os.path.join(data_dir, "graph.sqlite3"),
+            lora_dataset_export_dir=os.path.join(data_dir, "lora_jsonl"),
+            socket_path=os.path.join(data_dir, "gos.sock"),
+            sandbox_home_dir=os.path.join(data_dir, "gemma_sandbox_home"),
+            sandbox_tmp_dir=os.path.join(tmp_dir, "gemma_sandbox_tmp"),
+        )
+
+    def tearDown(self) -> None:
+        if os.path.exists(self.test_root):
+            shutil.rmtree(self.test_root, ignore_errors=True)
+
+    def test_coffee_shop_dashboard_csrf_dns_rebinding_csp_and_sandbox_ssrf_guards(self) -> None:
+        # 1. Host allowlist accepts loopback & Tailscale IPs/MagicDNS, blocks DNS-rebinding domains
+        self.assertTrue(is_trusted_dashboard_host("127.0.0.1:8095"))
+        self.assertTrue(is_trusted_dashboard_host("100.103.220.108:8095"))
+        self.assertTrue(is_trusted_dashboard_host("[fd7a:115c:a1e0::823a:dc6d]:8095"))
+        self.assertTrue(is_trusted_dashboard_host("robot.tailf8ae79.ts.net:8095"))
+        self.assertFalse(is_trusted_dashboard_host("evil-coffee-rebind.attacker.com:8095"))
+
+        ctrl = DashboardStateController(self.cfg, reply_fn=lambda _p, _f: "OK")
+        srv = GemmaOSDashboardServer(self.cfg, host="127.0.0.1", port=0, controller=ctrl)
+        srv.start_in_background()
+        try:
+            # 2. Root HTML includes CSP & clickjacking protection
+            with urllib.request.urlopen(f"{srv.url}/", timeout=5.0) as resp:
+                self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+                self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                self.assertIn("connect-src 'self'", resp.headers.get("Content-Security-Policy", ""))
+
+            # 3. DNS-rebinding GET /api/telemetry with untrusted Host -> 403 Forbidden
+            rebind_req = urllib.request.Request(
+                f"{srv.url}/api/telemetry",
+                headers={"Host": "rebind.evil-cafe.net:8095"},
+                method="GET",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_host:
+                urllib.request.urlopen(rebind_req, timeout=5.0)
+            self.assertEqual(ctx_host.exception.code, 403)
+
+            # 4. Coffee-shop cross-tab CSRF POSTs (Sec-Fetch-Site: cross-site, untrusted Origin, text/plain) -> rejected
+            csrf_site_req = urllib.request.Request(
+                f"{srv.url}/api/chat",
+                data=b'{"message":"hi"}',
+                headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_sec:
+                urllib.request.urlopen(csrf_site_req, timeout=5.0)
+            self.assertEqual(ctx_sec.exception.code, 403)
+
+            csrf_orig_req = urllib.request.Request(
+                f"{srv.url}/api/chat",
+                data=b'{"message":"hi"}',
+                headers={"Content-Type": "application/json", "Origin": "http://captive-portal.cafe.local"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_orig:
+                urllib.request.urlopen(csrf_orig_req, timeout=5.0)
+            self.assertEqual(ctx_orig.exception.code, 403)
+
+            simple_cors_bypass = urllib.request.Request(
+                f"{srv.url}/api/chat",
+                data=b'{"message":"hi"}',
+                headers={"Content-Type": "text/plain"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_ct:
+                urllib.request.urlopen(simple_cors_bypass, timeout=5.0)
+            self.assertEqual(ctx_ct.exception.code, 415)
+
+            # 5. Same-origin Tailnet POST with Content-Type: application/json succeeds cleanly
+            good_req = urllib.request.Request(
+                f"{srv.url}/api/chat",
+                data=b'{"message":"Status check"}',
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": "http://robot.tailf8ae79.ts.net:8095",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(good_req, timeout=5.0) as ok_resp:
+                body = json.loads(ok_resp.read().decode("utf-8"))
+            self.assertTrue(body["ok"])
+        finally:
+            srv.shutdown()
+
+        # 6. SandboxNetworkClient SSRF guard blocks cloud metadata & local control-plane mutation
+        net = SandboxNetworkClient(self.cfg)
+        with self.assertRaises(GateViolationError):
+            net.net_fetch("http://169.254.169.254/latest/meta-data/")
+        with self.assertRaises(GateViolationError):
+            net.net_fetch(f"http://127.0.0.1:{self.cfg.dashboard_port}/api/orchestrator", method="POST", body='{"action":"down"}')
+        with self.assertRaises(GateViolationError):
+            net.net_fetch(f"http://100.103.220.108:{self.cfg.dashboard_port}/api/vault/seal", method="POST", body="{}")
+
+    def test_bidirectional_white_house_red_phone_always_answers_and_spools_when_busy(self) -> None:
+        fake_home = os.path.join(self.test_root, "fake_home")
+        os.makedirs(os.path.join(fake_home, ".local", "bin"), exist_ok=True)
+        os.makedirs(os.path.join(fake_home, ".config", "herdr"), exist_ok=True)
+        herdr_bin = os.path.join(fake_home, ".local", "bin", "herdr")
+        herdr_sock = os.path.join(fake_home, ".config", "herdr", "herdr.sock")
+        with open(herdr_bin, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(herdr_bin, 0o755)
+        with open(herdr_sock, "w", encoding="utf-8") as fh:
+            fh.write("")
+
+        hb = HerdrOrchestrationBridge(self.cfg, host_home_dir=fake_home)
+        agent_state = {"status": "done", "prompts": []}
+
+        def _fake_run_herdr(sub_args: List[str], *, timeout_sec: float = 10.0) -> Tuple[int, str, str]:
+            if sub_args[:2] == ["status", "client"]:
+                return 0, "Version: 0.8.2", ""
+            if sub_args[:2] == ["agent", "list"]:
+                payload = {
+                    "result": {
+                        "agents": [
+                            {"agent": "agy", "pane_id": "w7:p5", "agent_status": agent_state["status"], "focused": True}
+                        ]
+                    }
+                }
+                return 0, json.dumps(payload), ""
+            if sub_args[:2] in (["workspace", "list"], ["pane", "list"]):
+                return 0, '{"result":{}}', ""
+            if sub_args[:2] == ["agent", "prompt"]:
+                agent_state["prompts"].append(sub_args[3])
+                return 0, '{"result":{"ok":true}}', ""
+            if sub_args[:2] == ["agent", "read"]:
+                return 0, json.dumps({"result": {"text": "AGY RED PHONE ANSWER: Security & attention audit ready."}}), ""
+            return 0, "{}", ""
+
+        hb._run_herdr = _fake_run_herdr  # type: ignore[method-assign]
+
+        # 1. Gemma -> Agy immediate answer in a single tool call
+        res_idle = hb.call_red_phone("Run coffee-shop security check.", target="agy", wait_for_reply=True, timeout_sec=10.0)
+        self.assertTrue(res_idle["ok"])
+        self.assertTrue(res_idle["answered"])
+        self.assertEqual(res_idle["delivery"], "ANSWERED")
+        self.assertIn("AGY RED PHONE ANSWER", res_idle["reply_pane_tail"])
+        self.assertEqual(len(agent_state["prompts"]), 1)
+
+        # 2. Gemma -> Agy while Agy is busy ('working'): spools automatically and delivers once idle!
+        agent_state["status"] = "working"
+        res_busy = hb.call_red_phone("Follow-up memory tuning task.", target="agy", wait_for_reply=False, timeout_sec=6.0)
+        self.assertTrue(res_busy["ok"])
+        self.assertTrue(res_busy["answered"])
+        self.assertEqual(res_busy["delivery"], "AUTO_QUEUED_RINGS_ON_IDLE")
+        # Flip mock agent to idle and confirm background auto-dialer delivers the spooled call
+        agent_state["status"] = "done"
+        hb._spool_queue.join()
+        self.assertEqual(len(agent_state["prompts"]), 2)
+        self.assertIn("Follow-up memory tuning task.", agent_state["prompts"][1])
+
+        # 3. Agy -> Gemma via GemmaOSService ('red_phone_to_gemma') & MCP ('gemma_red_phone')
+        svc = GemmaOSService(self.cfg)
+        svc.coordinator.tool_harness.herdr_bridge = hb
+        captured_user_prompts: List[str] = []
+
+        def _mock_exec_post(**kwargs: Any) -> Dict[str, Any]:
+            if kwargs.get("port") == self.cfg.executive_port:
+                captured_user_prompts.append(kwargs["messages"][-1]["content"])
+                return {"choices": [{"message": {"content": "Gemma-Prime on Red Phone: Loud and clear, proceeding without stall."}}]}
+            return {"choices": [{"message": {"content": '{"should_store":false}'}}]}
+
+        svc.coordinator._post_chat_completion = _mock_exec_post  # type: ignore[method-assign]
+        try:
+            inbound = svc.handle(
+                "red_phone_to_gemma",
+                {"message": "Attention tuning & security guards deployed.", "caller": "AGY@HERDR", "async_steward_digest": False},
+            )
+            self.assertTrue(inbound["ok"])
+            self.assertTrue(inbound["answered"])
+            self.assertIn("Loud and clear", inbound["reply"])
+            # Scene header MUST explicitly advertise red_phone=ONLINE(agy) so Gemma never forgets!
+            self.assertIn("red_phone=ONLINE(agy)", captured_user_prompts[-1])
+
+            hist = svc.handle("chat_history", {"limit": 5})["turns"]
+            self.assertEqual(hist[-1]["channel"], "RED_PHONE")
+
+            rp_log = svc.handle("red_phone_history", {"limit": 10})
+            self.assertTrue(rp_log["ok"])
+            self.assertGreaterEqual(len(rp_log["calls"]), 3)
+
+            mcp = GemmaOSMcpServer(self.cfg)
+            tools = {t["name"] for t in mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]}
+            self.assertIn("gemma_red_phone", tools)
+            self.assertIn("gemma_attention_audit", tools)
+        finally:
+            svc.close()
+
+    def test_attention_tuning_relevance_gate_2hop_anti_drift_and_fidelity_audit(self) -> None:
+        # 1. Negative cosine no longer spikes above zero, and high recall_count zero-overlap ghost loses to topical match
+        s_neg = compute_recall_score(
+            is_active=True,
+            salience_init=1.0,
+            decay_lambda_per_hour=0.0,
+            elapsed_seconds=3600.0,
+            recall_count=120,
+            semantic_cosine=-0.10,
+            proprio_match=1.0,
+            cfg=self.cfg,
+        )
+        s_topical = compute_recall_score(
+            is_active=True,
+            salience_init=0.55,
+            decay_lambda_per_hour=0.004,
+            elapsed_seconds=3600.0,
+            recall_count=1,
+            semantic_cosine=0.28,
+            proprio_match=0.8,
+            cfg=self.cfg,
+        )
+        self.assertLess(s_neg, 0.02)
+        self.assertGreater(s_topical, s_neg * 5.0)
+
+        # 2. Figurative "we need to take the blinders off" does NOT create a false-positive OPEN_LOOP
+        h_fig = deterministic_signal_heuristics("we need to take the blinders off the horse before pulling the cart")
+        self.assertFalse(h_fig["should_store"])
+        self.assertEqual(h_fig["kind"], "EPISODE")
+        h_real = deterministic_signal_heuristics("Remember to order the 1TB NVMe SSD drive tomorrow")
+        self.assertTrue(h_real["should_store"])
+        self.assertEqual(h_real["kind"], "OPEN_LOOP")
+        self.assertEqual(classify_operator_intent("Discuss security typing from a coffee shop"), "SECURITY_AUDIT")
+        self.assertEqual(classify_operator_intent("Communicate with agy in herdr"), "RED_PHONE_SYNC")
+
+        # 3. Verify 2-hop causal spreading, VAULT_REF slot protection, Steward embedding re-index, and Stage-1/2 audit
+        svc = GemmaOSService(self.cfg)
+        try:
+            snap = ProprioceptiveSnapshot(
+                created_at_epoch=1_798_400_000.0,
+                repo_root=self.test_root,
+                git_branch="main",
+                last_exit_code=0,
+            )
+            svc.graph.register_vault_pointer("host_sudo_password", "Host sudo capability")
+            ghost_id = svc.graph.ingest_node(
+                kind="EPISODE",
+                summary="Humanoid robotics market news roundup from three days ago",
+                signals=SalienceSignals(prediction_error=0.9, consequence=0.9, user_correction=0.9),
+                priority="OPERATIONAL_HIGH",
+                snapshot=snap,
+            )
+            with svc.graph._lock:
+                svc.graph._conn.execute("UPDATE memory_nodes SET recall_count = 95 WHERE node_id = ?", (ghost_id,))
+                svc.graph._conn.commit()
+
+            hop2_id = svc.graph.ingest_node(
+                kind="DECISION",
+                summary="Mount incoming 1TB drive purely as dedicated weights and KV cache volume",
+                signals=SalienceSignals(consequence=0.85, user_correction=0.8),
+                snapshot=snap,
+            )
+            hop1_id = svc.graph.ingest_node(
+                kind="DECISION",
+                summary="Storage expansion bus layout on Xavier PCIe slot",
+                signals=SalienceSignals(consequence=0.8),
+                edges=[("DERIVED_FROM", hop2_id, 1.0, "2-hop storage decision")],
+                snapshot=snap,
+            )
+            seed_id = svc.graph.ingest_node(
+                kind="CONCEPT",
+                summary=" benchmark Xavier NVMe storage latency under q8_0 prefill",
+                signals=SalienceSignals(consequence=0.8),
+                edges=[("CAUSED", hop1_id, 1.0, "1-hop link")],
+                snapshot=snap,
+            )
+
+            frame = svc.coordinator.curate_pre_turn_frame("NVMe storage latency benchmark", use_live_steward_if_up=False)
+            rec_ids = [r["node_id"] for r in frame["causal_recalls"]]
+            self.assertIn(seed_id, rec_ids)
+            self.assertIn(hop1_id, rec_ids)
+            self.assertIn(hop2_id, rec_ids)
+            # Unrelated VAULT_REF and robotics news ghost MUST NOT hijack slots!
+            self.assertNotIn("VAULT_REF:host_sudo_password", rec_ids)
+            self.assertNotIn(ghost_id, rec_ids)
+
+            # Verify Steward summary refinement re-indexes embedding_f32 and writes attention_audit.jsonl
+            pre_id = svc.graph.ingest_node(
+                kind="OPEN_LOOP",
+                summary="raw noisy user draft text",
+                signals=SalienceSignals(commitment_loop=0.95),
+            )
+            old_emb = unpack_f32(
+                svc.graph._conn.execute("SELECT embedding_f32 FROM memory_nodes WHERE node_id = ?", (pre_id,)).fetchone()[0]
+            )
+            svc.coordinator._post_chat_completion = lambda **_kw: {  # type: ignore[method-assign]
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "should_store": True,
+                                    "kind": "OPEN_LOOP",
+                                    "priority": "OPERATIONAL_HIGH",
+                                    "memory_summary": "Verify Tailnet ACL isolation for coffee-shop port 8095",
+                                    "commitment_loop": 0.95,
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+            dig = svc.coordinator.digest_completed_turn(
+                {"turn_id": 1, "user_text": "raw noisy user draft text", "reply_text": "Will do."},
+                pre_ingested_node_id=pre_id,
+            )
+            self.assertEqual(dig["delta_action"], "REFINE_AND_REINDEX")
+            self.assertTrue(dig["embedding_reindexed"])
+            new_emb = unpack_f32(
+                svc.graph._conn.execute("SELECT embedding_f32 FROM memory_nodes WHERE node_id = ?", (pre_id,)).fetchone()[0]
+            )
+            self.assertNotEqual(old_emb, new_emb)
+
+            audit = svc.handle("attention_audit", {"query": "NVMe storage latency benchmark"})
+            self.assertEqual(audit["ghost_context_count"], 0)
+            self.assertGreaterEqual(audit["fidelity_score"], 0.75)
+            self.assertTrue(os.path.isfile(audit["audit_log_path"]))
+        finally:
+            svc.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

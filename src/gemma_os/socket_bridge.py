@@ -95,12 +95,64 @@ class GemmaOSService:
                     diag[key_name] = None
             diag["steward_online"] = _probe_http_health(self.cfg.steward_host, self.cfg.steward_port)
             diag["executive_online"] = _probe_http_health(self.cfg.executive_host, self.cfg.executive_port)
+            diag["red_phone_online"] = self.coordinator.tool_harness.herdr_bridge.is_available()
             diag["flight_recorder"] = analyze_recent_telemetry(
                 self.cfg,
                 window_seconds=float(p.get("window_seconds", 600.0)),
                 tail_events=int(p.get("tail_events", 35)),
             )
+            if bool(p.get("include_attention_audit", False)):
+                diag["attention_fidelity"] = self.coordinator.audit_attention_fidelity(
+                    query=p.get("query")
+                )
             return diag
+
+        if method == "attention_audit":
+            return self.coordinator.audit_attention_fidelity(query=p.get("query"))
+
+        if method == "red_phone_to_gemma":
+            caller = str(p.get("caller") or "AGY@HERDR").strip()
+            msg = str(p.get("message") or p.get("question") or "").strip()
+            if not msg:
+                raise ValueError("'message' is required for red_phone_to_gemma")
+            hb = self.coordinator.tool_harness.herdr_bridge
+            call_id = hb.next_call_id()
+            wire_in = f"[RED PHONE {call_id} FROM {caller}] {msg}"
+            turn_res = self.coordinator.run_executive_turn(
+                wire_in,
+                enable_thinking=bool(p.get("enable_thinking", False)),
+                enable_sandbox_tools=bool(p.get("enable_sandbox_tools", True)),
+                channel="RED_PHONE",
+                persist_to_stream=bool(p.get("persist_to_stream", True)),
+                async_steward_digest=bool(p.get("async_steward_digest", True)),
+                max_tokens=int(p.get("max_tokens", 1024)),
+                on_text_chunk=on_stream_chunk,
+                should_abort=should_abort,
+            )
+            reply_txt = str(turn_res.get("content") or "").strip()
+            hb.record_red_phone_event(
+                call_id=call_id,
+                direction="HERDR_TO_GEMMA",
+                caller=caller,
+                callee="GEMMA-PRIME",
+                message=msg,
+                reply=reply_txt,
+                status="ANSWERED",
+                meta={"turn_id": turn_res.get("turn_id"), "frame_id": turn_res.get("frame_id")},
+            )
+            return {
+                "ok": True,
+                "call_id": call_id,
+                "answered": True,
+                "caller": caller,
+                "callee": "GEMMA-PRIME",
+                "turn_id": turn_res.get("turn_id"),
+                "frame_id": turn_res.get("frame_id"),
+                "reply": reply_txt,
+                "tool_calls": turn_res.get("tool_calls") or [],
+                "elapsed_ms": turn_res.get("elapsed_ms"),
+                "kv_hit_ratio": turn_res.get("kv_hit_ratio"),
+            }
 
         if method == "status":
             snap = self.graph.sensor.capture(
@@ -281,6 +333,8 @@ class GemmaOSService:
             )
 
         if method in (
+            "red_phone",
+            "red_phone_history",
             "sandbox_exec",
             "repo_read",
             "symbol_outline",

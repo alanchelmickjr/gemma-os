@@ -100,16 +100,25 @@ def compute_recall_score(
     proprio_match: float,
     cfg: GemmaOSConfig,
 ) -> float:
-    """Implements Section 2.3 active recall ranking equation."""
+    """Implements Section 2.3 relevance-gated active recall ranking equation.
+
+    Eliminates two attention-drift pathologies:
+    1. Negative-cosine hash-collision spikes (`sem_norm` clamps `< 0` cleanly to `0.0`).
+    2. Zero-overlap Matthew-effect monopoly (`proprio_match` and `recall_count` reinforcement
+       scale smoothly with `sem_gate` so unrelated `branch=main` episodes never outrank
+       genuinely relevant memories).
+    """
     if not is_active:
         return 0.0
     decayed = retained_salience(salience_init, decay_lambda_per_hour, elapsed_seconds)
-    reinforcement = 1.0 + cfg.recall_reinforcement_alpha * math.log1p(max(0, recall_count))
-    sem_norm = max(0.0, min(1.0, 0.5 * (semantic_cosine + 1.0) if semantic_cosine < 0.0 else semantic_cosine))
+    raw_reinforce = 1.0 + cfg.recall_reinforcement_alpha * math.log1p(max(0, recall_count))
+    sem_norm = _clamp01(semantic_cosine)
+    sem_gate = min(1.0, sem_norm / 0.12) if sem_norm > 0.0 else 0.04
+    eff_reinforce = 1.0 + (raw_reinforce - 1.0) * sem_gate
     relevance = (1.0 - cfg.proprioceptive_match_beta) * sem_norm + (
-        cfg.proprioceptive_match_beta * _clamp01(proprio_match)
+        cfg.proprioceptive_match_beta * _clamp01(proprio_match) * sem_gate
     )
-    return decayed * reinforcement * relevance
+    return decayed * eff_reinforce * relevance
 
 
 def deterministic_text_embedding(text: str, dim: int = _DEFAULT_HASH_DIM) -> List[float]:
