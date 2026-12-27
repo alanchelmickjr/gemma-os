@@ -38,6 +38,7 @@ class _ActivityTrackingService(GemmaOSService):
 
     def __init__(self, cfg: GemmaOSConfig) -> None:
         super().__init__(cfg)
+        self.graph.ensure_core_standing_rules()
         self.last_activity_monotonic = time.monotonic()
 
     def handle(

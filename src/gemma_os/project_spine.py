@@ -683,8 +683,9 @@ class ProjectJobSpine:
             f"- **Updated:** `{time.strftime('%Y-%m-%d %H:%M:%S %Z')}`",
             "- **Protocol:** Manual-read cooperative queue (zero hidden background subprocesses).",
             "  1. **Claim** before editing (`gemma_work_order_claim` or `ProjectJobSpine.claim_work_order`) so `SPINE & PM` shows `IN_PROGRESS` under `AGY@HERDR`.",
-            "  2. **Execute & Test** inside `allowed_paths` on `git_branch_required` (strictly respecting SSD `TMPDIR`).",
-            "  3. **Submit** commit SHA + test summary (`gemma_work_order_submit`) -> transitions to `VERIFYING` for **Gemma-Prime** supervision.",
+            "  2. **Execute & Commit Atomically** inside `allowed_paths` on `git_branch_required` (commit liberally for each independent logic change; strictly use SSD `TMPDIR`).",
+            "  3. **Progressive Outside Review (`codex` -> fix/commit -> `claude /review` -> fix/commit):** Test every reviewer assumption empirically with a grain of salt; commit Codex fixes BEFORE dispatching Claude so reviews stay progressive, never repetitive.",
+            "  4. **Test Green, Push & Submit:** Run the full SSD test suite (and build if applicable), push only tested green iterations, and submit commit SHA + test summary (`gemma_work_order_submit`) -> `VERIFYING` for **Gemma-Prime** supervision.",
             "",
         ]
         active_orders = [o for o in orders if o["status"] != "APPROVED"]

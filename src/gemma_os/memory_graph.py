@@ -409,6 +409,23 @@ class SalienceMemoryGraph:
             now_epoch=ts,
         )
 
+    def ensure_core_standing_rules(self) -> List[str]:
+        """Ensures Alan's core multi-agent engineering & execution rules are locked in active recall on boot."""
+        core_rules = (
+            (
+                "R-PROGRESSIVE-REVIEW-AND-COMMITS",
+                "Alan's Engineering Workflow: (1) Commit locally & liberally for EACH independent logic change (git commits are a free time machine). "
+                "(2) Run progressive outside reviews: ask `codex` first -> empirically test assumptions, fix real issues & commit (`fix(codex-review)`) -> "
+                "then run `claude` (`/review`) against the already-fixed commit -> test assumptions, fix real issues & commit (`fix(claude-review)`). "
+                "(3) Run full SSD test suite (and build when applicable) and `git push origin main` ONLY when the iteration is tested and green.",
+            ),
+        )
+        ensured: List[str] = []
+        for rid, summary in core_rules:
+            self.add_rule(rid, summary)
+            ensured.append(rid)
+        return ensured
+
     @_locked
     def supersede_node(
         self,

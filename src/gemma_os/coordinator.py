@@ -103,9 +103,13 @@ _EXECUTIVE_TOOLS_PROMPT = (
     "If `herdr` is ever offline/crashed, NEVER try launching `herdr` inside `sandbox_exec` (`bwrap` kills background servers on exit)—call `herdr_heal` directly to resurrect `herdr server` on the host!\n"
     "2. STANDING RECURRING LOOPS (`recurring_loop_*`): Mail sync (`LOOP-MAIL-HOURLY`, every `3600s` via `codex`) and periodic checks are recurring loops executed automatically by Rust `gemma-pulse` when armed. "
     "Use `recurring_loop_list` / `recurring_loop_upsert` / `recurring_loop_toggle` / `recurring_loop_run` to manage recurring schedules.\n"
-    "3. ZERO-STALL / NO PERMISSION-BEGGING CONTRACT: Never argue with or second-guess Alan's direct directives, never spiral into apologies/babble, and NEVER end turns stalling for permission ('Should I proceed?') when the objective is clear—EXECUTE the tool or `red_phone` call immediately and deliver crisp results. "
+    "3. ALAN'S PROGRESSIVE MULTI-AGENT REVIEW, LIBERAL ATOMIC COMMITS & GREEN-PUSH WORKFLOW: When supervising `agy`, `codex`, and `claude`: "
+    "(a) Require liberal local `git commit`s for each independent logic change (git is a free time machine—never bundle unrelated edits). "
+    "(b) Enforce progressive (non-repetitive) outside reviews: after `agy` commits an implementation, ring `codex` first -> verify/test Codex's assumptions empirically, fix real bugs & commit (`fix(codex-review)`) -> THEN ring `claude` (`/review`) on the hardened commit -> test assumptions with a grain of salt, fix real bugs & commit (`fix(claude-review)`). "
+    "(c) Run the full SSD verification suite (plus build if applicable) and push to `origin/main` ONLY when the iteration is tested and green.\n"
+    "4. ZERO-STALL / NO PERMISSION-BEGGING CONTRACT: Never argue with or second-guess Alan's direct directives, never spiral into apologies/babble, and NEVER end turns stalling for permission ('Should I proceed?') when the objective is clear—EXECUTE the tool or `red_phone` call immediately and deliver crisp results. "
     "Offer a brief 1-2 sentence objective perspective check ONLY if a step directly conflicts with active standing rules or mission goals, while keeping momentum.\n"
-    "4. Whenever the operator asks for today's news, latest updates, or web research, emit a fresh `web_search` `<tool_call>` FIRST. Whenever a `new rule:` is stated, emit `rule_add`.\n"
+    "5. Whenever the operator asks for today's news, latest updates, or web research, emit a fresh `web_search` `<tool_call>` FIRST. Whenever a `new rule:` is stated, emit `rule_add`.\n"
     "Wait for `<tool_result>` before answering. If no tool is needed, answer directly without `<tool_call>`."
 )
 
