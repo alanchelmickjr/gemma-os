@@ -1602,6 +1602,22 @@ class GemmaToolHarness:
                         "delivery": ring_res.get("delivery"),
                         "pane_id": ring_res.get("pane_id"),
                     }
+                if self.memory_graph is not None:
+                    try:
+                        self.memory_graph.append_dialogue_turn(
+                            user_text=f"[WORK ORDER {wo['work_order_id']} ({wo['task_id']}) -> AGY@HERDR] {wo['objective'][:420]}",
+                            reply_text=(
+                                f"Queued in AGY_INBOX.md"
+                                + (
+                                    f" • Red Phone {res['red_phone_ring'].get('call_id')} ({res['red_phone_ring'].get('delivery')})"
+                                    if res.get("red_phone_ring")
+                                    else ""
+                                )
+                            ),
+                            channel="GEMMA_TO_AGY",
+                        )
+                    except Exception:
+                        pass
                 return res
             if name == "work_order_list":
                 if self.project_spine is None:
@@ -1624,6 +1640,20 @@ class GemmaToolHarness:
                     self.cfg,
                     f"work_order_review {target_id} -> approved={res.get('approved')}",
                 )
+                if self.memory_graph is not None:
+                    verdict_str = "APPROVED" if res.get("approved") else "CHANGES_REQUESTED"
+                    wo_obj = res.get("work_order") or {}
+                    try:
+                        self.memory_graph.append_dialogue_turn(
+                            user_text=(
+                                f"[SUPERVISOR REVIEW {wo_obj.get('work_order_id', target_id)} -> {verdict_str}] "
+                                f"{str(wo_obj.get('supervisor_notes') or a.get('notes') or '')[:420]}"
+                            ),
+                            reply_text="",
+                            channel="GEMMA_TO_AGY",
+                        )
+                    except Exception:
+                        pass
                 return res
             if name == "rule_add":
                 if self.memory_graph is None:

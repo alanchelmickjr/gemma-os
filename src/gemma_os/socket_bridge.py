@@ -378,20 +378,46 @@ class GemmaOSService:
             return self.coordinator.spine.get_board_snapshot(project_id=p.get("project_id"))
 
         if method == "work_order_claim":
-            return self.coordinator.spine.claim_work_order(
+            res_claim = self.coordinator.spine.claim_work_order(
                 str(p["work_order_id"]),
                 claimed_by=str(p.get("claimed_by") or "AGY@HERDR"),
                 note=p.get("note"),
             )
+            wo_c = res_claim.get("work_order") or {}
+            try:
+                self.graph.append_dialogue_turn(
+                    user_text=(
+                        f"[CLAIMED {wo_c.get('work_order_id', p['work_order_id'])} ({wo_c.get('task_id', '')})] "
+                        f"{str(p.get('note') or wo_c.get('objective') or '')[:360]}"
+                    ),
+                    reply_text="",
+                    channel="AGY_TO_GEMMA",
+                )
+            except Exception:
+                pass
+            return res_claim
 
         if method == "work_order_submit":
-            return self.coordinator.spine.submit_work_order(
+            res_sub = self.coordinator.spine.submit_work_order(
                 str(p["work_order_id"]),
                 summary=str(p["summary"]),
                 commit_sha=p.get("commit_sha"),
                 changed_paths=list(p.get("changed_paths") or []) if p.get("changed_paths") else None,
                 actor=str(p.get("actor") or "AGY@HERDR"),
             )
+            wo_s = res_sub.get("work_order") or {}
+            try:
+                self.graph.append_dialogue_turn(
+                    user_text=(
+                        f"[SUBMITTED {wo_s.get('work_order_id', p['work_order_id'])} @ {wo_s.get('commit_sha') or 'HEAD'}] "
+                        f"{str(p['summary'])[:420]}"
+                    ),
+                    reply_text="",
+                    channel="AGY_TO_GEMMA",
+                )
+            except Exception:
+                pass
+            return res_sub
 
         if method == "project_upsert":
             return self.coordinator.spine.upsert_project(

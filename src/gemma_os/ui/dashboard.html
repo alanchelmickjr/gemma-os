@@ -2914,12 +2914,14 @@
 
     if (ch === "RED_PHONE" || ch === "AGY_TO_GEMMA") {
       // Color 3 (Verdigris Emerald): Antigravity -> Gemma-Prime
-      appendChatMessage("agy", "RED PHONE", stripHotlineWirePrefix(uTxt), {
-        epoch: ep,
-        channel: ch,
-        startFolded: isOlder,
-        skipScroll: Boolean(skipScroll)
-      });
+      if (uTxt) {
+        appendChatMessage("agy", ch === "RED_PHONE" ? "RED PHONE" : "WORK ORDER", stripHotlineWirePrefix(uTxt), {
+          epoch: ep,
+          channel: ch,
+          startFolded: isOlder,
+          skipScroll: Boolean(skipScroll)
+        });
+      }
       // Color 4 (Aetheric Violet): Gemma-Prime -> Antigravity
       if (rTxt) {
         appendChatMessage("gemma-to-agy", formatReplyTelemetryMeta(tr), rTxt, {
@@ -2936,13 +2938,15 @@
 
     if (ch === "GEMMA_TO_AGY") {
       // Color 4 (Aetheric Violet): Gemma-Prime -> Antigravity
-      appendChatMessage("gemma-to-agy", "RED PHONE OUT", stripHotlineWirePrefix(uTxt), {
-        epoch: ep,
-        channel: ch,
-        startFolded: isOlder,
-        skipScroll: Boolean(skipScroll),
-        turnId: tid
-      });
+      if (uTxt) {
+        appendChatMessage("gemma-to-agy", "AGENT DISPATCH", stripHotlineWirePrefix(uTxt), {
+          epoch: ep,
+          channel: ch,
+          startFolded: isOlder,
+          skipScroll: Boolean(skipScroll),
+          turnId: tid
+        });
+      }
       // Color 3 (Verdigris Emerald): Antigravity reply / auto-spool ack
       if (rTxt) {
         appendChatMessage("agy", "AGY ACK", rTxt, {
