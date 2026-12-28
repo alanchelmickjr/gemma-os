@@ -897,13 +897,26 @@ class HerdrOrchestrationBridge:
             "✻ Worked for",
             "▸ Worked for",
             "? for shortcuts",
+            "○ Thought for ",
+            "● Ran ",
+            "● Checked ",
+            "● Explored ",
+            "● Edited ",
+            "● Created ",
+            "● Read ",
+            "● Running ",
+            "○ Running ",
+            "⣻ Running",
+            "Press up to edit queued messages",
         )
         chrome_substrings = (
             "% context left",
             "GPT-5",
             "GPT-6",
             "Claude Opus",
+            "task(s) · /tasks",
         )
+        saw_divider_after_reply = False
         for ln in lines:
             s = ln.rstrip()
             st = s.strip()
@@ -911,10 +924,20 @@ class HerdrOrchestrationBridge:
                 if cleaned_lines and cleaned_lines[-1] != "":
                     cleaned_lines.append("")
                 continue
+            if any(st.startswith(div) for div in ("────", "════", "━━")):
+                if cleaned_lines:
+                    saw_divider_after_reply = True
+                continue
+            # Stop at the start of any subsequent user/hotline prompt so later turns never bleed in
+            if st.startswith(("> [RED PHONE ", "› [RED PHONE ", "❯ [RED PHONE ")):
+                break
+            if saw_divider_after_reply and st.startswith(("> ", "› ", "❯ ")):
+                break
             if st in ("❯", "›", ">") or any(st.startswith(p) for p in chrome_prefixes):
                 continue
             if any(sub in st for sub in chrome_substrings) and ("~/" in st or "·" in st or "•" in st):
                 continue
+            saw_divider_after_reply = False
             cleaned_lines.append(s)
         return "\n".join(cleaned_lines).strip()[:2800]
 
@@ -1597,6 +1620,11 @@ class HerdrOrchestrationBridge:
             "response": parsed_out,
             "error": _truncate_and_scrub(err, 800) if rc != 0 else "",
         }
+
+    def get_spool_summary(self) -> Dict[str, Any]:
+        with self._spool_lock:
+            pending = list(self._pending_spool_keys.values())
+        return {"queued_count": len(pending), "queued_call_ids": pending[:6]}
 
     def _ensure_spool_worker(self) -> None:
         with self._spool_lock:

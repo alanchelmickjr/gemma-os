@@ -73,6 +73,8 @@ class GemmaOSService:
         self._lock = threading.RLock()
         self._active_relay_watchers = 0
         self._active_watcher_labels: Dict[str, str] = {}
+        self._herdr_live_cache_ts = 0.0
+        self._herdr_live_cache: List[str] = []
         self._deferred_close_requested = False
         self.coordinator.tool_harness.async_completion_hook = self._on_gemma_async_red_phone_dispatched
 
@@ -137,14 +139,16 @@ class GemmaOSService:
                         return
                 while not self._closed.is_set():
                     rc_w, out_w, err_w = hb._run_herdr(
-                        ["agent", "wait", pane_id, "--until", "idle", "--until", "done", "--timeout", "240000"],
-                        timeout_sec=245.0,
+                        ["agent", "wait", pane_id, "--until", "idle", "--until", "done", "--timeout", "8000"],
+                        timeout_sec=11.0,
                     )
+                    timed_out_slice = False
                     if rc_w != 0:
                         detail = (out_w + err_w).lower()
-                        if any(s in detail for s in ("timeout", "timed out")) and not self._closed.wait(1.0):
-                            continue
-                        return
+                        if any(s in detail for s in ("timeout", "timed out")):
+                            timed_out_slice = True
+                        else:
+                            return
                     if self._closed.is_set():
                         return
                     try:
@@ -157,10 +161,22 @@ class GemmaOSService:
                         )
                         if already:
                             return
-                        snap = hb.read_output(pane_id, lines=160, source="recent-unwrapped")
-                        reply_txt = self._extract_agent_reply_after_call_id(
-                            str(snap.get("output") or ""), call_id, clean_msg,
-                        )
+                        if timed_out_slice:
+                            # If an agent (like `agy`) finished rendering its reply and returned to its `>` prompt
+                            # while keeping a background `/tasks` job alive (`agent_status == "working"`), check
+                            # whether the post-reply prompt divider is already visible; otherwise keep waiting!
+                            if str(target).strip().lower() != "agy":
+                                continue
+                            vis_snap = hb.read_output(pane_id, lines=95, source="visible")
+                            vis_raw = str(vis_snap.get("output") or "")
+                            if "task(s) · /tasks" not in vis_raw and "\n> " not in vis_raw:
+                                continue
+                            reply_txt = self._extract_agent_reply_after_call_id(vis_raw, call_id, clean_msg)
+                        else:
+                            snap = hb.read_output(pane_id, lines=160, source="recent-unwrapped")
+                            reply_txt = self._extract_agent_reply_after_call_id(
+                                str(snap.get("output") or ""), call_id, clean_msg,
+                            )
                         if self._closed.is_set():
                             return
                         if not reply_txt:
@@ -227,7 +243,7 @@ class GemmaOSService:
                             pinned_high_value=bool(gemma_processed_reply),
                             pipeline_timings=exec_turn_meta.get("pipeline_timings") if isinstance(exec_turn_meta.get("pipeline_timings"), dict) else None,
                         )
-                        self.coordinator.ram_context.record_turn(rec)
+                        self.coordinator.ram_context.record_turn(rec, append_only_async=True)
                         if gemma_processed_reply and self.cfg.steward_postturn_digest_enabled:
                             self.coordinator.digest_completed_turn_async(rec)
                         return
@@ -429,7 +445,7 @@ class GemmaOSService:
                 channel="GEMMA_TO_AGY",
                 now_epoch=dispatch_ep,
             )
-            self.coordinator.ram_context.record_turn(turn_rec)
+            self.coordinator.ram_context.record_turn(turn_rec, append_only_async=True)
             return {
                 "ok": bool(rp_res.get("ok")),
                 "is_agent_relay": True,
@@ -533,12 +549,37 @@ class GemmaOSService:
             diag_snap = self.coordinator.get_diagnostics_snapshot()
             with self._lock:
                 watchers_list = list(self._active_watcher_labels.values())
+            hb_tel = self.coordinator.tool_harness.herdr_bridge
+            spool_info = hb_tel.get_spool_summary() if hasattr(hb_tel, "get_spool_summary") else {"queued_count": 0, "queued_call_ids": []}
+            now_m = time.monotonic()
+            if (
+                int(diag_snap.get("executive_active") or 0) == 0
+                and (now_m - self._herdr_live_cache_ts) >= 3.0
+                and not hb_tel._allow_regular_file_socket_for_tests
+                and hb_tel.is_available()
+            ):
+                self._herdr_live_cache_ts = now_m
+                try:
+                    hst = hb_tel.get_status()
+                    busy_ag = []
+                    for ag in (hst.get("agents") or []):
+                        if not ag.get("permitted_for_gemma"):
+                            continue
+                        st_a = str(ag.get("agent_status") or "").lower()
+                        lbl_a = str(ag.get("tab_label") or ag.get("agent") or "").upper()
+                        if st_a in ("working", "blocked") and lbl_a:
+                            busy_ag.append(f"{lbl_a} ({ag.get('pane_id')}): {st_a.upper()}")
+                    self._herdr_live_cache = busy_ag
+                except Exception:
+                    pass
             tel["activity"] = {
                 "executive_active": int(diag_snap.get("executive_active") or 0),
                 "gpu_active_phase": str(diag_snap.get("gpu_active_phase") or ""),
                 "steward_inflight": int(diag_snap.get("steward_digests_inflight") or 0),
                 "active_tool": self.coordinator.tool_harness.get_active_tool_state(),
                 "active_watchers": watchers_list,
+                "queued_red_phone_count": int(spool_info.get("queued_count") or 0),
+                "busy_herdr_agents": list(self._herdr_live_cache),
             }
             return tel
 

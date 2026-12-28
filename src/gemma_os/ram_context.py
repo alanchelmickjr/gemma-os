@@ -231,15 +231,29 @@ class FreeRamContextManager:
             if removed is not None:
                 self._hot_bank_bytes = max(0, self._hot_bank_bytes - self._entry_bytes(removed))
 
+    @staticmethod
+    def _is_prompt_context_turn(item: Dict[str, Any]) -> bool:
+        """Excludes UI-only outbound telemetry cards (`[GEMMA ACTION ...]`, `AUTONOMOUS_PULSE`) from 26B KV history."""
+        ch = str(item.get("channel") or "TEXT").strip().upper()
+        if ch == "AUTONOMOUS_PULSE":
+            return False
+        if ch == "GEMMA_TO_AGY":
+            u_txt = str(item.get("user_text") or "").strip()
+            return u_txt.startswith("[ALAN VIA GEMMA")
+        return True
+
     def hydrate_from_graph(self) -> None:
         """Loads persistent temporal stream & pinned high-value turns into resident RAM on startup."""
         with self._lock:
             budgets = self._compute_budgets_locked()
-            self._recent_stream = self.graph.list_dialogue_turns(limit=240, pinned_only=False)
+            raw_turns = self.graph.list_dialogue_turns(limit=240, pinned_only=False)
+            self._recent_stream = [t for t in raw_turns if self._is_prompt_context_turn(t)]
             pinned = self.graph.list_dialogue_turns(limit=400, pinned_only=True)
             self._hot_bank.clear()
             self._hot_bank_bytes = 0
             for item in pinned:
+                if not self._is_prompt_context_turn(item):
+                    continue
                 tid = int(item["turn_id"])
                 self._hot_bank[tid] = dict(item)
                 self._hot_bank_bytes += self._entry_bytes(item)
@@ -259,12 +273,14 @@ class FreeRamContextManager:
     @staticmethod
     def _format_stream_turn(item: Dict[str, Any], *, max_reply_chars: int = 1200) -> Dict[str, Any]:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(item["created_at_epoch"])))
+        ch = str(item.get("channel") or "TEXT").strip().upper()
+        speaker_lbl = "Agent" if ch in ("RED_PHONE", "AGY_TO_GEMMA") else "Operator"
         reply_txt = _HISTORICAL_TAG_LEAK_RE.sub("", str(item.get("reply_text", ""))).strip()
         if len(reply_txt) > max_reply_chars:
             reply_txt = reply_txt[:max_reply_chars] + "..."
         snippet = (
-            f"[{stamp} | {item.get('channel', 'TEXT')}]\n"
-            f"Operator: {item.get('user_text', '')}\n"
+            f"[{stamp} | {ch}]\n"
+            f"{speaker_lbl}: {item.get('user_text', '')}\n"
             f"GemmaOS: {reply_txt}"
         )
         return {
@@ -291,11 +307,13 @@ class FreeRamContextManager:
             self._reset_kv_epoch_locked()
             return True
 
-    def record_turn(self, turn_record: Dict[str, Any]) -> None:
+    def record_turn(self, turn_record: Dict[str, Any], *, append_only_async: bool = False) -> None:
         """Appends a newly completed turn to the resident RAM stream (<0.05 ms)."""
         with self._lock:
-            budgets = self._compute_budgets_locked()
             rec = dict(turn_record)
+            if not self._is_prompt_context_turn(rec):
+                return
+            budgets = self._compute_budgets_locked()
             self._recent_stream.append(rec)
             if len(self._recent_stream) > 300:
                 self._recent_stream = self._recent_stream[-300:]
@@ -307,7 +325,7 @@ class FreeRamContextManager:
                 self._hot_bank_bytes += self._entry_bytes(rec)
                 self._evict_hot_bank_if_needed_locked(budgets["cache_cap_bytes"])
             if self._kv_epoch_active:
-                if not self._kv_epoch_dirty_after_compose:
+                if not self._kv_epoch_dirty_after_compose and not append_only_async:
                     # Batch seeding before next compose (e.g. hydration/tests): recompute epoch cleanly on next compose
                     self._reset_kv_epoch_locked()
                 else:
