@@ -808,6 +808,78 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
         finally:
             svc.close()
 
+    def test_zero_ms_outbound_purple_dispatch_before_wait_and_live_inside_action_cards(self) -> None:
+        fake_home = os.path.join(self.test_root, "fh_live")
+        os.makedirs(os.path.join(fake_home, ".local", "bin"), exist_ok=True)
+        os.makedirs(os.path.join(fake_home, ".config", "herdr"), exist_ok=True)
+        hbin = os.path.join(fake_home, ".local", "bin", "herdr")
+        with open(hbin, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(hbin, 0o755)
+        with open(os.path.join(fake_home, ".config", "herdr", "herdr.sock"), "w", encoding="utf-8") as fh:
+            fh.write("")
+
+        hb = HerdrOrchestrationBridge(self.cfg, host_home_dir=fake_home)
+        hb._allow_regular_file_socket_for_tests = True
+        svc = GemmaOSService(self.cfg)
+        svc.coordinator.tool_harness.herdr_bridge = hb
+        turns_seen_during_wait: List[Dict[str, Any]] = []
+        sent_prompts: List[str] = []
+
+        def _fake_herdr_live(sub_args: List[str], *, timeout_sec: float = 10.0) -> Tuple[int, str, str]:
+            if sub_args[:2] == ["tab", "list"]:
+                return 0, json.dumps({"result": {"tabs": [{"tab_id": "w7:t1", "label": "codex"}]}}), ""
+            if sub_args[:2] == ["agent", "list"]:
+                return 0, json.dumps({
+                    "result": {
+                        "agents": [
+                            {"agent": "codex", "pane_id": "w7:p1", "tab_id": "w7:t1", "agent_status": "idle"}
+                        ]
+                    }
+                }), ""
+            if sub_args[:2] == ["agent", "prompt"]:
+                sent_prompts.append(sub_args[3])
+                # Inspect SQLite WHILE `agent prompt --wait` is still blocked in flight!
+                turns_seen_during_wait.extend(svc.graph.list_dialogue_turns(limit=10))
+                return 0, '{"result":{"ok":true}}', ""
+            if sub_args[:2] == ["agent", "read"]:
+                last_p = sent_prompts[-1] if sent_prompts else ""
+                return 0, json.dumps({"result": {"text": f"{last_p}\nInline Codex answer ready.\n────\n"}}), ""
+            return 0, '{"result":{}}', ""
+
+        hb._run_herdr = _fake_herdr_live  # type: ignore[method-assign]
+        try:
+            rp_res = svc.coordinator.tool_harness.execute_tool(
+                "red_phone",
+                {"target": "codex", "message": "Verify lease-fence invariant", "wait_for_reply": True},
+                emit_to_stream=True,
+            )
+            self.assertTrue(rp_res["ok"])
+            # 1. Purple GEMMA_TO_AGY card MUST already be in SQLite DURING `--wait` (before call_red_phone returns)!
+            self.assertEqual(len(turns_seen_during_wait), 1)
+            self.assertEqual(turns_seen_during_wait[0]["channel"], "GEMMA_TO_AGY")
+            self.assertIn("Verify lease-fence invariant", turns_seen_during_wait[0]["user_text"])
+
+            # 2. Inline reply appends clean AGY_TO_GEMMA emerald card right after!
+            after_turns = svc.graph.list_dialogue_turns(limit=10)
+            self.assertEqual(len(after_turns), 2)
+            self.assertEqual(after_turns[1]["channel"], "AGY_TO_GEMMA")
+            self.assertIn("Inline Codex answer ready.", after_turns[1]["user_text"])
+
+            # 3. Inside actions (herdr_read, task_create) emit live action cards when emit_to_stream=True!
+            svc.coordinator.tool_harness.execute_tool(
+                "herdr_read", {"target": "codex", "lines": 20}, emit_to_stream=True
+            )
+            svc.coordinator.tool_harness.execute_tool(
+                "task_create", {"title": "Implement lease-fence check"}, emit_to_stream=True
+            )
+            all_turns = svc.graph.list_dialogue_turns(limit=10)
+            self.assertEqual(len(all_turns), 4)
+            self.assertIn("GEMMA ACTION • HERDR_READ", all_turns[2]["user_text"])
+            self.assertIn("GEMMA ACTION • SPINE TASK CREATED", all_turns[3]["user_text"])
+        finally:
+            svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

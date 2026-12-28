@@ -1897,6 +1897,8 @@
   let customRecallItems = null;
   let activeLogSource = "all";
   let textChatInFlight = false;
+  let inFlightSendEpoch = 0;
+  let inFlightStreamTimer = null;
   let lastVoiceState = { running: false, phase: "OFF", muted: false };
   let lastRenderedVoiceSeq = null;
   let lastTimelineEpoch = null;
@@ -2986,15 +2988,11 @@
       }
 
       if (!pollTimer && t.poll_interval_ms) {
-        let streamTick = 0;
         pollTimer = setInterval(() => {
           refreshTelemetry();
           refreshLogs();
           updateAllRelativeTimestamps();
-          streamTick += 1;
-          if (streamTick % 2 === 0 && !textChatInFlight) {
-            syncRecentChatStream();
-          }
+          syncRecentChatStream();
         }, Math.max(1200, t.poll_interval_ms));
       }
     } catch (_err) {}
@@ -3231,12 +3229,19 @@
 
   async function syncRecentChatStream() {
     try {
-      const resp = await fetch("/api/chat/history?limit=12", { cache: "no-store" });
+      const resp = await fetch("/api/chat/history?limit=18", { cache: "no-store" });
       const data = await resp.json();
       if (!data.ok || !data.history) return;
       const turns = data.history.turns || [];
       let added = false;
       turns.forEach(tr => {
+        const ch = String(tr.channel || "TEXT").toUpperCase();
+        // While an operator /api/chat request is in flight, stream ALL inside-comm & inside-action
+        // cards (GEMMA_TO_AGY, AGY_TO_GEMMA, RED_PHONE, AUTONOMOUS_PULSE) live in real time,
+        // while holding the in-flight TEXT reply for sendChatTurn()'s response handler!
+        if (textChatInFlight && ch === "TEXT" && Number(tr.created_at_epoch || 0) >= (inFlightSendEpoch - 1.0)) {
+          return;
+        }
         if (renderDialogueTurnRecord(tr, false, true)) added = true;
       });
       if (added) {
@@ -3308,6 +3313,11 @@
       appendChatMessage("operator", "", text, { epoch: sendEpoch, channel: "TEXT" });
     }
     textChatInFlight = true;
+    inFlightSendEpoch = sendEpoch;
+    if (inFlightStreamTimer) clearInterval(inFlightStreamTimer);
+    inFlightStreamTimer = setInterval(() => {
+      syncRecentChatStream();
+    }, 1100);
     renderVoiceState(lastVoiceState);
     document.getElementById("btnTransmit").disabled = true;
 
@@ -3366,6 +3376,9 @@
           );
         }
 
+        // Flush any inside-comm & inside-action cards emitted during this turn BEFORE rendering Gemma's final reply!
+        await syncRecentChatStream();
+
         const metaTag = r.is_command ? "CMD" : formatReplyTelemetryMeta(r);
         appendChatMessage("gemma", metaTag, r.reply || "(empty)", {
           epoch: r.created_at_epoch || (Date.now() / 1000),
@@ -3391,9 +3404,15 @@
     } catch (err) {
       appendChatMessage("gemma", "ERROR", String(err));
     } finally {
+      if (inFlightStreamTimer) {
+        clearInterval(inFlightStreamTimer);
+        inFlightStreamTimer = null;
+      }
       textChatInFlight = false;
+      inFlightSendEpoch = 0;
       renderVoiceState(lastVoiceState);
       document.getElementById("btnTransmit").disabled = false;
+      syncRecentChatStream();
       refreshTelemetry();
       refreshSpineBoard(false);
       refreshLogs();

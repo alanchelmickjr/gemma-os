@@ -1700,6 +1700,7 @@ class HerdrOrchestrationBridge:
         wait_for_reply: bool = True,
         timeout_sec: float = 90.0,
         on_delivered_cb: Optional[Callable[[str, str], None]] = None,
+        on_before_wait_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
         should_abort: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """Dispatch a Red Phone call, or queue it while its target is busy or blocked.
@@ -1833,6 +1834,37 @@ class HerdrOrchestrationBridge:
                 ),
             }
 
+        # Claude Code v2.1+ collapses bracketed pastes >~360 chars into unsubmitted `[Pasted text #N]`.
+        # Spill long/multiline Claude prompts onto a verified SSD file and send a compact 1-line Read pointer!
+        ag_kind_low = str((ag_info or {}).get("agent") or "").strip().lower()
+        tab_lbl_low = str((ag_info or {}).get("tab_label") or "").strip().lower()
+        echoed_clean_msg = clean_msg
+        if (
+            (ag_kind_low == "claude" or tab_lbl_low == "claude")
+            and not self._allow_regular_file_socket_for_tests
+            and (len(wire_msg) > 360 or "\n" in wire_msg)
+        ):
+            os.makedirs(self.cfg.tmp_dir, exist_ok=True)
+            cl_prompt_path = os.path.join(self.cfg.tmp_dir, f"claude_hotline_{call_id}.md")
+            StorageBoundaryGate(self.cfg).assert_allowed_storage_path(cl_prompt_path, purpose="spill long Claude prompt on SSD")
+            with open(cl_prompt_path, "w", encoding="utf-8") as cpfh:
+                cpfh.write(wire_msg + "\n")
+            echoed_clean_msg = f"Use your Read tool on {cl_prompt_path} and answer its request concisely in terminal."
+            wire_msg = f"[RED PHONE {call_id} FROM {eff_caller}] {echoed_clean_msg}"
+
+        if callable(on_before_wait_cb):
+            try:
+                on_before_wait_cb(
+                    {
+                        "call_id": call_id,
+                        "target": eff_target,
+                        "pane_id": pane_id,
+                        "echoed_clean_msg": echoed_clean_msg,
+                    }
+                )
+            except Exception:
+                pass
+
         bound_run = getattr(self._run_herdr, "__func__", None)
         use_interruptible_wait = (
             wait_for_reply
@@ -1908,7 +1940,7 @@ class HerdrOrchestrationBridge:
             status_tag = "DELIVERED_AGENT_WORKING"
 
         clean_reply = (
-            self.extract_clean_agent_reply_after_call_id(reply_tail, call_id, clean_msg)
+            self.extract_clean_agent_reply_after_call_id(reply_tail, call_id, echoed_clean_msg)
             if (rc == 0 and status_tag == "ANSWERED" and reply_tail)
             else ""
         )
@@ -1937,6 +1969,7 @@ class HerdrOrchestrationBridge:
             "pane_id": pane_id,
             "answered": rc == 0 and status_tag == "ANSWERED",
             "delivery": status_tag,
+            "echoed_clean_msg": echoed_clean_msg,
             "clean_reply": clean_reply,
             "reply_pane_tail": reply_tail,
             "error": _truncate_and_scrub(err, 600) if rc != 0 else "",
@@ -2007,6 +2040,19 @@ class GemmaToolHarness:
         self.pulse_engine = pulse_engine
         self.async_completion_hook: Optional[Callable[[str, str, str, str, float], None]] = None
 
+    def _emit_inside_action_card(self, header_line: str, body_line: str, *, channel: str = "GEMMA_TO_AGY") -> None:
+        """Streams Gemma-Prime's live inside tool actions & agent reads into #chatLog immediately."""
+        if self.memory_graph is None:
+            return
+        try:
+            self.memory_graph.append_dialogue_turn(
+                user_text=scrub_potential_secrets(header_line)[:700],
+                reply_text=scrub_potential_secrets(body_line)[:900],
+                channel=channel,
+            )
+        except Exception:
+            pass
+
     def execute_tool(
         self,
         tool_name: str,
@@ -2014,6 +2060,7 @@ class GemmaToolHarness:
         *,
         write_lease: Optional[WriteLease] = None,
         should_abort: Optional[Callable[[], bool]] = None,
+        emit_to_stream: bool = False,
     ) -> Dict[str, Any]:
         import shlex
 
@@ -2021,12 +2068,20 @@ class GemmaToolHarness:
         a = args or {}
         try:
             if name == "sandbox_exec":
-                return self.sandbox.exec_command(
-                    str(a.get("command") or ""),
+                cmd_str = str(a.get("command") or "")
+                sb_res = self.sandbox.exec_command(
+                    cmd_str,
                     cwd=a.get("cwd"),
                     timeout_sec=float(a["timeout_sec"]) if "timeout_sec" in a else None,
                     write_lease=write_lease,
                 )
+                if emit_to_stream and cmd_str.strip():
+                    out_snip = str(sb_res.get("stdout") or sb_res.get("stderr") or "").strip()[:500]
+                    self._emit_inside_action_card(
+                        f"[GEMMA ACTION • SANDBOX_EXEC] {cmd_str.strip()[:220]}",
+                        f"rc={sb_res.get('return_code', '?')}" + (f"\n{out_snip}" if out_snip else ""),
+                    )
+                return sb_res
             if name == "repo_read":
                 return self.repo_reader.read_path(
                     str(a.get("path") or "/workspace"),
@@ -2072,17 +2127,32 @@ class GemmaToolHarness:
                     share_net=False,
                 )
             if name == "net_fetch":
-                return self.net_client.net_fetch(
-                    str(a.get("url") or ""),
+                u_str = str(a.get("url") or "")
+                nf_res = self.net_client.net_fetch(
+                    u_str,
                     method=str(a.get("method", "GET")),
                     headers=a.get("headers") if isinstance(a.get("headers"), dict) else None,
                     body=str(a["body"]) if "body" in a and a["body"] is not None else None,
                 )
+                if emit_to_stream and u_str.strip():
+                    self._emit_inside_action_card(
+                        f"[GEMMA ACTION • NET_FETCH] {u_str.strip()[:220]}",
+                        f"HTTP {nf_res.get('status_code', '?')} ({len(str(nf_res.get('text') or ''))} chars)",
+                    )
+                return nf_res
             if name == "web_search":
-                return self.net_client.web_search(
-                    str(a.get("query") or ""),
+                q_str = str(a.get("query") or "")
+                ws_res = self.net_client.web_search(
+                    q_str,
                     max_results=int(a.get("max_results", 5)),
                 )
+                if emit_to_stream and q_str.strip():
+                    hits = ws_res.get("results") or []
+                    self._emit_inside_action_card(
+                        f"[GEMMA ACTION • WEB_SEARCH] {q_str.strip()[:220]}",
+                        f"{len(hits)} result(s)" + (f": {hits[0].get('title', '')[:140]}" if hits else ""),
+                    )
+                return ws_res
             if name == "red_phone":
                 msg = str(a.get("message") or a.get("prompt") or "").strip()
                 wait_flag = True if "wait_for_reply" not in a else bool(a.get("wait_for_reply"))
@@ -2090,6 +2160,23 @@ class GemmaToolHarness:
                 dispatch_ep = time.time()
                 hook = self.async_completion_hook
                 spool_armed = {"from_spool": False}
+                pre_emitted = {"done": False}
+
+                def _on_before_wait(info: Dict[str, Any]) -> None:
+                    # Emit outbound purple box at 0 ms BEFORE `--wait` blocks so Alan sees inside comm live!
+                    if self.memory_graph is not None and msg and not pre_emitted["done"]:
+                        pre_emitted["done"] = True
+                        cid_now = str(info.get("call_id") or "RED_PHONE")
+                        p_now = str(info.get("pane_id") or tgt)
+                        self._emit_inside_action_card(
+                            f"[{cid_now} -> {tgt}] {msg}",
+                            (
+                                f"Ringing {tgt} ({p_now}) — awaiting response..."
+                                if wait_flag
+                                else f"Dispatched {cid_now} to {tgt} ({p_now})."
+                            ),
+                            channel="GEMMA_TO_AGY",
+                        )
 
                 def _on_spool_delivered(deliv_pane: str, deliv_cid: str) -> None:
                     if spool_armed["from_spool"] and callable(hook):
@@ -2101,8 +2188,10 @@ class GemmaToolHarness:
                     wait_for_reply=wait_flag,
                     timeout_sec=float(a.get("timeout_sec", 90.0)),
                     on_delivered_cb=_on_spool_delivered if callable(hook) else None,
+                    on_before_wait_cb=_on_before_wait if (self.memory_graph is not None and wait_flag) else None,
                     should_abort=should_abort,
                 )
+                watch_msg = str(rp_res.get("echoed_clean_msg") or msg)
                 if rp_res.get("queued") and not rp_res.get("coalesced_into"):
                     spool_armed["from_spool"] = True
                 elif (
@@ -2118,7 +2207,7 @@ class GemmaToolHarness:
                         str(rp_res["pane_id"]),
                         tgt,
                         str(rp_res.get("call_id") or "RED_PHONE"),
-                        msg,
+                        watch_msg,
                         dispatch_ep,
                     )
                     rp_res["completion_trigger_armed"] = True
@@ -2128,28 +2217,33 @@ class GemmaToolHarness:
                         "wake Gemma-Prime to process and report the reply the instant it finishes (do NOT re-send)."
                     )
                 if self.memory_graph is not None and msg and not rp_res.get("coalesced_into"):
-                    # Never dump raw 90-line terminal scrollback (`reply_pane_tail`) into Alan's chat stream!
                     clean_ans = str(rp_res.get("clean_reply") or "").strip()
-                    if clean_ans:
-                        ack_txt = clean_ans
-                    elif rp_res.get("queued"):
-                        ack_txt = str(
-                            rp_res.get("note")
-                            or f"Queued on {tgt} ({rp_res.get('pane_id')}) — rings automatically on idle ({rp_res.get('call_id')})."
-                        ).strip()
+                    if pre_emitted["done"]:
+                        # Outbound purple card was already streamed live at 0 ms; now stream inline reply if answered!
+                        if clean_ans:
+                            self._emit_inside_action_card(
+                                f"[{tgt.upper()}@HERDR REPLY -> {rp_res.get('call_id', 'RED_PHONE')}]\n{clean_ans}",
+                                "",
+                                channel="AGY_TO_GEMMA",
+                            )
                     else:
-                        ack_txt = (
-                            str(rp_res.get("note") or rp_res.get("error") or "").strip()
-                            or f"Delivered ({rp_res.get('delivery', 'DISPATCHED')}) to {tgt} ({rp_res.get('pane_id') or 'herdr'})."
-                        )
-                    try:
-                        self.memory_graph.append_dialogue_turn(
-                            user_text=f"[{rp_res.get('call_id', 'RED_PHONE')} -> {tgt}] {msg}",
-                            reply_text=ack_txt[:900],
+                        if clean_ans:
+                            ack_txt = clean_ans
+                        elif rp_res.get("queued"):
+                            ack_txt = str(
+                                rp_res.get("note")
+                                or f"Queued on {tgt} ({rp_res.get('pane_id')}) — rings automatically on idle ({rp_res.get('call_id')})."
+                            ).strip()
+                        else:
+                            ack_txt = (
+                                str(rp_res.get("note") or rp_res.get("error") or "").strip()
+                                or f"Delivered ({rp_res.get('delivery', 'DISPATCHED')}) to {tgt} ({rp_res.get('pane_id') or 'herdr'})."
+                            )
+                        self._emit_inside_action_card(
+                            f"[{rp_res.get('call_id', 'RED_PHONE')} -> {tgt}] {msg}",
+                            ack_txt[:900],
                             channel="GEMMA_TO_AGY",
                         )
-                    except Exception:
-                        pass
                 return rp_res
             if name == "red_phone_history":
                 return {
@@ -2158,7 +2252,17 @@ class GemmaToolHarness:
                     "calls": self.herdr_bridge.list_red_phone_history(limit=int(a.get("limit", 15))),
                 }
             if name == "herdr_status":
-                return self.herdr_bridge.get_status()
+                st_res = self.herdr_bridge.get_status()
+                if emit_to_stream:
+                    ag_summ = ", ".join(
+                        f"{ag.get('tab_label') or ag.get('agent')}={ag.get('agent_status')}"
+                        for ag in (st_res.get("agents") or [])
+                    ) or "offline"
+                    self._emit_inside_action_card(
+                        "[GEMMA ACTION • HERDR_STATUS] Inspected live Herdr agent panes",
+                        f"Agents: {ag_summ}",
+                    )
+                return st_res
             if name == "herdr_heal":
                 heal_res = self.herdr_bridge.heal_server(timeout_sec=float(a.get("timeout_sec", 6.0)))
                 if self.memory_graph is not None:
@@ -2209,11 +2313,23 @@ class GemmaToolHarness:
                         force=True,
                     )
             if name == "herdr_read":
-                return self.herdr_bridge.read_output(
-                    str(a.get("target") or "agy"),
+                tgt_rd = str(a.get("target") or "agy")
+                rd_res = self.herdr_bridge.read_output(
+                    tgt_rd,
                     lines=int(a.get("lines", 80)),
                     source=str(a.get("source") or "recent-unwrapped"),
                 )
+                if emit_to_stream:
+                    tail_lines = [
+                        ln.strip()
+                        for ln in str(rd_res.get("output") or "").splitlines()
+                        if ln.strip() and not ln.strip().startswith(("────", "════", "━━", "› Ask Codex", "? for shortcuts"))
+                    ][-10:]
+                    self._emit_inside_action_card(
+                        f"[GEMMA ACTION • HERDR_READ -> {tgt_rd} ({rd_res.get('pane_id') or '?'})]",
+                        "\n".join(tail_lines)[:750] or f"Status: {rd_res.get('agent_status') or 'empty'}",
+                    )
+                return rd_res
             if name == "herdr_prompt":
                 tgt_hp = str(a.get("target") or "agy")
                 p_hp = str(a.get("prompt") or "")
@@ -2268,6 +2384,11 @@ class GemmaToolHarness:
                     assignee=str(a.get("assignee") or "GEMMA_26B"),
                 )
                 append_sandbox_audit_log(self.cfg, f"task_create {task['task_id']} ({task['state']}): {task['title']}")
+                if emit_to_stream:
+                    self._emit_inside_action_card(
+                        f"[GEMMA ACTION • SPINE TASK CREATED {task['task_id']}] {task['title']}",
+                        f"State={task['state']} • Priority={task['priority']} • Assignee={task['assignee']}",
+                    )
                 return {"ok": True, "task": task}
             if name == "task_update":
                 if self.project_spine is None:
@@ -2281,6 +2402,11 @@ class GemmaToolHarness:
                     artifact_or_commit=a.get("artifact_or_commit"),
                 )
                 append_sandbox_audit_log(self.cfg, f"task_update {task['task_id']} -> {task['state']}")
+                if emit_to_stream:
+                    self._emit_inside_action_card(
+                        f"[GEMMA ACTION • SPINE TASK UPDATED {task['task_id']} -> {task['state']}] {task['title']}",
+                        str(a.get("note") or f"Assignee={task['assignee']} • Priority={task['priority']}")[:500],
+                    )
                 return {"ok": True, "task": task}
             if name == "work_order_assign":
                 if self.project_spine is None:
@@ -2384,6 +2510,11 @@ class GemmaToolHarness:
                     raw_rid = f"R-{raw_rid}"
                 nid = self.memory_graph.add_rule(raw_rid, summary)
                 append_sandbox_audit_log(self.cfg, f"rule_add {raw_rid} ({nid}): {summary[:80]}")
+                if emit_to_stream:
+                    self._emit_inside_action_card(
+                        f"[GEMMA ACTION • RULE LOCKED {raw_rid}]",
+                        summary[:600],
+                    )
                 return {"ok": True, "rule_id": raw_rid, "node_id": nid, "summary": summary}
             if name == "loop_close":
                 if self.memory_graph is None:
@@ -2394,6 +2525,11 @@ class GemmaToolHarness:
                 res_sum = str(a.get("resolution_summary") or "Resolved by operator/Gemma-Prime").strip()
                 self.memory_graph.close_open_loop(loop_id, resolution_summary=res_sum)
                 append_sandbox_audit_log(self.cfg, f"loop_close {loop_id}: {res_sum[:80]}")
+                if emit_to_stream:
+                    self._emit_inside_action_card(
+                        f"[GEMMA ACTION • CLOSED LOOP {loop_id}]",
+                        res_sum[:600],
+                    )
                 return {"ok": True, "closed_loop_id": loop_id, "resolution_summary": res_sum}
             if name == "memory_store":
                 from .salience import SalienceSignals
@@ -2418,6 +2554,11 @@ class GemmaToolHarness:
                     ),
                 )
                 append_sandbox_audit_log(self.cfg, f"memory_store {nid} ({kind}/{prio}): {summary[:80]}")
+                if emit_to_stream:
+                    self._emit_inside_action_card(
+                        f"[GEMMA ACTION • MEMORY STORED {nid} ({kind}/{prio})]",
+                        summary[:600],
+                    )
                 return {"ok": True, "node_id": nid, "kind": kind, "priority": prio}
             if name == "consolidate_day":
                 from .salience import SalienceSignals
