@@ -421,8 +421,113 @@
     white-space: nowrap;
   }
 
-  /* MacBook Air 13" / Compact Laptop Layout (820px - 1600px): compact 3-column x 2-row control grid */
+  /* MacBook Air 13" / Compact Laptop Layout (820px - 1600px):
+     - Ordered 3x2 top masthead button switchboard + single-line pilot jewel strip
+     - 1/3 smaller 6-dial gauge binnacle & scaled rolling-drum odometer
+     - Compact 3x2 voice/comm console controls */
   @media (min-width: 820px) and (max-width: 1600px) {
+    .deck-wrapper {
+      padding: 4px 7px;
+      gap: 4px;
+    }
+    .masthead {
+      display: grid;
+      grid-template-columns: auto 1fr auto;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 8px;
+    }
+    .brand-cluster {
+      display: grid;
+      grid-template-columns: 20px auto;
+      grid-template-rows: auto auto;
+      column-gap: 6px;
+      row-gap: 0;
+      align-items: center;
+    }
+    .brand-cluster .gear-emblem {
+      grid-row: 1 / span 2;
+      width: 20px;
+      height: 20px;
+    }
+    .brand-cluster .brand-title {
+      font-size: 11px;
+      letter-spacing: 0.07em;
+      line-height: 1.15;
+    }
+    .brand-cluster .brand-host {
+      font-size: 8.8px;
+      line-height: 1.15;
+    }
+    .pilot-strip {
+      display: flex;
+      flex-wrap: nowrap;
+      justify-content: center;
+      align-items: center;
+      gap: 4px;
+      min-width: 0;
+    }
+    .pilot-lamp {
+      padding: 2px 6px;
+      font-size: 8.6px;
+      gap: 4px;
+    }
+    .bridge-controls {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(84px, 1fr));
+      gap: 3px 4px;
+      align-items: center;
+      flex-shrink: 0;
+    }
+    .bridge-controls .brass-btn {
+      width: 100%;
+      padding: 2px 6px;
+      font-size: 8.5px;
+      line-height: 1.25;
+      text-align: center;
+      justify-content: center;
+    }
+
+    /* 1/3 Smaller Gauges & Scaled Mechanical Drum Odometer */
+    .gauge-binnacle {
+      gap: 5px;
+    }
+    .dial-card {
+      padding: 2px 4px 3px;
+      border-radius: 6px;
+    }
+    .dial-label {
+      font-size: 8px;
+      letter-spacing: 0.06em;
+    }
+    .dial-svg {
+      width: 52px;
+      height: 38px;
+    }
+    .odo-housing {
+      height: 38px;
+      gap: 0;
+    }
+    .odo-bezel {
+      transform: scale(0.72);
+      transform-origin: center center;
+      margin: -4px 0;
+    }
+    .odo-caption {
+      font-size: 7.2px;
+      letter-spacing: 0.08em;
+    }
+    .dial-readout-row {
+      gap: 4px;
+      margin-top: -1px;
+    }
+    .nixie-mini {
+      font-size: 9.6px;
+    }
+    .dial-submeta {
+      font-size: 8.1px;
+    }
+
     .chat-panel > .panel-plaque {
       align-items: center;
       gap: 8px;
