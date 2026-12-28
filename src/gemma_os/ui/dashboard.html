@@ -575,6 +575,35 @@
     display: none !important;
   }
 
+  .chat-activity-bar {
+    display: none;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 10px;
+    margin: 0 6px 5px 6px;
+    border-radius: 5px;
+    background: linear-gradient(90deg, rgba(16, 31, 44, 0.95), rgba(31, 16, 46, 0.94));
+    border: 1px solid rgba(56, 232, 255, 0.48);
+    color: var(--plasma-cyan);
+    font-family: var(--font-mono);
+    font-size: 10.6px;
+    letter-spacing: 0.03em;
+    flex-shrink: 0;
+  }
+  .chat-activity-bar.visible {
+    display: flex;
+  }
+  .activity-gear {
+    display: inline-block;
+    font-size: 13px;
+    color: var(--nixie-amber);
+    animation: spinGear 1.35s linear infinite;
+  }
+  @keyframes spinGear {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+
   .msg-header {
     display: flex;
     justify-content: space-between;
@@ -1591,6 +1620,11 @@
         </div>
       </div>
 
+      <div class="chat-activity-bar" id="chatActivityBar">
+        <span class="activity-gear">&#9881;</span>
+        <span id="chatActivityText">GEMMA-PRIME WORKING...</span>
+      </div>
+
       <div class="quick-telegraph-bar">
         <button class="chip-btn" onclick="prefillAgentSlash('/agy ')" title="Send a direct message to Antigravity (agy) via Gemma-Prime in her purple agent hotline box">/agy</button>
         <button class="chip-btn" onclick="sendQuickCommand('/status')">/status</button>
@@ -1899,6 +1933,38 @@
   let textChatInFlight = false;
   let inFlightSendEpoch = 0;
   let inFlightStreamTimer = null;
+  let lastServerActivity = {};
+
+  function renderChatActivityBar(act) {
+    if (act && typeof act === "object") lastServerActivity = act;
+    const bar = document.getElementById("chatActivityBar");
+    const txt = document.getElementById("chatActivityText");
+    if (!bar || !txt) return;
+    const a = lastServerActivity || {};
+    const tool = a.active_tool || null;
+    const watchers = Array.isArray(a.active_watchers) ? a.active_watchers : [];
+    const execActive = Number(a.executive_active || 0) > 0;
+    const gpuPhase = String(a.gpu_active_phase || "").replace("PHASE_", "");
+    let label = "";
+    if (tool && tool.tool) {
+      const el = tool.elapsed_sec !== undefined ? ` (${Math.round(Number(tool.elapsed_sec))}s)` : "";
+      label = `GEMMA-PRIME \u2192 ${String(tool.tool).toUpperCase()}${tool.detail ? ": " + tool.detail : ""}${el}`;
+    } else if (execActive) {
+      const el = inFlightSendEpoch > 0 ? ` (${Math.max(1, Math.round(Date.now() / 1000 - inFlightSendEpoch))}s)` : "";
+      label = `GEMMA-PRIME 26B ACTIVE${gpuPhase ? " \u2022 " + gpuPhase : ""}${el} — thinking & synthesizing...`;
+    } else if (watchers.length > 0) {
+      label = `LISTENING FOR HERDR COMPLETION TRIGGER: ${watchers.join(" | ")}`;
+    } else if (textChatInFlight) {
+      const el = inFlightSendEpoch > 0 ? ` (${Math.max(1, Math.round(Date.now() / 1000 - inFlightSendEpoch))}s)` : "";
+      label = `TRANSMITTING TO GEMMA-PRIME${el} — curating attention frame...`;
+    }
+    if (label) {
+      txt.textContent = label;
+      bar.classList.add("visible");
+    } else {
+      bar.classList.remove("visible");
+    }
+  }
   let lastVoiceState = { running: false, phase: "OFF", muted: false };
   let lastRenderedVoiceSeq = null;
   let lastTimelineEpoch = null;
@@ -2982,6 +3048,7 @@
       document.getElementById("statPruned").textContent = String(sc.PRUNED ?? 0);
 
       renderVaultKeys(t.vault);
+      renderChatActivityBar(t.activity || {});
       if (t.pulse) renderPulseControlsAndBoard(t.pulse);
       if (customRecallItems === null) {
         renderMemoryCards(mem.top_memories || [], false);
@@ -3314,9 +3381,11 @@
     }
     textChatInFlight = true;
     inFlightSendEpoch = sendEpoch;
+    renderChatActivityBar();
     if (inFlightStreamTimer) clearInterval(inFlightStreamTimer);
     inFlightStreamTimer = setInterval(() => {
       syncRecentChatStream();
+      refreshTelemetry();
     }, 1100);
     renderVoiceState(lastVoiceState);
     document.getElementById("btnTransmit").disabled = true;
@@ -3410,6 +3479,7 @@
       }
       textChatInFlight = false;
       inFlightSendEpoch = 0;
+      renderChatActivityBar();
       renderVoiceState(lastVoiceState);
       document.getElementById("btnTransmit").disabled = false;
       syncRecentChatStream();

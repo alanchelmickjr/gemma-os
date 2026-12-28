@@ -2039,6 +2039,20 @@ class GemmaToolHarness:
         self.memory_graph = memory_graph
         self.pulse_engine = pulse_engine
         self.async_completion_hook: Optional[Callable[[str, str, str, str, float], None]] = None
+        self._active_tool_lock = threading.Lock()
+        self._active_tool_state: Optional[Dict[str, Any]] = None
+
+    def get_active_tool_state(self) -> Optional[Dict[str, Any]]:
+        with self._active_tool_lock:
+            if self._active_tool_state is None:
+                return None
+            snap = dict(self._active_tool_state)
+        snap["elapsed_sec"] = round(max(0.0, time.time() - float(snap.get("started_epoch") or time.time())), 1)
+        return snap
+
+    def _set_active_tool_state(self, state: Optional[Dict[str, Any]]) -> None:
+        with self._active_tool_lock:
+            self._active_tool_state = state
 
     def _emit_inside_action_card(self, header_line: str, body_line: str, *, channel: str = "GEMMA_TO_AGY") -> None:
         """Streams Gemma-Prime's live inside tool actions & agent reads into #chatLog immediately."""
@@ -2066,6 +2080,14 @@ class GemmaToolHarness:
 
         name = (tool_name or "").strip()
         a = args or {}
+        tgt_hint = str(a.get("target") or a.get("command") or a.get("query") or a.get("url") or a.get("title") or "")[:90]
+        self._set_active_tool_state(
+            {
+                "tool": name,
+                "detail": scrub_potential_secrets(tgt_hint),
+                "started_epoch": time.time(),
+            }
+        )
         try:
             if name == "sandbox_exec":
                 cmd_str = str(a.get("command") or "")
@@ -2163,11 +2185,18 @@ class GemmaToolHarness:
                 pre_emitted = {"done": False}
 
                 def _on_before_wait(info: Dict[str, Any]) -> None:
+                    cid_now = str(info.get("call_id") or "RED_PHONE")
+                    p_now = str(info.get("pane_id") or tgt)
+                    self._set_active_tool_state(
+                        {
+                            "tool": "red_phone",
+                            "detail": f"Waiting on {tgt} ({p_now}) • {cid_now}",
+                            "started_epoch": dispatch_ep,
+                        }
+                    )
                     # Emit outbound purple box at 0 ms BEFORE `--wait` blocks so Alan sees inside comm live!
                     if self.memory_graph is not None and msg and not pre_emitted["done"]:
                         pre_emitted["done"] = True
-                        cid_now = str(info.get("call_id") or "RED_PHONE")
-                        p_now = str(info.get("pane_id") or tgt)
                         self._emit_inside_action_card(
                             f"[{cid_now} -> {tgt}] {msg}",
                             (
@@ -2667,3 +2696,5 @@ class GemmaToolHarness:
         except Exception as exc:
             append_sandbox_audit_log(self.cfg, f"tool '{name}' error: {exc}")
             return {"ok": False, "tool": name, "error": scrub_potential_secrets(str(exc))}
+        finally:
+            self._set_active_tool_state(None)

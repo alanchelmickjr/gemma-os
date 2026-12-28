@@ -72,6 +72,7 @@ class GemmaOSService:
         self._closed = threading.Event()
         self._lock = threading.RLock()
         self._active_relay_watchers = 0
+        self._active_watcher_labels: Dict[str, str] = {}
         self._deferred_close_requested = False
         self.coordinator.tool_harness.async_completion_hook = self._on_gemma_async_red_phone_dispatched
 
@@ -126,6 +127,7 @@ class GemmaOSService:
             if self._closed.is_set():
                 return
             self._active_relay_watchers += 1
+            self._active_watcher_labels[call_id] = f"{target.upper()} ({pane_id}) • {call_id}"
 
         def _watch() -> None:
             try:
@@ -234,6 +236,7 @@ class GemmaOSService:
             finally:
                 should_finalize_close = False
                 with self._lock:
+                    self._active_watcher_labels.pop(call_id, None)
                     self._active_relay_watchers = max(0, self._active_relay_watchers - 1)
                     if self._active_relay_watchers == 0 and self._deferred_close_requested:
                         self._deferred_close_requested = False
@@ -526,6 +529,16 @@ class GemmaOSService:
                 "active_tasks": board["active_count"],
                 "done_tasks": board["done_count"],
                 "counts_by_state": board["counts_by_state"],
+            }
+            diag_snap = self.coordinator.get_diagnostics_snapshot()
+            with self._lock:
+                watchers_list = list(self._active_watcher_labels.values())
+            tel["activity"] = {
+                "executive_active": int(diag_snap.get("executive_active") or 0),
+                "gpu_active_phase": str(diag_snap.get("gpu_active_phase") or ""),
+                "steward_inflight": int(diag_snap.get("steward_digests_inflight") or 0),
+                "active_tool": self.coordinator.tool_harness.get_active_tool_state(),
+                "active_watchers": watchers_list,
             }
             return tel
 

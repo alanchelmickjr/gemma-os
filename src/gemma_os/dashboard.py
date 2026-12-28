@@ -331,6 +331,7 @@ class DashboardStateController:
             },
             "ram_context": graph_tel.get("ram_context", {}),
             "job_spine": graph_tel.get("job_spine", {}),
+            "activity": graph_tel.get("activity", {}),
             "retrievals": {
                 "total_recall_hits": graph_tel["total_recall_hits"],
                 "recalled_unique_nodes": graph_tel["recalled_unique_nodes"],
