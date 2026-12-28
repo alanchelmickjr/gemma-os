@@ -1698,8 +1698,9 @@ class HerdrOrchestrationBridge:
         target: str = "agy",
         caller_label: str = "GEMMA-PRIME",
         wait_for_reply: bool = True,
-        timeout_sec: float = 75.0,
+        timeout_sec: float = 90.0,
         on_delivered_cb: Optional[Callable[[str, str], None]] = None,
+        should_abort: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """Dispatch a Red Phone call, or queue it while its target is busy or blocked.
 
@@ -1714,7 +1715,7 @@ class HerdrOrchestrationBridge:
         call_id = self.next_call_id()
         eff_target = (target or "agy").strip() or "agy"
         eff_caller = _truncate_and_scrub((caller_label or "GEMMA-PRIME").strip() or "GEMMA-PRIME", 64)
-        eff_timeout = max(6.0, min(110.0, float(timeout_sec)))
+        eff_timeout = max(6.0, min(180.0, float(timeout_sec)))
         wire_msg = f"[RED PHONE {call_id} FROM {eff_caller}] {clean_msg}"
 
         if not self.is_available():
@@ -1749,7 +1750,9 @@ class HerdrOrchestrationBridge:
             settle_window = min(14.0, max(2.0, eff_timeout * 0.25)) if wait_for_reply else 1.5
             t_poll0 = time.monotonic()
             while (time.monotonic() - t_poll0) < settle_window:
-                time.sleep(1.0)
+                if should_abort is not None and should_abort():
+                    break
+                time.sleep(0.5)
                 pane_id, ag_info = self.resolve_target(eff_target)
                 status_now = str((ag_info or {}).get("agent_status") or "unknown").lower()
                 if status_now != "working":
@@ -1830,21 +1833,77 @@ class HerdrOrchestrationBridge:
                 ),
             }
 
-        cmd = ["agent", "prompt", pane_id, wire_msg]
-        if wait_for_reply:
-            wait_ms = max(4000, min(105000, int((eff_timeout - 3.0) * 1000)))
-            cmd.extend(["--wait", "--timeout", str(wait_ms)])
-        rc, out, err = self._run_herdr(cmd, timeout_sec=eff_timeout + 3.0)
+        bound_run = getattr(self._run_herdr, "__func__", None)
+        use_interruptible_wait = (
+            wait_for_reply
+            and should_abort is not None
+            and bound_run is HerdrOrchestrationBridge._run_herdr
+            and os.path.isfile(self.herdr_bin)
+        )
+        if use_interruptible_wait:
+            # 1) Atomic prompt delivery without --wait (~15 ms), then 2) interruptible `agent wait` event trigger!
+            rc, out, err = self._run_herdr(["agent", "prompt", pane_id, wire_msg], timeout_sec=12.0)
+            if rc == 0:
+                wait_ms = max(4000, min(175000, int((eff_timeout - 2.0) * 1000)))
+                env = self._build_clean_herdr_env()
+                wait_proc = subprocess.Popen(
+                    [
+                        self.herdr_bin,
+                        "agent",
+                        "wait",
+                        pane_id,
+                        "--until",
+                        "idle",
+                        "--until",
+                        "done",
+                        "--timeout",
+                        str(wait_ms),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL,
+                    env=env,
+                )
+                wait_deadline = time.monotonic() + eff_timeout
+                aborted_wait = False
+                while wait_proc.poll() is None:
+                    if (should_abort is not None and should_abort()) or time.monotonic() >= wait_deadline:
+                        aborted_wait = True
+                        try:
+                            wait_proc.terminate()
+                            wait_proc.wait(timeout=0.5)
+                        except (OSError, subprocess.TimeoutExpired):
+                            try:
+                                wait_proc.kill()
+                            except OSError:
+                                pass
+                        break
+                    time.sleep(0.08)
+                w_out_b, w_err_b = wait_proc.communicate()
+                if aborted_wait or wait_proc.returncode != 0:
+                    rc = 124
+                    out = w_out_b.decode("utf-8", errors="replace").strip()
+                    err = (
+                        "timeout (interrupted in wait; background completion trigger active)"
+                        if aborted_wait
+                        else (w_err_b.decode("utf-8", errors="replace").strip() or "timeout")
+                    )
+        else:
+            cmd = ["agent", "prompt", pane_id, wire_msg]
+            if wait_for_reply:
+                wait_ms = max(4000, min(175000, int((eff_timeout - 3.0) * 1000)))
+                cmd.extend(["--wait", "--timeout", str(wait_ms)])
+            rc, out, err = self._run_herdr(cmd, timeout_sec=eff_timeout + 3.0)
+
         # A fire-and-forget dispatch has no answer yet. Scraping immediately can
         # surface an unrelated previous turn as this call's response.
         snap_after = self.read_output(pane_id, lines=110) if rc == 0 and wait_for_reply else {"output": ""}
         reply_tail = str(snap_after.get("output") or "").strip()
 
         status_tag = "ANSWERED" if (rc == 0 and wait_for_reply) else ("DISPATCHED" if rc == 0 else "WAIT_TIMEOUT_STILL_WORKING")
-        if rc != 0 and "timeout" in (err + out).lower():
-            # Prompt WAS delivered and agent is actively working on it!
-            snap_after = self.read_output(pane_id, lines=70)
-            reply_tail = str(snap_after.get("output") or "").strip()
+        if rc != 0 and any(s in (err + out).lower() for s in ("timeout", "timed out")):
+            # Prompt WAS delivered and agent is actively working on it! Do NOT scrape unfinished scrollback as a reply.
+            reply_tail = ""
             rc = 0
             status_tag = "DELIVERED_AGENT_WORKING"
 
@@ -1946,6 +2005,7 @@ class GemmaToolHarness:
         self.mcp_client = mcp_client
         self.memory_graph = memory_graph
         self.pulse_engine = pulse_engine
+        self.async_completion_hook: Optional[Callable[[str, str, str, str, float], None]] = None
 
     def execute_tool(
         self,
@@ -1953,6 +2013,7 @@ class GemmaToolHarness:
         args: Optional[Dict[str, Any]] = None,
         *,
         write_lease: Optional[WriteLease] = None,
+        should_abort: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         import shlex
 
@@ -2026,12 +2087,46 @@ class GemmaToolHarness:
                 msg = str(a.get("message") or a.get("prompt") or "").strip()
                 wait_flag = True if "wait_for_reply" not in a else bool(a.get("wait_for_reply"))
                 tgt = str(a.get("target") or "agy")
+                dispatch_ep = time.time()
+                hook = self.async_completion_hook
+                spool_armed = {"from_spool": False}
+
+                def _on_spool_delivered(deliv_pane: str, deliv_cid: str) -> None:
+                    if spool_armed["from_spool"] and callable(hook):
+                        hook(deliv_pane, tgt, deliv_cid, msg, time.time())
+
                 rp_res = self.herdr_bridge.call_red_phone(
                     msg,
                     target=tgt,
                     wait_for_reply=wait_flag,
-                    timeout_sec=float(a.get("timeout_sec", 75.0)),
+                    timeout_sec=float(a.get("timeout_sec", 90.0)),
+                    on_delivered_cb=_on_spool_delivered if callable(hook) else None,
+                    should_abort=should_abort,
                 )
+                if rp_res.get("queued") and not rp_res.get("coalesced_into"):
+                    spool_armed["from_spool"] = True
+                elif (
+                    callable(hook)
+                    and rp_res.get("ok")
+                    and not rp_res.get("queued")
+                    and not rp_res.get("coalesced_into")
+                    and rp_res.get("pane_id")
+                    and rp_res.get("delivery") in ("DELIVERED_AGENT_WORKING", "DISPATCHED")
+                ):
+                    # Event-driven completion trigger: Herdr `agent wait` wakes Gemma-Prime to process & report on idle/done!
+                    hook(
+                        str(rp_res["pane_id"]),
+                        tgt,
+                        str(rp_res.get("call_id") or "RED_PHONE"),
+                        msg,
+                        dispatch_ep,
+                    )
+                    rp_res["completion_trigger_armed"] = True
+                    rp_res["note"] = (
+                        f"Delivered {rp_res.get('call_id')} to {tgt} ({rp_res.get('pane_id')}); "
+                        "agent is actively working and an event-driven Herdr completion trigger will automatically "
+                        "wake Gemma-Prime to process and report the reply the instant it finishes (do NOT re-send)."
+                    )
                 if self.memory_graph is not None and msg and not rp_res.get("coalesced_into"):
                     # Never dump raw 90-line terminal scrollback (`reply_pane_tail`) into Alan's chat stream!
                     clean_ans = str(rp_res.get("clean_reply") or "").strip()

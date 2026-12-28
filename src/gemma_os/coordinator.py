@@ -1712,7 +1712,7 @@ class CooperativeCoordinator:
             tool_name = parsed_call["tool"]
             tool_args = parsed_call["args"]
             t_tool0 = time.monotonic()
-            tool_res = self.tool_harness.execute_tool(tool_name, tool_args)
+            tool_res = self.tool_harness.execute_tool(tool_name, tool_args, should_abort=should_abort)
             t_tool_dt = round((time.monotonic() - t_tool0) * 1000.0, 1)
             total_tool_ms += t_tool_dt
             tool_trace.append(

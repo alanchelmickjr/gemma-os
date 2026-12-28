@@ -420,6 +420,13 @@ class SalienceMemoryGraph:
                 "(3) Never accept partial subagent/review output—if an agent's hook blocks `git`/`Bash`, redirect it to finish skipped files via `Read`. "
                 "(4) Run full SSD test suite (and build when applicable) and `git push origin main` ONLY when the iteration is tested and green.",
             ),
+            (
+                "R-AGENT-ROUTING-HIERARCHY",
+                "Herdr Agent Routing Hierarchy: (1) `codex` is PRIMARY for all communications (Gmail/Business/Personal/Client) and architecture/doc verification. "
+                "(2) `agy` (Gemini/Antigravity) is master builder/coder and fallback for Personal communications ONLY when `codex` is busy. "
+                "(3) `claude` is strictly for read-only code/logic review and research—NEVER route email, Gmail, or account communications to `claude`. "
+                "(4) Queued or long-running `red_phone` calls attach an automatic Herdr `agent wait` completion trigger that wakes Gemma-Prime to process and report the reply when done—do NOT spam duplicate `red_phone` retries while waiting.",
+            ),
         )
         ensured: List[str] = []
         for rid, summary in core_rules:

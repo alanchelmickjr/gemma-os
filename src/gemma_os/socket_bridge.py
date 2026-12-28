@@ -73,6 +73,24 @@ class GemmaOSService:
         self._lock = threading.RLock()
         self._active_relay_watchers = 0
         self._deferred_close_requested = False
+        self.coordinator.tool_harness.async_completion_hook = self._on_gemma_async_red_phone_dispatched
+
+    def _on_gemma_async_red_phone_dispatched(
+        self,
+        pane_id: str,
+        target: str,
+        call_id: str,
+        clean_msg: str,
+        dispatch_epoch: float,
+    ) -> None:
+        self._spawn_agent_reply_stream_watcher(
+            pane_id=pane_id,
+            target=target,
+            call_id=call_id,
+            clean_msg=clean_msg,
+            dispatch_epoch=dispatch_epoch,
+            process_with_gemma=True,
+        )
 
     def close(self, *, defer_if_watchers_active: bool = False) -> None:
         with self._lock:
@@ -100,8 +118,9 @@ class GemmaOSService:
         call_id: str,
         clean_msg: str,
         dispatch_epoch: float,
+        process_with_gemma: bool = False,
     ) -> None:
-        """Waits for the target Herdr agent turn to settle and streams its terminal reply into #chatLog."""
+        """Waits on Herdr `agent wait` event trigger and streams (and optionally Gemma-processes) the reply."""
         hb = self.coordinator.tool_harness.herdr_bridge
         with self._lock:
             if self._closed.is_set():
@@ -148,12 +167,67 @@ class GemmaOSService:
                             if self._closed.wait(1.0):
                                 return
                             continue
+
+                        if str(target).strip().lower() == "codex":
+                            try:
+                                self.pulse.ingest_inbox_directory()
+                            except Exception:
+                                pass
+
+                        gemma_processed_reply = ""
+                        eff_channel = "AGY_TO_GEMMA"
+                        exec_turn_meta: Dict[str, Any] = {}
+                        if process_with_gemma and not self._closed.is_set():
+                            synth_prompt = (
+                                f"[ASYNC COMPLETION EVENT {call_id} FROM {target.upper()}@HERDR]\n"
+                                f"Your original request ({call_id}): {clean_msg[:480]}\n\n"
+                                f"Completed {target.upper()} findings:\n{reply_txt}\n\n"
+                                f"Process and synthesize {target.upper()}'s completed findings directly and concisely for Alan."
+                            )
+                            try:
+                                exec_turn_meta = self.coordinator.run_executive_turn(
+                                    synth_prompt,
+                                    enable_thinking=False,
+                                    enable_sandbox_tools=False,
+                                    channel="RED_PHONE",
+                                    persist_to_stream=False,
+                                    async_steward_digest=False,
+                                    max_tokens=900,
+                                    should_abort=self._closed.is_set,
+                                )
+                                gemma_processed_reply = str(exec_turn_meta.get("content") or "").strip()
+                                if gemma_processed_reply:
+                                    eff_channel = "RED_PHONE"
+                            except Exception:
+                                gemma_processed_reply = ""
+
+                        if self._closed.is_set():
+                            return
+                        hb.record_red_phone_event(
+                            call_id=call_id,
+                            direction="HERDR_TO_GEMMA",
+                            caller=f"{target.upper()}@HERDR",
+                            callee="GEMMA-PRIME",
+                            message=reply_txt,
+                            reply=gemma_processed_reply,
+                            status="ASYNC_COMPLETION_PROCESSED" if gemma_processed_reply else "ASYNC_COMPLETION_RECEIVED",
+                        )
                         rec = self.graph.append_dialogue_turn(
                             user_text=f"[{target.upper()}@HERDR REPLY -> {call_id}]\n{reply_txt}",
-                            reply_text="",
-                            channel="AGY_TO_GEMMA",
+                            reply_text=gemma_processed_reply,
+                            channel=eff_channel,
+                            frame_id=exec_turn_meta.get("frame_id"),
+                            prompt_tokens=int(exec_turn_meta.get("prompt_tokens", 0)),
+                            completion_tokens=int(exec_turn_meta.get("completion_tokens", 0)),
+                            elapsed_ms=float(exec_turn_meta.get("elapsed_ms", 0.0)),
+                            tokens_per_sec=float(exec_turn_meta.get("tokens_per_sec", 0.0)),
+                            salience_score=0.72 if gemma_processed_reply else 0.45,
+                            pinned_high_value=bool(gemma_processed_reply),
+                            pipeline_timings=exec_turn_meta.get("pipeline_timings") if isinstance(exec_turn_meta.get("pipeline_timings"), dict) else None,
                         )
                         self.coordinator.ram_context.record_turn(rec)
+                        if gemma_processed_reply and self.cfg.steward_postturn_digest_enabled:
+                            self.coordinator.digest_completed_turn_async(rec)
                         return
                     except Exception:
                         return
