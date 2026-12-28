@@ -411,8 +411,49 @@
   .voice-controls-bar {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
     flex-wrap: wrap;
+  }
+  .voice-controls-bar .brass-btn {
+    padding: 3px 7px;
+    font-size: 9.4px;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+
+  /* MacBook Air 13" / Compact Laptop Layout (820px - 1600px): compact 3-column x 2-row control grid */
+  @media (min-width: 820px) and (max-width: 1600px) {
+    .chat-panel > .panel-plaque {
+      align-items: center;
+      gap: 8px;
+      padding-bottom: 4px;
+      margin-bottom: 4px;
+    }
+    .chat-panel > .panel-plaque > .plaque-title {
+      font-size: 9.8px;
+      letter-spacing: 0.05em;
+      white-space: normal;
+      line-height: 1.18;
+      max-width: 145px;
+      flex-shrink: 1;
+    }
+    .chat-panel .voice-controls-bar {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, auto));
+      gap: 3px 4px;
+      align-items: center;
+      justify-content: end;
+      flex-shrink: 0;
+    }
+    .chat-panel .voice-controls-bar .brass-btn,
+    .chat-panel .voice-controls-bar .powerconf-ring-badge {
+      padding: 2px 6px;
+      font-size: 8.8px;
+      line-height: 1.25;
+      justify-content: center;
+      text-align: center;
+      white-space: nowrap;
+    }
   }
 
   .powerconf-ring-badge {
@@ -1806,6 +1847,7 @@
           <div class="plaque-title">&#9776; Live Chrono-Logs</div>
           <div class="tab-pills">
             <button class="chip-btn active" id="logBtn_all" onclick="setLogSource('all')">ALL</button>
+            <button class="chip-btn" id="logBtn_herdr" onclick="setLogSource('herdr')" title="Live headless Herdr agent panes (codex, agy, claude)">HERDR</button>
             <button class="chip-btn" id="logBtn_orchestrator" onclick="setLogSource('orchestrator')">ORCH</button>
             <button class="chip-btn" id="logBtn_spine" onclick="setLogSource('spine')">SPINE</button>
             <button class="chip-btn" id="logBtn_voice" onclick="setLogSource('voice')">VOICE</button>
@@ -1933,6 +1975,8 @@
   let customRecallItems = null;
   let activeLogSource = "all";
   let textChatInFlight = false;
+  let relayInFlight = false;
+  let lastKnownMaxTurnIdBeforeSend = 0;
   let inFlightSendEpoch = 0;
   let inFlightStreamTimer = null;
   let lastServerActivity = {};
@@ -2693,7 +2737,7 @@
 
   function setLogSource(src) {
     activeLogSource = src;
-    ["all", "orchestrator", "spine", "voice", "sandbox", "steward", "executive"].forEach(k => {
+    ["all", "herdr", "orchestrator", "spine", "voice", "sandbox", "steward", "executive"].forEach(k => {
       const el = document.getElementById(`logBtn_${k}`);
       if (el) el.classList.toggle("active", k === src);
     });
@@ -2715,6 +2759,7 @@
       box.innerHTML = lines.map(ln => {
         let cls = "log-line";
         if (ln.includes("[ORCH]") || ln.includes("[DASH]")) cls += " log-orch";
+        else if (ln.includes("[HERDR")) cls += " log-exec";
         else if (ln.includes("[SPINE]")) cls += " log-exec";
         else if (ln.includes("[SANDBOX]")) cls += " log-steward";
         else if (ln.includes("[VOICE]")) cls += " log-exec";
@@ -3218,7 +3263,7 @@
           isBgAgentChatter: !isOpReply
         });
       }
-      // Color 4 (Aetheric Violet): Gemma-Prime -> Antigravity
+      // Color 4 (Aetheric Violet): Gemma-Prime's processed synthesis to Alan stays visible even in COMM: DIRECT!
       if (rTxt) {
         appendChatMessage("gemma-to-agy", formatReplyTelemetryMeta(tr), rTxt, {
           epoch: ep,
@@ -3227,7 +3272,7 @@
           skipScroll: Boolean(skipScroll),
           turnId: tid,
           pipelineTimings: tr.pipeline_timings || null,
-          isBgAgentChatter: !isOpReply
+          isBgAgentChatter: false
         });
       }
       return true;
@@ -3311,11 +3356,15 @@
       let added = false;
       turns.forEach(tr => {
         const ch = String(tr.channel || "TEXT").toUpperCase();
-        // While an operator /api/chat request is in flight, stream ALL inside-comm & inside-action
-        // cards (GEMMA_TO_AGY, AGY_TO_GEMMA, RED_PHONE, AUTONOMOUS_PULSE) live in real time,
-        // while holding the in-flight TEXT reply for sendChatTurn()'s response handler!
-        if (textChatInFlight && ch === "TEXT" && Number(tr.created_at_epoch || 0) >= (inFlightSendEpoch - 1.0)) {
-          return;
+        // While an operator /api/chat request is in flight, hold the active operator TEXT reply or
+        // active /agy relay card for sendChatTurn()'s response handler (avoiding clock-skew or duplicate cards)!
+        if (textChatInFlight) {
+          if (ch === "TEXT" && Number(tr.turn_id || 0) > lastKnownMaxTurnIdBeforeSend) {
+            return;
+          }
+          if (relayInFlight && ch === "GEMMA_TO_AGY" && String(tr.user_text || "").startsWith("[ALAN VIA GEMMA")) {
+            return;
+          }
         }
         if (renderDialogueTurnRecord(tr, false, true)) added = true;
       });
@@ -3388,6 +3437,8 @@
       appendChatMessage("operator", "", text, { epoch: sendEpoch, channel: "TEXT" });
     }
     textChatInFlight = true;
+    relayInFlight = Boolean(relayMatch);
+    lastKnownMaxTurnIdBeforeSend = renderedTurnIds.size ? Math.max(...Array.from(renderedTurnIds)) : 0;
     inFlightSendEpoch = sendEpoch;
     renderChatActivityBar();
     if (inFlightStreamTimer) clearInterval(inFlightStreamTimer);
@@ -3486,6 +3537,7 @@
         inFlightStreamTimer = null;
       }
       textChatInFlight = false;
+      relayInFlight = false;
       inFlightSendEpoch = 0;
       renderChatActivityBar();
       renderVoiceState(lastVoiceState);

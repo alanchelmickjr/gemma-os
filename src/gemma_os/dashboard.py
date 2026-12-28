@@ -249,6 +249,30 @@ class DashboardStateController:
     def collect_logs(self, source: str = "all", max_lines: int = 60) -> Dict[str, Any]:
         src = (source or "all").strip().lower()
         limit = max(5, min(int(max_lines), 200))
+        if src == "herdr":
+            # Headless Herdr live terminal feed (`codex` / `agy` / `claude`) so Alan can detach terminal heads!
+            lines_h: List[str] = []
+            try:
+                hst = self.client.call("herdr_status")
+                for ag in (hst.get("agents") or []):
+                    if not ag.get("permitted_for_gemma"):
+                        continue
+                    lbl = str(ag.get("tab_label") or ag.get("agent") or "agent").upper()
+                    pid = str(ag.get("pane_id") or "")
+                    st_a = str(ag.get("agent_status") or "unknown").upper()
+                    lines_h.append(f"[HERDR] === {lbl} ({pid}) • STATUS={st_a} ===")
+                    try:
+                        rd = self.client.call("herdr_read", {"target": pid, "lines": 18, "source": "visible"})
+                        for rln in str(rd.get("output") or "").splitlines():
+                            s_ln = rln.rstrip()
+                            if s_ln.strip() and not s_ln.strip().startswith(("────", "════", "━━")):
+                                lines_h.append(f"[HERDR:{lbl}] {scrub_potential_secrets(s_ln)}")
+                    except Exception:
+                        pass
+            except Exception as exc:
+                lines_h.append(f"[HERDR] Offline or unreachable: {scrub_potential_secrets(str(exc))}")
+            return {"source": "herdr", "log_dir": self.cfg.log_dir, "lines": lines_h[-limit:]}
+
         mapping = {
             "orchestrator": ("ORCH", os.path.join(self.cfg.log_dir, "master_orchestrator.log")),
             "pulse": ("PULSE", os.path.join(self.cfg.log_dir, "gemma_pulse.log")),
