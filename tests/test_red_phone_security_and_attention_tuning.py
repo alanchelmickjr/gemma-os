@@ -625,6 +625,7 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
                 html = hresp.read().decode("utf-8")
             self.assertIn("prefillAgentSlash('/agy ')", html)
             self.assertIn("ALAN VIA GEMMA", html)
+            self.assertIn("btnCommFilter", html)
         finally:
             for target in states:
                 states[target] = "done"
@@ -632,6 +633,179 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
                 hb._spool_worker.join(timeout=10)
             srv.shutdown()
             daemon.shutdown()
+            svc.close()
+
+    def test_quoted_call_id_reply_extraction_tui_stripping_and_spooled_retry_coalescing(self) -> None:
+        import time
+
+        # 1. Quoted call_id inside the agent's answer MUST NOT truncate the reply, and TUI footer chrome is stripped
+        cid = "RP-1798414999-007"
+        prompt_txt = "Summarize Gmail unread status"
+        raw_pane = (
+            "Old scrollback line that must never leak into #chatLog\n"
+            f"[RED PHONE {cid} FROM GEMMA-PRIME] {prompt_txt}\n"
+            f"Confirmed for {cid}: 1 priority deadline email from Cyberwave (4 days left).\n"
+            "Action node promoted to SalienceMemoryGraph.\n"
+            "GPT-6 Astra max · 61% context left · ~/gemma-os\n"
+            "────\n"
+            "› Ask Codex to do anything\n"
+        )
+        extracted = HerdrOrchestrationBridge.extract_clean_agent_reply_after_call_id(raw_pane, cid, prompt_txt)
+        self.assertIn(f"Confirmed for {cid}: 1 priority deadline email", extracted)
+        self.assertIn("Action node promoted to SalienceMemoryGraph.", extracted)
+        self.assertNotIn("Old scrollback line", extracted)
+        self.assertNotIn("GPT-6 Astra max", extracted)
+        self.assertNotIn("Ask Codex", extracted)
+
+        # 2. Repeated GEMMA-PRIME red_phone calls to a working pane coalesce cleanly without 6x spam cards or TUI dumps
+        fake_home = os.path.join(self.test_root, "fh_coal")
+        os.makedirs(os.path.join(fake_home, ".local", "bin"), exist_ok=True)
+        os.makedirs(os.path.join(fake_home, ".config", "herdr"), exist_ok=True)
+        hbin = os.path.join(fake_home, ".local", "bin", "herdr")
+        with open(hbin, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(hbin, 0o755)
+        with open(os.path.join(fake_home, ".config", "herdr", "herdr.sock"), "w", encoding="utf-8") as fh:
+            fh.write("")
+
+        hb = HerdrOrchestrationBridge(self.cfg, host_home_dir=fake_home)
+        hb._allow_regular_file_socket_for_tests = True
+        pane_state = {"status": "working"}
+        delivered: List[str] = []
+
+        def _fake_herdr_coal(sub_args: List[str], *, timeout_sec: float = 10.0) -> Tuple[int, str, str]:
+            if sub_args[:2] == ["tab", "list"]:
+                return 0, json.dumps({"result": {"tabs": [{"tab_id": "w7:t1", "label": "codex"}]}}), ""
+            if sub_args[:2] == ["agent", "list"]:
+                return 0, json.dumps({
+                    "result": {
+                        "agents": [
+                            {"agent": "codex", "pane_id": "w7:p1", "tab_id": "w7:t1", "agent_status": pane_state["status"]}
+                        ]
+                    }
+                }), ""
+            if sub_args[:2] == ["agent", "read"]:
+                return 0, json.dumps({"result": {"text": "RAW TUI GARBAGE SCROLLBACK LINE 1\nGPT-6 Astra max · ~/gemma-os"}}), ""
+            if sub_args[:2] == ["agent", "prompt"]:
+                delivered.append(sub_args[3])
+                return 0, '{"result":{"ok":true}}', ""
+            return 0, '{"result":{}}', ""
+
+        hb._run_herdr = _fake_herdr_coal  # type: ignore[method-assign]
+        svc = GemmaOSService(self.cfg)
+        svc.coordinator.tool_harness.herdr_bridge = hb
+        try:
+            r1 = svc.coordinator.tool_harness.execute_tool(
+                "red_phone",
+                {"target": "codex", "message": "Check Gmail inbox now", "wait_for_reply": False},
+            )
+            r2 = svc.coordinator.tool_harness.execute_tool(
+                "red_phone",
+                {"target": "codex", "message": "Check Gmail inbox again", "wait_for_reply": False},
+            )
+            self.assertTrue(r1["queued"])
+            self.assertTrue(r2["queued"])
+            self.assertEqual(r2.get("coalesced_into"), r1["call_id"])
+
+            turns = svc.graph.list_dialogue_turns(limit=10)
+            self.assertEqual(len(turns), 1, "Coalesced retry must not spam duplicate GEMMA_TO_AGY cards")
+            self.assertNotIn("RAW TUI GARBAGE", turns[0]["reply_text"])
+            self.assertIn("queued", turns[0]["reply_text"].lower())
+
+            pane_state["status"] = "idle"
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and not delivered:
+                time.sleep(0.05)
+            self.assertEqual(len(delivered), 1, "Only one spooled prompt should be delivered once idle")
+        finally:
+            pane_state["status"] = "done"
+            if hb._spool_worker:
+                hb._spool_worker.join(timeout=6)
+            svc.close()
+
+    def test_async_red_phone_event_trigger_wakes_gemma_to_process_reply(self) -> None:
+        import time
+
+        fake_home = os.path.join(self.test_root, "fh_evt")
+        os.makedirs(os.path.join(fake_home, ".local", "bin"), exist_ok=True)
+        os.makedirs(os.path.join(fake_home, ".config", "herdr"), exist_ok=True)
+        hbin = os.path.join(fake_home, ".local", "bin", "herdr")
+        with open(hbin, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(hbin, 0o755)
+        with open(os.path.join(fake_home, ".config", "herdr", "herdr.sock"), "w", encoding="utf-8") as fh:
+            fh.write("")
+
+        hb = HerdrOrchestrationBridge(self.cfg, host_home_dir=fake_home)
+        hb._allow_regular_file_socket_for_tests = True
+        sent_prompts: List[str] = []
+
+        def _fake_herdr_evt(sub_args: List[str], *, timeout_sec: float = 10.0) -> Tuple[int, str, str]:
+            if sub_args[:2] == ["tab", "list"]:
+                return 0, json.dumps({"result": {"tabs": [{"tab_id": "w7:t1", "label": "codex"}]}}), ""
+            if sub_args[:2] == ["agent", "list"]:
+                return 0, json.dumps({
+                    "result": {
+                        "agents": [
+                            {"agent": "codex", "pane_id": "w7:p1", "tab_id": "w7:t1", "agent_status": "idle"}
+                        ]
+                    }
+                }), ""
+            if sub_args[:2] == ["agent", "prompt"]:
+                sent_prompts.append(sub_args[3])
+                # Simulate >timeout long Codex run -> DELIVERED_AGENT_WORKING!
+                return 1, "", "Timed out waiting for agent turn"
+            if sub_args[:2] == ["agent", "wait"]:
+                return 0, '{"result":{"agent":{"agent_status":"done"}}}', ""
+            if sub_args[:2] == ["agent", "read"]:
+                last_p = sent_prompts[-1] if sent_prompts else ""
+                return 0, json.dumps({
+                    "result": {
+                        "text": (
+                            f"{last_p}\n"
+                            "Track 2 pillars: Bounded Tool Contracts, Stateful Task Lifecycle, Call Correlation.\n"
+                            "GPT-6 Astra max · 59% context left · ~/gemma-os\n"
+                        )
+                    }
+                }), ""
+            return 0, '{"result":{}}', ""
+
+        hb._run_herdr = _fake_herdr_evt  # type: ignore[method-assign]
+        svc = GemmaOSService(self.cfg)
+        svc.coordinator.tool_harness.herdr_bridge = hb
+        svc.coordinator._post_chat_completion = lambda **_kw: {  # type: ignore[method-assign]
+            "choices": [
+                {
+                    "message": {
+                        "content": "Processed Codex Track 2 synthesis: locking Bounded Contracts, Lifecycle State Machine, and Call Correlation into our roadmap."
+                    }
+                }
+            ]
+        }
+        try:
+            rp_out = svc.coordinator.tool_harness.execute_tool(
+                "red_phone",
+                {"target": "codex", "message": "Analyze Track 2 orchestration pillars", "wait_for_reply": True},
+            )
+            self.assertTrue(rp_out["ok"])
+            self.assertEqual(rp_out["delivery"], "DELIVERED_AGENT_WORKING")
+            self.assertTrue(rp_out.get("completion_trigger_armed"))
+
+            deadline = time.monotonic() + 4.0
+            processed_turns = []
+            while time.monotonic() < deadline:
+                turns = svc.graph.list_dialogue_turns(limit=10)
+                processed_turns = [t for t in turns if t["channel"] == "RED_PHONE" and "Processed Codex Track 2 synthesis" in t["reply_text"]]
+                if processed_turns:
+                    break
+                time.sleep(0.05)
+
+            self.assertEqual(len(processed_turns), 1)
+            self.assertIn("CODEX@HERDR REPLY", processed_turns[0]["user_text"])
+            self.assertIn("Bounded Tool Contracts", processed_turns[0]["user_text"])
+            self.assertNotIn("GPT-6 Astra max", processed_turns[0]["user_text"])
+            self.assertIn("Processed Codex Track 2 synthesis", processed_turns[0]["reply_text"])
+        finally:
             svc.close()
 
 

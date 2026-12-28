@@ -496,6 +496,145 @@ print('{{"result":{{}}}}')
             daemon.shutdown()
             svc.close()
 
+    def test_priority_deadline_email_memory_promotion_and_zero_latency_pulse_ingest_callback(self) -> None:
+        from gemma_os.mcp_server import GemmaOSMcpServer
+        from gemma_os.socket_bridge import BridgeClient
+
+        fake_home = os.path.join(self.test_root, "fh_cb")
+        os.makedirs(os.path.join(fake_home, ".local", "bin"), exist_ok=True)
+        os.makedirs(os.path.join(fake_home, ".config", "herdr"), exist_ok=True)
+        hbin = os.path.join(fake_home, ".local", "bin", "herdr")
+        with open(hbin, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(hbin, 0o755)
+        with open(os.path.join(fake_home, ".config", "herdr", "herdr.sock"), "w", encoding="utf-8") as fh:
+            fh.write("")
+
+        hb = HerdrOrchestrationBridge(self.cfg, host_home_dir=fake_home)
+        hb._allow_regular_file_socket_for_tests = True
+        hb._avail_cache_ts = 0.0
+        codex_state = {"status": "blocked"}
+
+        def _fake_herdr(sub_args: List[str], *, timeout_sec: float = 10.0) -> Tuple[int, str, str]:
+            if sub_args[:2] == ["tab", "list"]:
+                return 0, json.dumps({"result": {"tabs": [{"tab_id": "w7:t1", "label": "codex"}]}}), ""
+            if sub_args[:2] == ["agent", "list"]:
+                return 0, json.dumps({
+                    "result": {
+                        "agents": [
+                            {"agent": "codex", "pane_id": "w7:p1", "tab_id": "w7:t1", "agent_status": codex_state["status"]}
+                        ]
+                    }
+                }), ""
+            return 0, '{"result":{}}', ""
+
+        hb._run_herdr = _fake_herdr  # type: ignore[method-assign]
+        svc = GemmaOSService(self.cfg)
+        svc.coordinator.tool_harness.herdr_bridge = hb
+
+        def _fake_steward(**kwargs: Any) -> Dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "source_kind": "EMAIL",
+                                    "candidate_name": "Cyberwave Builders Program",
+                                    "role_track": "Priority Deadline / Action",
+                                    "fit_score": 0.89,
+                                    "skills": ["Robotics", "Edge AI"],
+                                    "verdict": "ESCALATE_26B",
+                                    "summary": "Urgent 4-day deadline to submit Cohort 3 robotics project.",
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+
+        def _fake_exec_stream(**kwargs: Any) -> Dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "executive_score": 0.91,
+                                    "decision": "STRONG_SHORTLIST",
+                                    "strengths": ["Hard Cohort 3 submission deadline in 4 days"],
+                                    "gaps": [],
+                                    "executive_summary": "Cyberwave Cohort 3 project submission closes in 4 days; package demo & repo link.",
+                                    "draft_reply_subject": "",
+                                    "draft_reply_body": "",
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+
+        svc.coordinator._post_chat_completion = _fake_steward  # type: ignore[method-assign]
+        svc.coordinator._post_chat_completion_streaming = _fake_exec_stream  # type: ignore[method-assign]
+        daemon = UnixSocketDaemon(self.cfg, service=svc)
+        daemon.start_in_background()
+        try:
+            # 1. When codex is busy/blocked (`queued=True`), poll_mail_via_codex must NOT advance mail_cursor.json!
+            svc.pulse.update_controls({"armed": True})
+            poll_q = svc.pulse.poll_mail_via_codex(force=True)
+            self.assertTrue(poll_q["polled"])
+            self.assertTrue(poll_q["queued"])
+            self.assertFalse(os.path.isfile(svc.pulse.mail_cursor_path))
+
+            # 2. Codex drops gmail_batch_*.json and invokes `gemma_pulse_ingest` MCP push callback (0 ms latency)
+            batch_path = os.path.join(svc.pulse.inbox_dir, "gmail_batch_1798414690.json")
+            with open(batch_path, "w", encoding="utf-8") as bfh:
+                json.dump(
+                    [
+                        {
+                            "source_kind": "EMAIL",
+                            "sender": "Cyberwave <builders@cyberwave.com>",
+                            "subject": "4 days left to submit your Cohort 3 project",
+                            "candidate_name": "Cyberwave Builders Program",
+                            "raw_text": "Reminder: 4 days left to submit your Cohort 3 robotics project showcase.",
+                        }
+                    ],
+                    bfh,
+                )
+
+            mcp = GemmaOSMcpServer(self.cfg, client=BridgeClient(self.cfg))
+            mcp_resp = mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 77,
+                    "method": "tools/call",
+                    "params": {"name": "gemma_pulse_ingest", "arguments": {}},
+                }
+            )
+            self.assertIsNotNone(mcp_resp)
+            assert mcp_resp is not None
+            self.assertFalse(mcp_resp["result"]["isError"])
+            push_res = json.loads(mcp_resp["result"]["content"][0]["text"])
+            self.assertEqual(push_res["inbox_ingested_count"], 1)
+            self.assertEqual(push_res["triaged_count"], 1)
+            self.assertEqual(push_res["evaluated_count"], 1)
+            self.assertTrue(os.path.isfile(svc.pulse.mail_cursor_path))
+
+            promoted_nid = push_res["evaluated"][0]["promoted_node_id"]
+            self.assertTrue(promoted_nid and promoted_nid.startswith("pulse_intk_"))
+
+            # 3. Gemma-Prime immediately recalls the Cyberwave deadline as an active OPEN_LOOP in SalienceMemoryGraph!
+            open_loops = svc.graph.list_open_loops()
+            self.assertTrue(any(lp["loop_id"] == promoted_nid and "Cohort 3" in lp["summary"] for lp in open_loops))
+            recalls = svc.handle("recall", {"query": "Cyberwave Cohort 3 project submission deadline"})["recalls"]
+            self.assertTrue(any(r["node_id"] == promoted_nid for r in recalls))
+        finally:
+            codex_state["status"] = "done"
+            if hb._spool_worker:
+                hb._spool_worker.join(timeout=6)
+            daemon.shutdown()
+            svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()
