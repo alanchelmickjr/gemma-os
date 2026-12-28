@@ -833,6 +833,7 @@ class GemmaOSService:
                 str(p["work_order_id"]),
                 claimed_by=str(p.get("claimed_by") or "AGY@HERDR"),
                 note=p.get("note"),
+                lease_ttl_sec=float(p.get("lease_ttl_sec", 1800.0)),
             )
             wo_c = res_claim.get("work_order") or {}
             try:
@@ -854,6 +855,8 @@ class GemmaOSService:
                 summary=str(p["summary"]),
                 commit_sha=p.get("commit_sha"),
                 changed_paths=list(p.get("changed_paths") or []) if p.get("changed_paths") else None,
+                lease_token=p.get("lease_token"),
+                attempt_id=p.get("attempt_id"),
                 actor=str(p.get("actor") or "AGY@HERDR"),
             )
             wo_s = res_sub.get("work_order") or {}
@@ -875,8 +878,26 @@ class GemmaOSService:
                 name=str(p["name"]),
                 repo_path=str(p["repo_path"]),
                 project_id=p.get("project_id"),
+                default_branch=str(p.get("default_branch") or "main"),
                 test_command=p.get("test_command"),
+                status=str(p.get("status") or "ACTIVE"),
                 summary=p.get("summary"),
+            )
+
+        if method == "task_claim_lease":
+            return self.coordinator.spine.claim_task_lease(
+                str(p["task_id"]),
+                owner=str(p.get("owner") or "AGY@HERDR"),
+                lease_ttl_sec=float(p.get("lease_ttl_sec", 1800.0)),
+                work_order_id=p.get("work_order_id"),
+            )
+
+        if method == "task_renew_lease":
+            return self.coordinator.spine.renew_task_lease(
+                str(p["task_id"]),
+                owner=str(p["owner"]),
+                lease_token=str(p["lease_token"]),
+                lease_ttl_sec=float(p.get("lease_ttl_sec", 1800.0)),
             )
 
         if method == "project_link_memory":

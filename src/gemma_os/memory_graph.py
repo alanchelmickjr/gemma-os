@@ -660,23 +660,52 @@ class SalienceMemoryGraph:
 
         return descriptions, active_neighbors
 
-    def _active_spine_linked_nodes_locked(self) -> set:
-        """Returns memory node_ids tied to active Job Spine tasks so task context stays decay-exempt."""
-        linked: set = set()
+    def _active_spine_linked_nodes_locked(self, query_low: str = "") -> Tuple[set, set]:
+        """Returns (focused_task_node_ids, all_active_task_node_ids) for task-scoped relevance conditioning."""
+        focused: set = set()
+        all_linked: set = set()
         try:
             rows = self._conn.execute(
                 """
-                SELECT linked_node_id FROM job_tasks
-                WHERE linked_node_id IS NOT NULL
-                  AND state IN ('READY', 'IN_PROGRESS', 'VERIFYING', 'BLOCKED')
+                SELECT task_id, project_id, state, linked_node_id, title
+                  FROM job_tasks
+                 WHERE linked_node_id IS NOT NULL
+                   AND state IN ('READY', 'IN_PROGRESS', 'VERIFYING', 'BLOCKED')
                 """
             ).fetchall()
             for r in rows:
-                if r["linked_node_id"]:
-                    linked.add(str(r["linked_node_id"]))
+                nid = str(r["linked_node_id"] or "")
+                if not nid:
+                    continue
+                all_linked.add(nid)
+                tid_low = str(r["task_id"] or "").lower()
+                pid_low = str(r["project_id"] or "").lower()
+                st = str(r["state"] or "")
+                if (
+                    st in ("IN_PROGRESS", "VERIFYING")
+                    or (query_low and tid_low and tid_low in query_low)
+                    or (query_low and pid_low and pid_low.replace("proj_", "") in query_low)
+                ):
+                    focused.add(nid)
+            if query_low:
+                pm_rows = self._conn.execute(
+                    """
+                    SELECT pml.node_id, p.project_id, p.name
+                      FROM project_memory_links pml
+                      JOIN projects p ON p.project_id = pml.project_id
+                     WHERE p.status = 'ACTIVE'
+                    """
+                ).fetchall()
+                for pr in pm_rows:
+                    p_name_low = str(pr["name"] or "").lower()
+                    p_id_low = str(pr["project_id"] or "").lower().replace("proj_", "")
+                    if (p_name_low and p_name_low in query_low) or (p_id_low and p_id_low in query_low):
+                        nid_p = str(pr["node_id"])
+                        all_linked.add(nid_p)
+                        focused.add(nid_p)
         except sqlite3.OperationalError:
             pass
-        return linked
+        return focused, all_linked
 
     @_locked
     def recall(
@@ -699,7 +728,7 @@ class SalienceMemoryGraph:
         want_vault_ptr = any(
             kw in q_low for kw in ("vault", "sudo", "password", "secret", "credential", "root", "key")
         )
-        active_task_nodes = self._active_spine_linked_nodes_locked()
+        focused_task_nodes, active_task_nodes = self._active_spine_linked_nodes_locked(q_low)
 
         rows = self._conn.execute(
             """
@@ -753,7 +782,10 @@ class SalienceMemoryGraph:
                 cfg=self.cfg,
             )
             if is_task_linked:
-                score += 0.16 * max(0.25, ret_sal)
+                if nid in focused_task_nodes:
+                    score += 0.16 * max(0.25, ret_sal)
+                elif sem_cos >= 0.06 or not for_attention_frame:
+                    score += 0.09 * max(0.25, ret_sal)
             base_scores[nid] = score
 
         # Damped 2-hop causal spreading boost from topically grounded seed candidates
@@ -895,6 +927,32 @@ class SalienceMemoryGraph:
         return [{"loop_id": r["node_id"], "summary": r["summary"]} for r in rows]
 
     @_locked
+    def reinforce_admitted_recalls(
+        self,
+        node_ids: List[str],
+        *,
+        now_epoch: Optional[float] = None,
+    ) -> int:
+        """Increments exposure recall_count strictly for memories that actually reached the final prompt."""
+        clean_ids = [str(nid).strip() for nid in (node_ids or []) if str(nid).strip()]
+        if not clean_ids:
+            return 0
+        ts = now_epoch if now_epoch is not None else time.time()
+        with self._conn:
+            for nid in clean_ids:
+                self._conn.execute(
+                    """
+                    UPDATE memory_nodes
+                       SET recall_count = recall_count + 1,
+                           last_recall_epoch = ?,
+                           updated_at_epoch = ?
+                     WHERE node_id = ?
+                    """,
+                    (ts, ts, nid),
+                )
+        return len(clean_ids)
+
+    @_locked
     def build_attention_frame(
         self,
         *,
@@ -904,8 +962,10 @@ class SalienceMemoryGraph:
         write_lease_active: bool = False,
         now_epoch: Optional[float] = None,
         diagnostics_out: Optional[Dict[str, Any]] = None,
+        read_only: bool = False,
+        defer_reinforcement: bool = False,
     ) -> Dict[str, Any]:
-        """Constructs, token-budgets, and persists the pre-turn AttentionFrame."""
+        """Constructs, token-budgets, and (unless read_only) persists the pre-turn AttentionFrame."""
         ts = now_epoch if now_epoch is not None else time.time()
         snap = snapshot or self.sensor.capture(now_epoch=ts)
         frame_id = f"af_{int(ts)}_{uuid.uuid4().hex[:8]}"
@@ -988,7 +1048,10 @@ class SalienceMemoryGraph:
             for rc in frame["causal_recalls"]
             if isinstance(rc, dict) and str(rc.get("node_id")) in admitted_Lookup
         ]
-        if surviving_reinforce_ids:
+        if diagnostics_out is not None:
+            diagnostics_out["reinforce_eligible_ids"] = list(surviving_reinforce_ids)
+
+        if not read_only and not defer_reinforcement and surviving_reinforce_ids:
             with self._conn:
                 for nid in surviving_reinforce_ids:
                     self._conn.execute(
@@ -1002,12 +1065,13 @@ class SalienceMemoryGraph:
                         (ts, ts, nid),
                     )
 
-        serialized = json.dumps(frame, sort_keys=True)
-        with self._conn:
-            self._conn.execute(
-                "INSERT INTO attention_frames (frame_id, created_at_epoch, frame_json) VALUES (?, ?, ?)",
-                (frame_id, ts, serialized),
-            )
+        if not read_only:
+            serialized = json.dumps(frame, sort_keys=True)
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO attention_frames (frame_id, created_at_epoch, frame_json) VALUES (?, ?, ?)",
+                    (frame_id, ts, serialized),
+                )
         return frame
 
     @_locked

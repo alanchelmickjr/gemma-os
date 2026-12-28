@@ -150,6 +150,26 @@ CREATE INDEX IF NOT EXISTS idx_work_orders_task
     ON work_orders(task_id, updated_at_epoch DESC);
 CREATE INDEX IF NOT EXISTS idx_work_orders_status
     ON work_orders(status, updated_at_epoch DESC);
+
+CREATE TABLE IF NOT EXISTS task_attempts (
+    attempt_id             TEXT PRIMARY KEY,
+    task_id                TEXT NOT NULL REFERENCES job_tasks(task_id) ON DELETE CASCADE,
+    work_order_id          TEXT,
+    owner                  TEXT NOT NULL,
+    lease_token            TEXT NOT NULL,
+    lease_expires_epoch    REAL NOT NULL,
+    status                 TEXT NOT NULL CHECK (status IN ('ACTIVE','SUBMITTED','VERIFIED','FAILED','EXPIRED','SUPERSEDED')),
+    context_snapshot_json  TEXT,
+    artifact_sha           TEXT,
+    verification_cmd       TEXT,
+    verification_exit_code INTEGER,
+    verification_output    TEXT,
+    created_at_epoch       REAL NOT NULL,
+    updated_at_epoch       REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_attempts_task
+    ON task_attempts(task_id, updated_at_epoch DESC);
 """
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -202,7 +222,141 @@ class ProjectJobSpine:
         )
         with self.graph._lock:
             self.graph._conn.executescript(_SPINE_DDL)
+            jt_cols = {
+                str(r["name"])
+                for r in self.graph._conn.execute("PRAGMA table_info(job_tasks)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("depends_on_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("lease_owner", "TEXT"),
+                ("lease_token", "TEXT"),
+                ("lease_expires_epoch", "REAL NOT NULL DEFAULT 0.0"),
+                ("active_attempt_id", "TEXT"),
+            ):
+                if col_name not in jt_cols:
+                    self.graph._conn.execute(f"ALTER TABLE job_tasks ADD COLUMN {col_name} {col_ddl}")
+            wo_cols = {
+                str(r["name"])
+                for r in self.graph._conn.execute("PRAGMA table_info(work_orders)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("attempt_id", "TEXT"),
+                ("lease_token", "TEXT"),
+                ("context_snapshot_json", "TEXT"),
+            ):
+                if col_name not in wo_cols:
+                    self.graph._conn.execute(f"ALTER TABLE work_orders ADD COLUMN {col_name} {col_ddl}")
             self.graph._conn.commit()
+
+    def _normalize_depends_on_locked(self, task_id: str, depends_on: Optional[List[str]]) -> List[str]:
+        if not depends_on:
+            return []
+        cleaned: List[str] = []
+        seen: set = set()
+        for raw in depends_on:
+            dep = str(raw or "").strip().upper()
+            if not dep or dep in seen:
+                continue
+            if dep == task_id:
+                raise ValueError(f"Task '{task_id}' cannot depend on itself")
+            row = self.graph._conn.execute("SELECT task_id FROM job_tasks WHERE task_id = ?", (dep,)).fetchone()
+            if row is None:
+                raise KeyError(f"Prerequisite task '{dep}' not found in Job Spine")
+            seen.add(dep)
+            cleaned.append(dep)
+        # DFS cycle check across depends_on graph
+        adj: Dict[str, List[str]] = {}
+        for r in self.graph._conn.execute("SELECT task_id, depends_on_json FROM job_tasks").fetchall():
+            adj[str(r["task_id"])] = json.loads(r["depends_on_json"] or "[]")
+        adj[task_id] = list(cleaned)
+        stack = list(cleaned)
+        visited: set = set()
+        while stack:
+            cur = stack.pop()
+            if cur == task_id:
+                raise ValueError(f"Dependency cycle detected involving task '{task_id}'")
+            if cur in visited:
+                continue
+            visited.add(cur)
+            stack.extend(adj.get(cur, []))
+        return cleaned
+
+    def _unfinished_prerequisites_locked(self, depends_on_ids: List[str]) -> List[str]:
+        unmet: List[str] = []
+        for dep in depends_on_ids:
+            r = self.graph._conn.execute("SELECT state FROM job_tasks WHERE task_id = ?", (dep,)).fetchone()
+            if r is None or str(r["state"]) != "DONE":
+                unmet.append(dep)
+        return unmet
+
+    def _auto_unblock_dependents_locked(self, completed_tid: str, now_ts: float) -> List[str]:
+        """Promotes BLOCKED tasks whose depends_on prerequisites are all DONE -> READY (never touches BACKLOG)."""
+        unblocked: List[str] = []
+        rows = self.graph._conn.execute(
+            "SELECT task_id, depends_on_json FROM job_tasks WHERE state = 'BLOCKED'"
+        ).fetchall()
+        for r in rows:
+            deps = json.loads(r["depends_on_json"] or "[]")
+            if completed_tid in deps and not self._unfinished_prerequisites_locked(deps):
+                cand_id = str(r["task_id"])
+                self.graph._conn.execute(
+                    "UPDATE job_tasks SET state = 'READY', updated_at_epoch = ? WHERE task_id = ?",
+                    (now_ts, cand_id),
+                )
+                unblocked.append(cand_id)
+        return unblocked
+
+    def _assert_done_gate_locked(
+        self,
+        cur_row: Any,
+        *,
+        actor: str,
+        depends_on_ids: List[str],
+        artifact_or_commit: Optional[str],
+        via_work_order_review: bool = False,
+        now_ts: float,
+    ) -> None:
+        tid = str(cur_row["task_id"])
+        actor_up = (actor or "").strip().upper()
+        is_operator = actor_up in ("ALAN", "OPERATOR")
+
+        unmet = self._unfinished_prerequisites_locked(depends_on_ids)
+        if unmet:
+            raise GateViolationError(
+                f"Unified Terminal DONE Gate blocked {tid}: unfinished prerequisite task(s) {unmet}"
+            )
+
+        open_kids = [
+            str(r["task_id"])
+            for r in self.graph._conn.execute(
+                "SELECT task_id FROM job_tasks WHERE parent_task_id = ? AND state != 'DONE'",
+                (tid,),
+            ).fetchall()
+        ]
+        if open_kids and not is_operator:
+            raise GateViolationError(
+                f"Unified Terminal DONE Gate blocked parent task {tid}: subordinate task(s) still open {open_kids}"
+            )
+
+        if not via_work_order_review and not is_operator:
+            open_wos = [
+                f"{r['work_order_id']}:{r['status']}"
+                for r in self.graph._conn.execute(
+                    "SELECT work_order_id, status FROM work_orders WHERE task_id = ? AND status != 'APPROVED'",
+                    (tid,),
+                ).fetchall()
+            ]
+            if open_wos:
+                raise GateViolationError(
+                    f"Unified Terminal DONE Gate blocked direct DONE bypass on {tid}: active Work Order(s) {open_wos} "
+                    "must pass work_order_submit + work_order_review."
+                )
+            cur_owner = str(cur_row["lease_owner"] or "").strip()
+            cur_exp = float(cur_row["lease_expires_epoch"] or 0.0)
+            if cur_owner and cur_exp > now_ts and cur_owner.upper() != actor_up and actor_up not in ("GEMMA_26B", "GEMMA-PRIME"):
+                raise GateViolationError(
+                    f"Unified Terminal DONE Gate blocked {tid}: active lease held by '{cur_owner}'"
+                )
 
     def upsert_project(
         self,
@@ -328,13 +482,16 @@ class ProjectJobSpine:
         title: str,
         project_id: Optional[str] = None,
         parent_task_id: Optional[str] = None,
+        depends_on: Optional[List[str]] = None,
         description: Optional[str] = None,
         state: str = "READY",
         priority: str = "P1_HIGH",
         assignee: str = "GEMMA_26B",
         linked_node_id: Optional[str] = None,
         acceptance_check: Optional[str] = None,
+        last_artifact: Optional[str] = None,
         task_id: Optional[str] = None,
+        actor: str = "GEMMA_26B",
     ) -> Dict[str, Any]:
         clean_title = scrub_potential_secrets((title or "").strip())
         if not clean_title:
@@ -350,10 +507,36 @@ class ProjectJobSpine:
             raise ValueError(f"Invalid task assignee '{assignee}'; expected {TASK_ASSIGNEES}")
 
         now_ts = time.time()
-        comp_ts = now_ts if st == "DONE" else None
 
         with self.graph._lock:
-            tid = (task_id or self._next_task_id_locked()).strip()
+            tid = (task_id or self._next_task_id_locked()).strip().upper()
+            eff_parent = parent_task_id.strip().upper() if (parent_task_id and parent_task_id.strip()) else None
+            if eff_parent:
+                p_exists = self.graph._conn.execute(
+                    "SELECT 1 FROM job_tasks WHERE task_id = ?", (eff_parent,)
+                ).fetchone()
+                if not p_exists:
+                    raise KeyError(f"Parent task '{eff_parent}' not found in Job Spine")
+            deps_clean = self._normalize_depends_on_locked(tid, depends_on)
+            unmet_deps = self._unfinished_prerequisites_locked(deps_clean)
+            actor_up = (actor or "").strip().upper()
+            if st == "DONE":
+                if unmet_deps:
+                    raise GateViolationError(
+                        f"Unified Terminal DONE Gate blocked create_task({tid}, state='DONE'): unfinished prerequisites {unmet_deps}"
+                    )
+                if actor_up not in ("ALAN", "OPERATOR") and acceptance_check and not last_artifact:
+                    raise GateViolationError(
+                        f"Unified Terminal DONE Gate blocked create_task({tid}, state='DONE') without verified artifact_or_commit"
+                    )
+            elif unmet_deps and st in ("IN_PROGRESS", "VERIFYING"):
+                raise GateViolationError(
+                    f"Task {tid} cannot start in '{st}' while prerequisites remain unfinished: {unmet_deps}"
+                )
+            elif unmet_deps and st == "READY":
+                st = "BLOCKED"
+
+            comp_ts = now_ts if st == "DONE" else None
             eff_proj = project_id.strip() if (project_id and project_id.strip()) else None
             if eff_proj is not None:
                 exists = self.graph._conn.execute(
@@ -365,15 +548,16 @@ class ProjectJobSpine:
             self.graph._conn.execute(
                 """
                 INSERT INTO job_tasks (
-                    task_id, project_id, parent_task_id, title, description,
-                    state, priority, assignee, linked_node_id, acceptance_check,
+                    task_id, project_id, parent_task_id, depends_on_json, title, description,
+                    state, priority, assignee, linked_node_id, acceptance_check, last_artifact,
                     created_at_epoch, updated_at_epoch, completed_at_epoch
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     tid,
                     eff_proj,
-                    parent_task_id,
+                    eff_parent,
+                    json.dumps(deps_clean),
                     clean_title,
                     scrub_potential_secrets(description) if description else None,
                     st,
@@ -381,6 +565,7 @@ class ProjectJobSpine:
                     who,
                     linked_node_id,
                     scrub_potential_secrets(acceptance_check) if acceptance_check else None,
+                    scrub_potential_secrets(last_artifact) if last_artifact else None,
                     now_ts,
                     now_ts,
                     comp_ts,
@@ -401,12 +586,17 @@ class ProjectJobSpine:
         priority: Optional[str] = None,
         assignee: Optional[str] = None,
         project_id: Optional[str] = None,
+        parent_task_id: Optional[str] = None,
+        depends_on: Optional[List[str]] = None,
+        description: Optional[str] = None,
+        acceptance_check: Optional[str] = None,
         title: Optional[str] = None,
         note: Optional[str] = None,
         artifact_or_commit: Optional[str] = None,
+        lease_token: Optional[str] = None,
         actor: str = "GEMMA_26B",
     ) -> Dict[str, Any]:
-        tid = (task_id or "").strip()
+        tid = (task_id or "").strip().upper()
         if not tid:
             raise ValueError("'task_id' is required")
         now_ts = time.time()
@@ -415,6 +605,20 @@ class ProjectJobSpine:
             cur = self.graph._conn.execute("SELECT * FROM job_tasks WHERE task_id = ?", (tid,)).fetchone()
             if cur is None:
                 raise KeyError(f"Task '{tid}' not found in Job Spine")
+
+            actor_up = (actor or "").strip().upper()
+            cur_tok = cur["lease_token"]
+            cur_exp = float(cur["lease_expires_epoch"] or 0.0)
+            cur_owner = str(cur["lease_owner"] or "").strip()
+            if lease_token is not None and cur_tok and lease_token != cur_tok:
+                raise GateViolationError(f"Stale lease_token rejected on {tid} (expected active owner '{cur_owner}')")
+            if (
+                cur_tok
+                and cur_exp > now_ts
+                and cur_owner
+                and actor_up not in ("ALAN", "OPERATOR", "GEMMA_26B", "GEMMA-PRIME", cur_owner.upper())
+            ):
+                raise GateViolationError(f"Task {tid} is actively leased by '{cur_owner}'; foreign write fenced")
 
             new_state = (state or cur["state"]).strip().upper()
             if new_state not in TASK_STATES:
@@ -427,19 +631,55 @@ class ProjectJobSpine:
                 raise ValueError(f"Invalid task assignee '{new_who}'")
             new_title = scrub_potential_secrets(title.strip()) if (title and title.strip()) else str(cur["title"])
             new_proj = project_id if project_id is not None else cur["project_id"]
+            new_parent = (
+                (parent_task_id.strip().upper() or None)
+                if parent_task_id is not None
+                else cur["parent_task_id"]
+            )
+            if new_parent == tid:
+                raise ValueError(f"Task '{tid}' cannot be its own parent")
+            deps_clean = (
+                self._normalize_depends_on_locked(tid, depends_on)
+                if depends_on is not None
+                else json.loads(cur["depends_on_json"] or "[]")
+            )
+            unmet_deps = self._unfinished_prerequisites_locked(deps_clean)
+            if new_state == "DONE":
+                self._assert_done_gate_locked(
+                    cur,
+                    actor=actor,
+                    depends_on_ids=deps_clean,
+                    artifact_or_commit=artifact_or_commit,
+                    via_work_order_review=False,
+                    now_ts=now_ts,
+                )
+            elif new_state in ("IN_PROGRESS", "VERIFYING") and unmet_deps:
+                raise GateViolationError(
+                    f"Task {tid} blocked from '{new_state}' by unfinished prerequisite(s): {unmet_deps}"
+                )
+            elif new_state == "READY" and unmet_deps and state is not None:
+                new_state = "BLOCKED"
+
             new_art = (
                 scrub_potential_secrets(artifact_or_commit.strip())
                 if (artifact_or_commit and artifact_or_commit.strip())
                 else cur["last_artifact"]
             )
-            comp_ts = now_ts if new_state == "DONE" else (None if new_state != "DONE" else cur["completed_at_epoch"])
+            new_check = (
+                scrub_potential_secrets(acceptance_check.strip())
+                if (acceptance_check and acceptance_check.strip())
+                else cur["acceptance_check"]
+            )
+            comp_ts = now_ts if new_state == "DONE" else None
 
-            new_desc = cur["description"]
+            base_desc = scrub_potential_secrets(description.strip()) if (description is not None and description.strip()) else cur["description"]
+            new_desc = base_desc
             if note and note.strip():
                 safe_note = scrub_potential_secrets(note.strip())
                 stamp = time.strftime("%H:%M:%S", time.localtime(now_ts))
                 new_desc = f"{new_desc}\n[{stamp}] {safe_note}".strip() if new_desc else f"[{stamp}] {safe_note}"
 
+            clear_lease = new_state in ("DONE", "BACKLOG", "READY")
             self.graph._conn.execute(
                 """
                 UPDATE job_tasks
@@ -447,9 +687,15 @@ class ProjectJobSpine:
                        priority = ?,
                        assignee = ?,
                        project_id = ?,
+                       parent_task_id = ?,
+                       depends_on_json = ?,
                        title = ?,
                        description = ?,
+                       acceptance_check = ?,
                        last_artifact = ?,
+                       lease_owner = CASE WHEN ? THEN NULL ELSE lease_owner END,
+                       lease_token = CASE WHEN ? THEN NULL ELSE lease_token END,
+                       lease_expires_epoch = CASE WHEN ? THEN 0.0 ELSE lease_expires_epoch END,
                        updated_at_epoch = ?,
                        completed_at_epoch = ?
                  WHERE task_id = ?
@@ -459,14 +705,22 @@ class ProjectJobSpine:
                     new_prio,
                     new_who,
                     new_proj,
+                    new_parent,
+                    json.dumps(deps_clean),
                     new_title,
                     new_desc,
+                    new_check,
                     new_art,
+                    1 if clear_lease else 0,
+                    1 if clear_lease else 0,
+                    1 if clear_lease else 0,
                     now_ts,
                     comp_ts,
                     tid,
                 ),
             )
+            if new_state == "DONE":
+                self._auto_unblock_dependents_locked(tid, now_ts)
 
             run_status = "SUCCEEDED" if new_state == "DONE" else ("FAILED" if new_state == "BLOCKED" else "RUNNING")
             run_id = f"run_{uuid.uuid4().hex[:10]}"
@@ -612,6 +866,11 @@ class ProjectJobSpine:
             (tid,),
         ).fetchone()
         task["work_order"] = self._row_to_work_order(wo_row) if wo_row is not None else None
+        sub_rows = self.graph._conn.execute(
+            "SELECT task_id FROM job_tasks WHERE parent_task_id = ? ORDER BY task_id ASC",
+            (tid,),
+        ).fetchall()
+        task["subtask_ids"] = [str(sr["task_id"]) for sr in sub_rows]
         return task
 
     def _fetch_enriched_task_locked(self, tid: str) -> Dict[str, Any]:
@@ -628,6 +887,7 @@ class ProjectJobSpine:
 
     @staticmethod
     def _row_to_work_order(row: Any) -> Dict[str, Any]:
+        keys = set(row.keys())
         return {
             "work_order_id": str(row["work_order_id"]),
             "task_id": str(row["task_id"]),
@@ -641,6 +901,9 @@ class ProjectJobSpine:
             "status": str(row["status"]),
             "assigned_by": str(row["assigned_by"]),
             "claimed_by": row["claimed_by"],
+            "attempt_id": row["attempt_id"] if "attempt_id" in keys else None,
+            "lease_token": row["lease_token"] if "lease_token" in keys else None,
+            "context_snapshot": json.loads(row["context_snapshot_json"]) if ("context_snapshot_json" in keys and row["context_snapshot_json"]) else None,
             "submission_summary": row["submission_summary"],
             "commit_sha": row["commit_sha"],
             "changed_paths": json.loads(row["changed_paths_json"] or "[]"),
@@ -916,42 +1179,203 @@ class ProjectJobSpine:
             "work_orders": orders,
         }
 
+    def claim_task_lease(
+        self,
+        task_id: str,
+        *,
+        owner: str = "AGY@HERDR",
+        lease_ttl_sec: float = 1800.0,
+        work_order_id: Optional[str] = None,
+        extra_context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Atomically claims an exclusive lease + versioned attempt_id + frozen context snapshot on a task."""
+        tid = (task_id or "").strip().upper()
+        if not tid:
+            raise ValueError("'task_id' is required")
+        who = scrub_potential_secrets((owner or "AGY@HERDR").strip())[:48]
+        ttl = max(30.0, min(86400.0, float(lease_ttl_sec)))
+        now_ts = time.time()
+        exp_ts = now_ts + ttl
+
+        with self.graph._lock:
+            cur = self.graph._conn.execute("SELECT * FROM job_tasks WHERE task_id = ?", (tid,)).fetchone()
+            if cur is None:
+                raise KeyError(f"Task '{tid}' not found in Job Spine")
+            deps = json.loads(cur["depends_on_json"] or "[]")
+            unmet = self._unfinished_prerequisites_locked(deps)
+            if unmet:
+                raise GateViolationError(
+                    f"Cannot claim lease on {tid}: prerequisite task(s) not DONE: {unmet}"
+                )
+            cur_owner = str(cur["lease_owner"] or "").strip()
+            cur_tok = str(cur["lease_token"] or "").strip()
+            cur_exp = float(cur["lease_expires_epoch"] or 0.0)
+            if cur_tok and cur_exp > now_ts and cur_owner and cur_owner.upper() != who.upper():
+                raise GateViolationError(
+                    f"Atomic lease conflict on {tid}: already leased by '{cur_owner}' until {cur_exp:.0f}"
+                )
+            # Reconcile any prior ACTIVE attempts on this task before issuing the new attempt generation
+            if cur_tok and cur_exp <= now_ts:
+                self.graph._conn.execute(
+                    "UPDATE task_attempts SET status = 'EXPIRED', updated_at_epoch = ? WHERE task_id = ? AND status = 'ACTIVE'",
+                    (now_ts, tid),
+                )
+            else:
+                self.graph._conn.execute(
+                    "UPDATE task_attempts SET status = 'SUPERSEDED', updated_at_epoch = ? WHERE task_id = ? AND status = 'ACTIVE'",
+                    (now_ts, tid),
+                )
+
+            attempt_id = f"att_{uuid.uuid4().hex[:10]}"
+            lease_token = f"lease_{uuid.uuid4().hex[:12]}"
+            ctx_snap = {
+                "task_id": tid,
+                "project_id": cur["project_id"],
+                "parent_task_id": cur["parent_task_id"],
+                "depends_on": deps,
+                "title": cur["title"],
+                "description": cur["description"],
+                "acceptance_check": cur["acceptance_check"],
+                "work_order_id": work_order_id,
+                "snapshot_epoch": round(now_ts, 3),
+            }
+            if isinstance(extra_context, dict):
+                ctx_snap.update(extra_context)
+            ctx_json = json.dumps(ctx_snap, sort_keys=True)
+
+            self.graph._conn.execute(
+                """
+                INSERT INTO task_attempts (
+                    attempt_id, task_id, work_order_id, owner, lease_token, lease_expires_epoch,
+                    status, context_snapshot_json, created_at_epoch, updated_at_epoch
+                ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)
+                """,
+                (attempt_id, tid, work_order_id, who, lease_token, exp_ts, ctx_json, now_ts, now_ts),
+            )
+            self.graph._conn.execute(
+                """
+                UPDATE job_tasks
+                   SET state = 'IN_PROGRESS',
+                       lease_owner = ?,
+                       lease_token = ?,
+                       lease_expires_epoch = ?,
+                       active_attempt_id = ?,
+                       updated_at_epoch = ?
+                 WHERE task_id = ?
+                """,
+                (who, lease_token, exp_ts, attempt_id, now_ts, tid),
+            )
+            self.graph._conn.commit()
+            return {
+                "ok": True,
+                "task_id": tid,
+                "attempt_id": attempt_id,
+                "lease_token": lease_token,
+                "lease_owner": who,
+                "lease_expires_epoch": exp_ts,
+                "context_snapshot": ctx_snap,
+            }
+
+    def renew_task_lease(
+        self,
+        task_id: str,
+        *,
+        owner: str,
+        lease_token: str,
+        lease_ttl_sec: float = 1800.0,
+    ) -> Dict[str, Any]:
+        """Owner-only lease renewal validating active lease_token before extending expiry."""
+        tid = (task_id or "").strip().upper()
+        who = scrub_potential_secrets((owner or "").strip())[:48]
+        tok = (lease_token or "").strip()
+        now_ts = time.time()
+        new_exp = now_ts + max(30.0, min(86400.0, float(lease_ttl_sec)))
+        with self.graph._lock:
+            cur = self.graph._conn.execute("SELECT * FROM job_tasks WHERE task_id = ?", (tid,)).fetchone()
+            if cur is None:
+                raise KeyError(f"Task '{tid}' not found")
+            if str(cur["lease_token"] or "") != tok or str(cur["lease_owner"] or "").upper() != who.upper():
+                raise GateViolationError(f"Lease renewal rejected on {tid}: invalid owner or stale lease_token")
+            if float(cur["lease_expires_epoch"] or 0.0) <= now_ts:
+                raise GateViolationError(f"Lease renewal rejected on {tid}: lease already expired")
+            self.graph._conn.execute(
+                "UPDATE job_tasks SET lease_expires_epoch = ?, updated_at_epoch = ? WHERE task_id = ?",
+                (new_exp, now_ts, tid),
+            )
+            if cur["active_attempt_id"]:
+                self.graph._conn.execute(
+                    "UPDATE task_attempts SET lease_expires_epoch = ?, updated_at_epoch = ? WHERE attempt_id = ?",
+                    (new_exp, now_ts, cur["active_attempt_id"]),
+                )
+            self.graph._conn.commit()
+            return {"ok": True, "task_id": tid, "lease_token": tok, "lease_expires_epoch": new_exp}
+
     def claim_work_order(
         self,
         work_order_or_task_id: str,
         *,
         claimed_by: str = "AGY@HERDR",
         note: Optional[str] = None,
+        lease_ttl_sec: float = 1800.0,
     ) -> Dict[str, Any]:
-        """Marks a queued Work Order CLAIMED by AGY@HERDR and transitions task to IN_PROGRESS."""
+        """Atomically claims a queued Work Order with exclusive task lease + attempt_id + context snapshot."""
         now_ts = time.time()
         who_claim = scrub_potential_secrets((claimed_by or "AGY@HERDR").strip())[:48]
         with self.graph._lock:
             wo_row = self._resolve_work_order_row_locked(work_order_or_task_id)
             wo_id = str(wo_row["work_order_id"])
             tid = str(wo_row["task_id"])
+            cur_wo_status = str(wo_row["status"])
+            cur_claimed_by = str(wo_row["claimed_by"] or "").strip()
+            if cur_wo_status == "APPROVED":
+                raise GateViolationError(f"Work Order {wo_id} is already APPROVED/closed")
+            if cur_wo_status == "CLAIMED" and cur_claimed_by and cur_claimed_by.upper() != who_claim.upper():
+                t_chk = self.graph._conn.execute("SELECT lease_expires_epoch FROM job_tasks WHERE task_id = ?", (tid,)).fetchone()
+                if t_chk and float(t_chk["lease_expires_epoch"] or 0.0) > now_ts:
+                    raise GateViolationError(
+                        f"Atomic claim conflict: {wo_id} ({tid}) is already claimed by '{cur_claimed_by}'"
+                    )
+            lease_res = self.claim_task_lease(
+                tid,
+                owner=who_claim,
+                lease_ttl_sec=lease_ttl_sec,
+                work_order_id=wo_id,
+                extra_context={
+                    "objective": wo_row["objective"],
+                    "repo_path": wo_row["repo_path"],
+                    "git_branch_required": wo_row["git_branch_required"],
+                    "allowed_paths": json.loads(wo_row["allowed_paths_json"] or "[]"),
+                    "forbidden_paths": json.loads(wo_row["forbidden_paths_json"] or "[]"),
+                    "acceptance_check": wo_row["acceptance_check"],
+                },
+            )
+            att_id = lease_res["attempt_id"]
+            l_tok = lease_res["lease_token"]
+            ctx_json = json.dumps(lease_res["context_snapshot"], sort_keys=True)
             self.graph._conn.execute(
                 """
                 UPDATE work_orders
                    SET status = 'CLAIMED',
                        claimed_by = ?,
+                       attempt_id = ?,
+                       lease_token = ?,
+                       context_snapshot_json = ?,
                        updated_at_epoch = ?
                  WHERE work_order_id = ?
                 """,
-                (who_claim, now_ts, wo_id),
+                (who_claim, att_id, l_tok, ctx_json, now_ts, wo_id),
             )
             self.graph._conn.execute(
                 """
                 UPDATE job_tasks
-                   SET state = 'IN_PROGRESS',
-                       assignee = 'FRONTIER_SUBAGENT',
+                   SET assignee = 'FRONTIER_SUBAGENT',
                        last_artifact = ?,
                        updated_at_epoch = ?
                  WHERE task_id = ?
                 """,
                 (wo_id, now_ts, tid),
             )
-            summary = f"Claimed {wo_id} in herdr" + (f": {scrub_potential_secrets(note)}" if note else "")
+            summary = f"Claimed {wo_id} ({att_id}) in herdr" + (f": {scrub_potential_secrets(note)}" if note else "")
             self.graph._conn.execute(
                 """
                 INSERT INTO job_runs (
@@ -967,8 +1391,14 @@ class ProjectJobSpine:
             self._sync_inbox_files_locked(updated_wo)
             task_dict = self._fetch_enriched_task_locked(tid)
 
-        append_work_order_log(self.cfg, f"{who_claim} CLAIMED {wo_id} ({tid}) -> IN_PROGRESS")
-        return {"ok": True, "work_order": updated_wo, "task": task_dict}
+        append_work_order_log(self.cfg, f"{who_claim} CLAIMED {wo_id} ({tid}, attempt={att_id}) -> IN_PROGRESS")
+        return {
+            "ok": True,
+            "work_order": updated_wo,
+            "task": task_dict,
+            "attempt_id": att_id,
+            "lease_token": l_tok,
+        }
 
     def submit_work_order(
         self,
@@ -977,6 +1407,8 @@ class ProjectJobSpine:
         summary: str,
         commit_sha: Optional[str] = None,
         changed_paths: Optional[List[str]] = None,
+        lease_token: Optional[str] = None,
+        attempt_id: Optional[str] = None,
         actor: str = "AGY@HERDR",
     ) -> Dict[str, Any]:
         """Submits completed AGY@HERDR coding work -> VERIFYING for Gemma-Prime supervision."""
@@ -991,6 +1423,22 @@ class ProjectJobSpine:
             wo_id = str(wo_row["work_order_id"])
             tid = str(wo_row["task_id"])
             repo_path = str(wo_row["repo_path"])
+            t_cur = self.graph._conn.execute("SELECT * FROM job_tasks WHERE task_id = ?", (tid,)).fetchone()
+            if t_cur is not None:
+                active_tok = t_cur["lease_token"]
+                active_att = t_cur["active_attempt_id"]
+                active_owner = str(t_cur["lease_owner"] or "").strip()
+                active_exp = float(t_cur["lease_expires_epoch"] or 0.0)
+                if lease_token is not None and active_tok and lease_token != active_tok:
+                    raise GateViolationError(f"Stale worker lease_token rejected on {wo_id} ({tid})")
+                if attempt_id is not None and active_att and attempt_id != active_att:
+                    raise GateViolationError(f"Stale attempt_id '{attempt_id}' rejected on {wo_id} (active='{active_att}')")
+                if active_tok and active_exp > now_ts and active_owner and active_owner.upper() != who.upper():
+                    # Allow default actor alias 'AGY@HERDR' only when claimed_by starts with AGY@HERDR
+                    if not (who.upper() == "AGY@HERDR" and active_owner.upper().startswith("AGY@HERDR")):
+                        raise GateViolationError(
+                            f"Foreign worker '{who}' fenced from submitting {wo_id} leased by '{active_owner}'"
+                        )
 
         eff_sha = (commit_sha or "").strip() or None
         eff_paths: List[str] = [str(p).strip() for p in (changed_paths or []) if str(p).strip()]
@@ -1034,6 +1482,16 @@ class ProjectJobSpine:
             )
             self.graph._conn.execute(
                 """
+                UPDATE task_attempts
+                   SET status = 'SUBMITTED',
+                       artifact_sha = COALESCE(?, artifact_sha),
+                       updated_at_epoch = ?
+                 WHERE task_id = ? AND status = 'ACTIVE'
+                """,
+                (eff_sha, now_ts, tid),
+            )
+            self.graph._conn.execute(
+                """
                 INSERT INTO job_runs (
                     run_id, task_id, actor, status, summary, artifact_or_commit, started_at_epoch, finished_at_epoch
                 ) VALUES (?, ?, ?, 'RUNNING', ?, ?, ?, ?)
@@ -1069,8 +1527,9 @@ class ProjectJobSpine:
         decision: str,
         notes: str = "",
         reviewer: str = "GEMMA-PRIME",
+        run_acceptance_check: bool = False,
     ) -> Dict[str, Any]:
-        """Gemma-Prime supervisor review: checks SubagentWorkOrderGate diff/branch rules and approves or requests changes."""
+        """Gemma-Prime supervisor review: checks SubagentWorkOrderGate diff/branch rules, optional acceptance test execution, and terminal DONE gate."""
         verdict = (decision or "").strip().upper()
         if verdict in ("APPROVE", "APPROVED", "DONE", "PASS"):
             want_approve = True
@@ -1086,36 +1545,82 @@ class ProjectJobSpine:
         with self.graph._lock:
             wo_row = self._resolve_work_order_row_locked(work_order_or_task_id)
             wo = self._row_to_work_order(wo_row)
+            t_cur = self.graph._conn.execute("SELECT * FROM job_tasks WHERE task_id = ?", (wo["task_id"],)).fetchone()
+            if want_approve and t_cur is not None:
+                deps = json.loads(t_cur["depends_on_json"] or "[]")
+                self._assert_done_gate_locked(
+                    t_cur,
+                    actor=who_rev,
+                    depends_on_ids=deps,
+                    artifact_or_commit=wo.get("commit_sha"),
+                    via_work_order_review=True,
+                    now_ts=now_ts,
+                )
 
         repo_path = wo["repo_path"]
         active_branch, _ = _probe_git_branch_and_sha(repo_path) if os.path.isdir(repo_path) else (wo["git_branch_required"], None)
         gate_ok = True
         gate_err = ""
+        verif_rc: Optional[int] = None
+        verif_out = ""
         if want_approve:
-            gate = SubagentWorkOrderGate(self.cfg)
-            order_obj = SubagentWorkOrder(
-                work_order_id=wo["work_order_id"],
-                issued_by_frame_id="spine_supervision",
-                objective=wo["objective"],
-                git_branch_required=wo["git_branch_required"],
-                repo_root=repo_path,
-                write_lease=WriteLease(
-                    lease_id=f"lease_{wo['work_order_id']}",
-                    repo_root=repo_path,
-                    allowed_paths=list(wo["allowed_paths"]),
-                    forbidden_paths=list(wo["forbidden_paths"]),
-                    granted=True,
-                ),
-            )
-            try:
-                gate.verify_returned_changes(
-                    order_obj,
-                    changed_paths=list(wo["changed_paths"]),
-                    active_branch=active_branch,
-                )
-            except GateViolationError as exc:
+            if wo["status"] not in ("SUBMITTED",) and not (wo.get("submission_summary") or wo.get("commit_sha")):
                 gate_ok = False
-                gate_err = str(exc)
+                gate_err = f"Work Order {wo['work_order_id']} has not been SUBMITTED with evidence yet (status={wo['status']})"
+            if gate_ok:
+                gate = SubagentWorkOrderGate(self.cfg)
+                order_obj = SubagentWorkOrder(
+                    work_order_id=wo["work_order_id"],
+                    issued_by_frame_id="spine_supervision",
+                    objective=wo["objective"],
+                    git_branch_required=wo["git_branch_required"],
+                    repo_root=repo_path,
+                    write_lease=WriteLease(
+                        lease_id=str(wo.get("lease_token") or f"lease_{wo['work_order_id']}"),
+                        repo_root=repo_path,
+                        allowed_paths=list(wo["allowed_paths"]),
+                        forbidden_paths=list(wo["forbidden_paths"]),
+                        granted=True,
+                    ),
+                )
+                try:
+                    gate.verify_returned_changes(
+                        order_obj,
+                        changed_paths=list(wo["changed_paths"]),
+                        active_branch=active_branch,
+                    )
+                except GateViolationError as exc:
+                    gate_ok = False
+                    gate_err = str(exc)
+
+            if gate_ok and run_acceptance_check and wo.get("acceptance_check"):
+                StorageBoundaryGate(self.cfg).assert_allowed_storage_path(
+                    self.cfg.tmp_dir, purpose="run work order acceptance check TMPDIR on SSD"
+                )
+                os.makedirs(self.cfg.tmp_dir, exist_ok=True)
+                env = dict(os.environ)
+                env["TMPDIR"] = self.cfg.tmp_dir
+                try:
+                    proc = subprocess.run(
+                        str(wo["acceptance_check"]),
+                        shell=True,
+                        cwd=repo_path if os.path.isdir(repo_path) else None,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        timeout=120.0,
+                        check=False,
+                    )
+                    verif_rc = int(proc.returncode)
+                    verif_out = scrub_potential_secrets(proc.stdout.decode("utf-8", errors="replace")[-1600:])
+                    if verif_rc != 0:
+                        gate_ok = False
+                        gate_err = f"Acceptance check exited {verif_rc}: {verif_out[-240:].strip()}"
+                except (OSError, subprocess.SubprocessError) as exc:
+                    verif_rc = -1
+                    verif_out = scrub_potential_secrets(str(exc))
+                    gate_ok = False
+                    gate_err = f"Acceptance check execution error: {verif_out[:220]}"
 
         final_approved = bool(want_approve and gate_ok)
         new_wo_status = "APPROVED" if final_approved else "CHANGES_REQUESTED"
@@ -1141,12 +1646,36 @@ class ProjectJobSpine:
                 """
                 UPDATE job_tasks
                    SET state = ?,
+                       lease_owner = NULL,
+                       lease_token = NULL,
+                       lease_expires_epoch = 0.0,
                        updated_at_epoch = ?,
                        completed_at_epoch = ?
                  WHERE task_id = ?
                 """,
                 (new_task_state, now_ts, now_ts if final_approved else None, tid),
             )
+            self.graph._conn.execute(
+                """
+                UPDATE task_attempts
+                   SET status = ?,
+                       verification_cmd = COALESCE(?, verification_cmd),
+                       verification_exit_code = COALESCE(?, verification_exit_code),
+                       verification_output = COALESCE(?, verification_output),
+                       updated_at_epoch = ?
+                 WHERE task_id = ? AND status IN ('SUBMITTED', 'ACTIVE')
+                """,
+                (
+                    "VERIFIED" if final_approved else "FAILED",
+                    wo.get("acceptance_check") if run_acceptance_check else None,
+                    verif_rc,
+                    verif_out or None,
+                    now_ts,
+                    tid,
+                ),
+            )
+            if final_approved:
+                self._auto_unblock_dependents_locked(tid, now_ts)
             self.graph._conn.execute(
                 """
                 INSERT INTO job_runs (
@@ -1252,6 +1781,7 @@ class ProjectJobSpine:
             "project_name": row["project_name"] if "project_name" in keys else None,
             "project_branch": row["project_branch"] if "project_branch" in keys else None,
             "parent_task_id": row["parent_task_id"],
+            "depends_on": json.loads(row["depends_on_json"] or "[]") if "depends_on_json" in keys else [],
             "title": str(row["title"]),
             "description": row["description"],
             "state": str(row["state"]),
@@ -1261,6 +1791,9 @@ class ProjectJobSpine:
             "linked_node_id": row["linked_node_id"],
             "acceptance_check": row["acceptance_check"],
             "last_artifact": row["last_artifact"],
+            "lease_owner": row["lease_owner"] if "lease_owner" in keys else None,
+            "active_attempt_id": row["active_attempt_id"] if "active_attempt_id" in keys else None,
+            "lease_expires_epoch": float(row["lease_expires_epoch"] or 0.0) if "lease_expires_epoch" in keys else 0.0,
             "created_at_epoch": float(row["created_at_epoch"]),
             "updated_at_epoch": float(row["updated_at_epoch"]),
             "completed_at_epoch": float(row["completed_at_epoch"]) if row["completed_at_epoch"] is not None else None,

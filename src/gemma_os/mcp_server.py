@@ -338,13 +338,16 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "gemma_task_create",
-        "description": "Create a task in GemmaOS's relational AI PM Job Spine tied to a Project/Repo.",
+        "description": "Create a task or subordinate subtask in GemmaOS's relational AI PM Job Spine tied to a Project/Repo.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "title": {"type": "string"},
                 "project_id": {"type": "string"},
+                "parent_task_id": {"type": "string", "description": "Optional parent epic task_id (e.g. TSK-019)."},
+                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Prerequisite task_ids that must be DONE first."},
                 "description": {"type": "string"},
+                "acceptance_check": {"type": "string", "description": "Executable test or verification command."},
                 "state": {"type": "string", "enum": ["BACKLOG", "READY", "IN_PROGRESS", "VERIFYING", "BLOCKED", "DONE"]},
                 "priority": {"type": "string", "enum": ["P0_CRITICAL", "P1_HIGH", "P2_NORMAL", "P3_LOW"]},
                 "assignee": {"type": "string", "enum": ["GEMMA_26B", "STEWARD_E4B", "FRONTIER_SUBAGENT", "OPERATOR"]},
@@ -354,16 +357,23 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "gemma_task_update",
-        "description": "Update a task state/priority/note on GemmaOS's AI PM Job Spine and record a job_runs audit entry.",
+        "description": "Update a task state/priority/description/dependencies/note on GemmaOS's AI PM Job Spine.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task_id": {"type": "string"},
+                "title": {"type": "string"},
+                "project_id": {"type": "string"},
+                "parent_task_id": {"type": "string"},
+                "depends_on": {"type": "array", "items": {"type": "string"}},
+                "description": {"type": "string"},
+                "acceptance_check": {"type": "string"},
                 "state": {"type": "string", "enum": ["BACKLOG", "READY", "IN_PROGRESS", "VERIFYING", "BLOCKED", "DONE"]},
                 "priority": {"type": "string", "enum": ["P0_CRITICAL", "P1_HIGH", "P2_NORMAL", "P3_LOW"]},
                 "assignee": {"type": "string", "enum": ["GEMMA_26B", "STEWARD_E4B", "FRONTIER_SUBAGENT", "OPERATOR"]},
                 "note": {"type": "string"},
                 "artifact_or_commit": {"type": "string"},
+                "lease_token": {"type": "string"},
             },
             "required": ["task_id"],
         },

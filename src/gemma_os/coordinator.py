@@ -81,12 +81,13 @@ _EXECUTIVE_TOOLS_PROMPT = (
     '  <tool_call>{"tool": "code_search", "args": {"pattern": "ProjectJobSpine", "path": "/home/robot/gemma-os/src"}}</tool_call>\n'
     '  <tool_call>{"tool": "git_inspect", "args": {"repo_path": "/home/robot/gemma-os", "action": "log"}}</tool_call>\n'
     '  <tool_call>{"tool": "project_list", "args": {"rescan": false}}</tool_call>\n'
+    '  <tool_call>{"tool": "project_upsert", "args": {"name": "dexter-cyberwave", "repo_path": "/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/dexter-cyberwave", "test_command": "python3 -B -m unittest discover -s tests -v", "summary": "..."}}</tool_call>\n'
     '  <tool_call>{"tool": "task_list", "args": {"project_id": null, "state": null}}</tool_call>\n'
-    '  <tool_call>{"tool": "task_create", "args": {"title": "...", "project_id": "proj_gemma_os", "priority": "P1_HIGH", "state": "READY"}}</tool_call>\n'
-    '  <tool_call>{"tool": "task_update", "args": {"task_id": "TSK-001", "state": "DONE", "note": "Verified"}}</tool_call>\n'
-    '  <tool_call>{"tool": "work_order_assign", "args": {"task_id": "TSK-007", "objective": "...", "project_id": "proj_gemma_os", "allowed_paths": ["src/", "tests/"]}}</tool_call>\n'
+    '  <tool_call>{"tool": "task_create", "args": {"title": "...", "project_id": "proj_gemma_os", "parent_task_id": null, "depends_on": [], "description": "...", "acceptance_check": "python3 -B -m unittest discover -s tests -v", "priority": "P1_HIGH", "state": "READY"}}</tool_call>\n'
+    '  <tool_call>{"tool": "task_update", "args": {"task_id": "TSK-001", "state": "DONE", "description": "...", "acceptance_check": "...", "depends_on": [], "note": "Verified", "artifact_or_commit": "abc1234"}}</tool_call>\n'
+    '  <tool_call>{"tool": "work_order_assign", "args": {"task_id": "TSK-007", "objective": "...", "project_id": "proj_gemma_os", "allowed_paths": ["src/", "tests/"], "acceptance_check": "python3 -B -m unittest discover -s tests -v"}}</tool_call>\n'
     '  <tool_call>{"tool": "work_order_list", "args": {"include_approved": false}}</tool_call>\n'
-    '  <tool_call>{"tool": "work_order_review", "args": {"work_order_id": "WO-001", "decision": "APPROVE", "notes": "Diff & tests verified"}}</tool_call>\n'
+    '  <tool_call>{"tool": "work_order_review", "args": {"work_order_id": "WO-001", "decision": "APPROVE", "run_acceptance_check": true, "notes": "Diff & tests verified"}}</tool_call>\n'
     '  <tool_call>{"tool": "rule_add", "args": {"rule_id": "R-NO-HARDCODED-TIME", "summary": "Never hardcode time in code"}}</tool_call>\n'
     '  <tool_call>{"tool": "loop_close", "args": {"loop_id": "mem_...", "resolution_summary": "Completed by operator"}}</tool_call>\n'
     '  <tool_call>{"tool": "memory_store", "args": {"kind": "CONCEPT", "priority": "CRITICAL_LOCKED", "summary": "..."}}</tool_call>\n'
@@ -849,6 +850,8 @@ class CooperativeCoordinator:
         active_symbols: Optional[List[str]] = None,
         write_lease_active: bool = False,
         use_live_steward_if_up: Optional[bool] = None,
+        read_only: bool = False,
+        defer_reinforcement: bool = False,
     ) -> Dict[str, Any]:
         """PHASE_PRE_FRAME: <3 ms deterministic anchors + recall (or optional sync Steward)."""
         safe_message = scrub_potential_secrets(user_message)
@@ -863,9 +866,13 @@ class CooperativeCoordinator:
         steward_parsed: Optional[Dict[str, Any]] = None
 
         run_sync_steward = (
-            self.cfg.steward_preturn_sync
-            if use_live_steward_if_up is None
-            else (bool(use_live_steward_if_up) and self.cfg.steward_preturn_sync)
+            False
+            if read_only
+            else (
+                self.cfg.steward_preturn_sync
+                if use_live_steward_if_up is None
+                else (bool(use_live_steward_if_up) and self.cfg.steward_preturn_sync)
+            )
         )
         if run_sync_steward:
             try:
@@ -906,7 +913,7 @@ class CooperativeCoordinator:
             merged["should_store"] = bool(merged["should_store"] or steward_parsed.get("should_store", False))
 
         pre_stored_node_id: Optional[str] = None
-        if merged["should_store"]:
+        if merged["should_store"] and not read_only:
             signals = SalienceSignals(
                 prediction_error=merged["prediction_error"],
                 consequence=merged["consequence"],
@@ -932,7 +939,11 @@ class CooperativeCoordinator:
             write_lease_active=write_lease_active,
             now_epoch=now_ts,
             diagnostics_out=frame_diag,
+            read_only=read_only,
+            defer_reinforcement=defer_reinforcement,
         )
+        if defer_reinforcement and not read_only:
+            frame["_reinforce_eligible_ids"] = list(frame_diag.get("reinforce_eligible_ids") or [])
         frame["intent_mode"] = merged.get("intent_mode") or classify_operator_intent(safe_message)
         frame["red_phone_online"] = self.tool_harness.herdr_bridge.is_available()
         board = self.spine.get_board_snapshot()
@@ -948,37 +959,38 @@ class CooperativeCoordinator:
         if pre_stored_node_id:
             frame["pre_ingested_node_id"] = pre_stored_node_id
 
-        curate_ms = round((time.time() - now_ts) * 1000.0, 2)
-        self.recorder.emit(
-            "COORD.FRAME_CURATE",
-            "curate_pre_turn_frame",
-            duration_ms=curate_ms,
-            meta={
-                "frame_id": frame["frame_id"],
-                "intent_mode": frame["intent_mode"],
-                "red_phone_online": frame["red_phone_online"],
-                "recall_count": len(frame.get("causal_recalls") or []),
-                "open_loop_count": len(frame.get("open_loops") or []),
-                "pre_ingested_node_id": pre_stored_node_id,
-                "evicted_by_token_cap": frame_diag.get("evicted_by_token_cap") or [],
-            },
-        )
-        append_attention_audit_jsonl(
-            self.cfg,
-            "FRAME_CURATE",
-            {
-                "frame_id": frame["frame_id"],
-                "query_preview": safe_message[:180],
-                "intent_mode": frame["intent_mode"],
-                "red_phone_online": frame["red_phone_online"],
-                "heuristic_signals": heur,
-                "pre_ingested_node_id": pre_stored_node_id,
-                "selected_recall_ids": [r["node_id"] for r in (frame.get("causal_recalls") or [])],
-                "open_loop_ids": [lp["loop_id"] for lp in (frame.get("open_loops") or [])],
-                "evicted_by_token_cap": frame_diag.get("evicted_by_token_cap") or [],
-                "candidate_scores": frame_diag.get("candidates") or [],
-            },
-        )
+        if not read_only:
+            curate_ms = round((time.time() - now_ts) * 1000.0, 2)
+            self.recorder.emit(
+                "COORD.FRAME_CURATE",
+                "curate_pre_turn_frame",
+                duration_ms=curate_ms,
+                meta={
+                    "frame_id": frame["frame_id"],
+                    "intent_mode": frame["intent_mode"],
+                    "red_phone_online": frame["red_phone_online"],
+                    "recall_count": len(frame.get("causal_recalls") or []),
+                    "open_loop_count": len(frame.get("open_loops") or []),
+                    "pre_ingested_node_id": pre_stored_node_id,
+                    "evicted_by_token_cap": frame_diag.get("evicted_by_token_cap") or [],
+                },
+            )
+            append_attention_audit_jsonl(
+                self.cfg,
+                "FRAME_CURATE",
+                {
+                    "frame_id": frame["frame_id"],
+                    "query_preview": safe_message[:180],
+                    "intent_mode": frame["intent_mode"],
+                    "red_phone_online": frame["red_phone_online"],
+                    "heuristic_signals": heur,
+                    "pre_ingested_node_id": pre_stored_node_id,
+                    "selected_recall_ids": [r["node_id"] for r in (frame.get("causal_recalls") or [])],
+                    "open_loop_ids": [lp["loop_id"] for lp in (frame.get("open_loops") or [])],
+                    "evicted_by_token_cap": frame_diag.get("evicted_by_token_cap") or [],
+                    "candidate_scores": frame_diag.get("candidates") or [],
+                },
+            )
         return frame
 
     def digest_completed_turn(
@@ -1235,23 +1247,23 @@ class CooperativeCoordinator:
         }
 
     def audit_attention_fidelity(self, query: Optional[str] = None) -> Dict[str, Any]:
-        """Stage-2 Graph-vs-Frame Fidelity Comparator quantifying Information Drop & Ghost Context."""
+        """Stage-2 Read-Only Graph-vs-Frame Fidelity Comparator quantifying Information Drop & Ghost Context."""
         ts = time.time()
         if query and query.strip():
             eff_query = scrub_potential_secrets(query.strip())
-            frame = self.curate_pre_turn_frame(eff_query, use_live_steward_if_up=False)
+            frame = self.curate_pre_turn_frame(eff_query, use_live_steward_if_up=False, read_only=True)
         else:
             latest_turns = self.graph.list_dialogue_turns(limit=1)
             eff_query = str(latest_turns[-1].get("user_text") or "status") if latest_turns else "status"
             frame = self.graph.get_latest_attention_frame() or self.curate_pre_turn_frame(
-                eff_query, use_live_steward_if_up=False
+                eff_query, use_live_steward_if_up=False, read_only=True
             )
 
         q_vec = self.graph.embed_fn(eff_query)
         snap_now = self.graph.sensor.capture(now_epoch=ts)
         with self.graph._lock:
             metric_w = self.graph.plasticity.get_weights()
-            active_task_nodes = self.graph._active_spine_linked_nodes_locked()
+            _, active_task_nodes = self.graph._active_spine_linked_nodes_locked(eff_query.lower())
             rows = self.graph._conn.execute(
                 """
                 SELECT n.*, s.payload_json AS snap_json
@@ -1429,7 +1441,12 @@ class CooperativeCoordinator:
         now_epoch = time.time()
         safe_message = scrub_potential_secrets(user_message)
         t_mem0 = time.monotonic()
-        frame = attention_frame or self.curate_pre_turn_frame(safe_message)
+        deferred_frame = attention_frame is None
+        frame = attention_frame or self.curate_pre_turn_frame(
+            safe_message,
+            read_only=not persist_to_stream,
+            defer_reinforcement=True,
+        )
         tools_active = self.cfg.sandbox_tools_enabled if enable_sandbox_tools is None else bool(enable_sandbox_tools)
         ch = (channel or "TEXT").strip().upper()
         if not persist_to_stream and max_tokens <= 16:
@@ -1491,11 +1508,40 @@ class CooperativeCoordinator:
             if "red_phone_online" in frame
             else self.tool_harness.herdr_bridge.is_available()
         )
-        hotline_tag = "ONLINE(agy,codex,claude)" if hotline_up else "HEAL_OR_SPOOL_READY"
+        perm_tabs = sorted(
+            self.tool_harness.herdr_bridge._allowed_label_set(
+                self.tool_harness.herdr_bridge.load_target_permissions()
+            )
+        )
+        hotline_tag = f"ONLINE({','.join(perm_tabs) or 'none'})" if hotline_up else "HEAL_OR_SPOOL_READY"
         recall_cap = 2 if ch == "VOICE" else 6
         rec_char_cap = 115 if ch == "VOICE" else 220
         all_frame_recalls = list(frame.get("causal_recalls") or [])
-        recalls_raw = all_frame_recalls[:recall_cap]
+        # Cross-tier deduplication: omit recalls whose normalized text already appears in rules or open loops!
+        seen_norm_texts = {
+            re.sub(r"\s+", " ", str(r).split(":", 1)[-1]).strip().lower()[:120]
+            for r in (rules_list + loops_list)
+            if r
+        }
+        deduped_recalls: List[Dict[str, Any]] = []
+        for rc_cand in all_frame_recalls:
+            if not isinstance(rc_cand, dict):
+                continue
+            norm_s = re.sub(r"\s+", " ", str(rc_cand.get("summary") or "")).strip().lower()[:120]
+            if not norm_s or norm_s in seen_norm_texts:
+                continue
+            seen_norm_texts.add(norm_s)
+            deduped_recalls.append(rc_cand)
+        recalls_raw = deduped_recalls[:recall_cap]
+        if deferred_frame and persist_to_stream:
+            elig_set = set(frame.get("_reinforce_eligible_ids") or [])
+            admitted_ids = [
+                str(rc.get("node_id"))
+                for rc in recalls_raw
+                if rc.get("node_id") and str(rc.get("node_id")) in elig_set
+            ]
+            if admitted_ids:
+                self.graph.reinforce_admitted_recalls(admitted_ids, now_epoch=now_epoch)
         recall_lines: List[str] = []
         for r_idx, rc in enumerate(recalls_raw):
             if not isinstance(rc, dict):

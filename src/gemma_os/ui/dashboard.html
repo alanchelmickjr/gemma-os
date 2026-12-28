@@ -2805,16 +2805,32 @@
         runLine = `<div style="font-size:10px;color:var(--nixie-amber);margin-top:3px;">&#9888; No active worker run log recorded.</div>`;
       }
 
+      const parentTag = t.parent_task_id
+        ? `<span class="badge" title="Subordinate task of ${escHtml(t.parent_task_id)}">&#8627; ${escHtml(t.parent_task_id)}</span>`
+        : "";
+      const depsArr = Array.isArray(t.depends_on) ? t.depends_on : [];
+      const depsTag = depsArr.length
+        ? `<span class="badge cyan" title="Depends on: ${escHtml(depsArr.join(', '))}">deps: ${escHtml(depsArr.join(','))}</span>`
+        : "";
+      const subsArr = Array.isArray(t.subtask_ids) ? t.subtask_ids : [];
+      const subsTag = subsArr.length
+        ? `<span class="badge emerald" title="Subordinate tasks: ${escHtml(subsArr.join(', '))}">${subsArr.length} subtasks</span>`
+        : "";
+      const descLine = (!isDone && t.description)
+        ? `<div style="font-size:10.1px;color:var(--muted);margin-top:2px;white-space:pre-wrap;">${escHtml(String(t.description).slice(0, 210))}${String(t.description).length > 210 ? "\u2026" : ""}</div>`
+        : "";
+
       return `
-        <div class="${cls}" style="${isDone ? 'opacity:0.74;' : ''}">
+        <div class="${cls}" style="${isDone ? 'opacity:0.74;' : ''}${t.parent_task_id ? 'margin-left:10px;border-left-width:2px;' : ''}">
           <div class="mem-meta">
-            <span><code>${escHtml(t.task_id)}</code> <strong>${escHtml(prioShort)}</strong> &bull; <code>${escHtml(projLabel)}</code> &bull; <strong>${escHtml(ownerLabel + claimInfo)}</strong> ${woBadge}</span>
+            <span><code>${escHtml(t.task_id)}</code> <strong>${escHtml(prioShort)}</strong> &bull; <code>${escHtml(projLabel)}</code> &bull; <strong>${escHtml(ownerLabel + claimInfo)}</strong> ${parentTag} ${depsTag} ${subsTag} ${woBadge}</span>
             <span style="display:inline-flex;gap:4px;align-items:center;">
               <span class="${badgeCls}">${escHtml(st)}</span>
               ${actionBtns}
             </span>
           </div>
-          <div style="${isDone ? 'text-decoration:line-through;color:var(--muted);' : ''}">${escHtml(t.title)}</div>
+          <div style="${isDone ? 'text-decoration:line-through;color:var(--muted);' : 'font-weight:600;'}">${escHtml(t.title)}</div>
+          ${descLine}
           ${runLine}
         </div>
       `;

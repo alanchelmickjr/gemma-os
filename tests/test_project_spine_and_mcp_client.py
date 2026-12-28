@@ -360,6 +360,160 @@ class ProjectSpineAndMcpClientTest(unittest.TestCase):
         finally:
             svc.close()
 
+    def test_pm_dag_dependencies_atomic_leases_terminal_done_gate_and_readonly_audit(self) -> None:
+        from gemma_os.gates import GateViolationError
+
+        repo_dir = os.path.join(self.test_root, "pm_gate_repo")
+        os.makedirs(repo_dir, exist_ok=True)
+        subprocess.run(["git", "init", repo_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        subprocess.run(["git", "-C", repo_dir, "checkout", "-b", "feat/pm-gate"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+        svc = GemmaOSService(self.cfg)
+        try:
+            proj = svc.handle("project_upsert", {"name": "dexter-cyberwave", "repo_path": repo_dir})
+            pid = proj["project_id"]
+
+            # 1. Parent epic + subordinate tasks with DAG dependencies & cycle rejection
+            epic = svc.handle(
+                "task_create",
+                {
+                    "title": "Dexter Aloha Mini 2 Cyberwave Cohort 3 Epic",
+                    "project_id": pid,
+                    "state": "READY",
+                    "priority": "P0_CRITICAL",
+                },
+            )["task"]
+            sub1 = svc.handle(
+                "task_create",
+                {
+                    "title": "Package Dexter URDF + meshes",
+                    "project_id": pid,
+                    "parent_task_id": epic["task_id"],
+                    "description": "Export carbon-fiber Aloha Mini 2 URDF zip",
+                    "acceptance_check": f"{sys.executable} -c 'import os; assert os.environ.get(\"TMPDIR\")'",
+                    "state": "READY",
+                    "priority": "P0_CRITICAL",
+                },
+            )["task"]
+            sub2 = svc.handle(
+                "task_create",
+                {
+                    "title": "Run Cyberwave Playground twin mission",
+                    "project_id": pid,
+                    "parent_task_id": epic["task_id"],
+                    "depends_on": [sub1["task_id"]],
+                    "description": "Connect Cyberwave SDK to Dexter twin",
+                    "state": "READY",
+                    "priority": "P0_CRITICAL",
+                },
+            )["task"]
+            # sub2 depends on unfinished sub1 -> automatically coerced to BLOCKED!
+            self.assertEqual(sub2["state"], "BLOCKED")
+            self.assertEqual(sub2["depends_on"], [sub1["task_id"]])
+
+            # Dependency cycle sub1 -> sub2 -> sub1 must be rejected!
+            with self.assertRaises(ValueError):
+                svc.coordinator.spine.update_task(sub1["task_id"], depends_on=[sub2["task_id"]])
+
+            # Parent epic cannot be marked DONE while subordinate tasks remain open!
+            with self.assertRaises(GateViolationError):
+                svc.coordinator.spine.update_task(epic["task_id"], state="DONE", actor="GEMMA_26B")
+
+            # Blocked sub2 cannot be claimed before prerequisite sub1 finishes!
+            with self.assertRaises(GateViolationError):
+                svc.coordinator.spine.claim_task_lease(sub2["task_id"], owner="AGY@HERDR")
+
+            # 2. Assign Work Order on sub1 -> blocks direct task_update(DONE) bypass!
+            wo_res = svc.handle(
+                "work_order_assign",
+                {
+                    "task_id": sub1["task_id"],
+                    "project_id": pid,
+                    "allowed_paths": ["urdf/", "tests/"],
+                    "git_branch_required": "feat/pm-gate",
+                },
+            )
+            wo_id = wo_res["work_order"]["work_order_id"]
+            with self.assertRaises(GateViolationError):
+                svc.coordinator.spine.update_task(sub1["task_id"], state="DONE", actor="GEMMA_26B")
+
+            # 3. Atomic claim + competing worker rejection + lease renewal + stale token fencing
+            c1 = svc.handle("work_order_claim", {"work_order_id": wo_id, "claimed_by": "WORKER_A"})
+            tok_a = c1["lease_token"]
+            att_a = c1["attempt_id"]
+            self.assertTrue(tok_a.startswith("lease_"))
+            self.assertTrue(att_a.startswith("att_"))
+            with self.assertRaises(GateViolationError):
+                svc.handle("work_order_claim", {"work_order_id": wo_id, "claimed_by": "WORKER_B"})
+
+            ren = svc.handle(
+                "task_renew_lease",
+                {"task_id": sub1["task_id"], "owner": "WORKER_A", "lease_token": tok_a, "lease_ttl_sec": 900.0},
+            )
+            self.assertTrue(ren["ok"])
+            with self.assertRaises(GateViolationError):
+                svc.handle(
+                    "work_order_submit",
+                    {"work_order_id": wo_id, "summary": "stale", "lease_token": "lease_stale_bad", "actor": "WORKER_A"},
+                )
+
+            # 4. Valid submit + review_work_order(run_acceptance_check=True) executes acceptance_check on SSD TMPDIR
+            # and automatically unblocks dependent sub2 (BLOCKED -> READY)!
+            svc.handle(
+                "work_order_submit",
+                {
+                    "work_order_id": wo_id,
+                    "summary": "Packaged Dexter URDF",
+                    "commit_sha": "abc12345",
+                    "changed_paths": ["urdf/dexter.urdf"],
+                    "lease_token": tok_a,
+                    "attempt_id": att_a,
+                    "actor": "WORKER_A",
+                },
+            )
+            rev = svc.coordinator.tool_harness.execute_tool(
+                "work_order_review",
+                {"work_order_id": wo_id, "decision": "APPROVE", "run_acceptance_check": True, "notes": "Tests green"},
+            )
+            self.assertTrue(rev["approved"], f"Expected approval, got: {rev}")
+            att_row = svc.graph._conn.execute(
+                "SELECT status, verification_exit_code FROM task_attempts WHERE attempt_id = ?",
+                (att_a,),
+            ).fetchone()
+            self.assertEqual(att_row["status"], "VERIFIED")
+            self.assertEqual(att_row["verification_exit_code"], 0)
+
+            sub2_after = [t for t in svc.coordinator.spine.list_tasks(project_id=pid) if t["task_id"] == sub2["task_id"]][0]
+            self.assertEqual(sub2_after["state"], "READY")
+
+            # 5. Read-only audit_attention_fidelity MUST NOT mutate memory_nodes, recall_count, or attention_frames!
+            m_id = svc.graph.ingest_node(
+                kind="CONCEPT",
+                summary="Dexter carbon-fiber Aloha Mini 2 holonomic lift kinematics",
+                signals=SalienceSignals(consequence=0.8, rule_touch=0.5),
+            )
+            before_nodes = svc.graph._conn.execute("SELECT COUNT(*) AS c FROM memory_nodes").fetchone()["c"]
+            before_frames = svc.graph._conn.execute("SELECT COUNT(*) AS c FROM attention_frames").fetchone()["c"]
+            before_rc = svc.graph._conn.execute(
+                "SELECT recall_count FROM memory_nodes WHERE node_id = ?", (m_id,)
+            ).fetchone()["recall_count"]
+
+            audit_res = svc.handle(
+                "attention_audit",
+                {"query": "No, remember to check Dexter carbon-fiber Aloha Mini 2 holonomic lift kinematics"},
+            )
+            self.assertIn("fidelity_score", audit_res)
+            after_nodes = svc.graph._conn.execute("SELECT COUNT(*) AS c FROM memory_nodes").fetchone()["c"]
+            after_frames = svc.graph._conn.execute("SELECT COUNT(*) AS c FROM attention_frames").fetchone()["c"]
+            after_rc = svc.graph._conn.execute(
+                "SELECT recall_count FROM memory_nodes WHERE node_id = ?", (m_id,)
+            ).fetchone()["recall_count"]
+            self.assertEqual(before_nodes, after_nodes)
+            self.assertEqual(before_frames, after_frames)
+            self.assertEqual(before_rc, after_rc)
+        finally:
+            svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

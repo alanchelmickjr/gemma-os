@@ -2576,6 +2576,24 @@ class GemmaToolHarness:
                     "ok": True,
                     "projects": self.project_spine.list_projects(rescan=bool(a.get("rescan", False))),
                 }
+            if name == "project_upsert":
+                if self.project_spine is None:
+                    return {"ok": False, "error": "ProjectJobSpine not attached"}
+                proj = self.project_spine.upsert_project(
+                    name=str(a.get("name") or ""),
+                    repo_path=str(a.get("repo_path") or ""),
+                    project_id=a.get("project_id"),
+                    default_branch=str(a.get("default_branch") or "main"),
+                    test_command=a.get("test_command"),
+                    status=str(a.get("status") or "ACTIVE"),
+                    summary=a.get("summary"),
+                )
+                if emit_to_stream:
+                    self._emit_inside_action_card(
+                        f"[GEMMA ACTION • SPINE PROJECT REGISTERED {proj['project_id']}] {proj['name']}",
+                        f"Repo={proj['repo_path']} • Status={proj['status']}",
+                    )
+                return {"ok": True, "project": proj}
             if name == "task_list":
                 if self.project_spine is None:
                     return {"ok": False, "error": "ProjectJobSpine not attached"}
@@ -2590,14 +2608,18 @@ class GemmaToolHarness:
             if name == "task_create":
                 if self.project_spine is None:
                     return {"ok": False, "error": "ProjectJobSpine not attached"}
+                raw_deps = a.get("depends_on")
                 task = self.project_spine.create_task(
                     title=str(a.get("title") or ""),
                     project_id=a.get("project_id"),
                     parent_task_id=a.get("parent_task_id"),
+                    depends_on=list(raw_deps) if isinstance(raw_deps, list) else None,
                     description=a.get("description"),
                     state=str(a.get("state") or "READY"),
                     priority=str(a.get("priority") or "P1_HIGH"),
                     assignee=str(a.get("assignee") or "GEMMA_26B"),
+                    acceptance_check=a.get("acceptance_check"),
+                    last_artifact=a.get("last_artifact") or a.get("artifact_or_commit"),
                 )
                 append_sandbox_audit_log(self.cfg, f"task_create {task['task_id']} ({task['state']}): {task['title']}")
                 if emit_to_stream:
@@ -2609,13 +2631,21 @@ class GemmaToolHarness:
             if name == "task_update":
                 if self.project_spine is None:
                     return {"ok": False, "error": "ProjectJobSpine not attached"}
+                raw_deps_u = a.get("depends_on")
                 task = self.project_spine.update_task(
                     str(a.get("task_id") or ""),
                     state=a.get("state"),
                     priority=a.get("priority"),
                     assignee=a.get("assignee"),
+                    project_id=a.get("project_id"),
+                    parent_task_id=a.get("parent_task_id"),
+                    depends_on=list(raw_deps_u) if isinstance(raw_deps_u, list) else None,
+                    description=a.get("description"),
+                    acceptance_check=a.get("acceptance_check"),
+                    title=a.get("title"),
                     note=a.get("note"),
                     artifact_or_commit=a.get("artifact_or_commit"),
+                    lease_token=a.get("lease_token"),
                 )
                 append_sandbox_audit_log(self.cfg, f"task_update {task['task_id']} -> {task['state']}")
                 if emit_to_stream:
@@ -2693,6 +2723,7 @@ class GemmaToolHarness:
                     decision=str(a.get("decision") or "APPROVE"),
                     notes=str(a.get("notes") or ""),
                     reviewer="GEMMA-PRIME",
+                    run_acceptance_check=bool(a.get("run_acceptance_check", False)),
                 )
                 append_sandbox_audit_log(
                     self.cfg,
