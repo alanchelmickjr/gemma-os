@@ -4,7 +4,10 @@ import dataclasses
 import json
 import os
 import shutil
+import threading
+import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Tuple
@@ -190,7 +193,8 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
         agent_state["status"] = "working"
         res_busy = hb.call_red_phone("Follow-up memory tuning task.", target="agy", wait_for_reply=False, timeout_sec=6.0)
         self.assertTrue(res_busy["ok"])
-        self.assertTrue(res_busy["answered"])
+        self.assertFalse(res_busy["answered"])
+        self.assertTrue(res_busy["queued"])
         self.assertEqual(res_busy["delivery"], "AUTO_QUEUED_RINGS_ON_IDLE")
         # Flip mock agent to idle and confirm background auto-dialer delivers the spooled call
         agent_state["status"] = "done"
@@ -234,6 +238,116 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
             self.assertIn("gemma_attention_audit", tools)
         finally:
             svc.close()
+
+    def _spool_bridge(self, states):
+        hb = HerdrOrchestrationBridge(self.cfg)
+        hb.is_available = lambda: True
+        sent = []
+        observed = {state: threading.Event() for state in ("blocked", "unknown", "done")}
+
+        def resolve(target):
+            state = states[target]
+            if state in observed:
+                observed[state].set()
+            return "pane-" + target, {"agent_status": state}
+
+        def run(args, **_kwargs):
+            self.assertEqual(args[:2], ["agent", "prompt"])
+            self.assertIn(states[args[2][5:]], ("idle", "done"))
+            sent.append(args)
+            return 0, "{}", ""
+
+        hb.resolve_target = resolve
+        hb.read_output = lambda *_args, **_kwargs: {"output": "Waiting for permission"}
+        hb._run_herdr = run
+
+        def finish():
+            for target in states:
+                states[target] = "done"
+            worker = hb._spool_worker
+            if worker:
+                worker.join(timeout=10)
+                self.assertFalse(worker.is_alive(), "Spool worker did not drain/retire")
+
+        self.addCleanup(shutil.rmtree, self.test_root, True)
+        self.addCleanup(finish)
+        return hb, sent, observed
+
+    def test_blocked_call_waits_for_approval_and_unknown_state_without_losing_message(self) -> None:
+        states = {"agy": "blocked"}
+        hb, sent, observed = self._spool_bridge(states)
+        delivered = threading.Event()
+        callbacks = []
+
+        def on_delivered(pane, call_id):
+            callbacks.append((pane, call_id))
+            delivered.set()
+
+        # Failure to scrape the approval prompt must not discard the queued call.
+        with mock.patch.object(hb, "_ensure_spool_worker"), mock.patch.object(
+            hb, "read_output", side_effect=OSError("temporary terminal read failure")
+        ):
+            result = hb.call_red_phone("Finish Cyber Wave scan", target="agy", on_delivered_cb=on_delivered)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["queued"])
+        self.assertFalse(result["answered"])
+        self.assertEqual(result["delivery"], "AUTO_QUEUED_WAITING_APPROVAL")
+        self.assertEqual(sent, [])
+        # Even after the normal busy deadline, an approval-blocked item is retained.
+        hb._spool_queue.queue[0]["deadline"] = time.monotonic() - 1
+        observed["blocked"].clear()
+        hb._ensure_spool_worker()
+        self.assertTrue(observed["blocked"].wait(3))
+        states["agy"] = "unknown"
+        self.assertTrue(observed["unknown"].wait(4))
+        self.assertEqual(sent, [])
+        states["agy"] = "done"
+        self.assertTrue(delivered.wait(4))
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Finish Cyber Wave scan", sent[0][3])
+        self.assertEqual(callbacks, [("pane-agy", result["call_id"])])
+        self.assertEqual(hb.list_red_phone_history()[-1]["status"], "DELIVERED_FROM_SPOOL")
+
+    def test_blocked_target_does_not_starve_another_agent_or_lose_calls_on_discovery_error(self) -> None:
+        states = {"agy": "blocked", "codex": "blocked"}
+        hb, sent, _observed = self._spool_bridge(states)
+        done = threading.Event()
+        with mock.patch.object(hb, "_ensure_spool_worker"):
+            hb.call_red_phone("Wait for agy", target="agy")
+            hb.call_red_phone("Finish email scan", target="codex", on_delivered_cb=lambda *_: done.set())
+        states["codex"] = "done"
+        resolve = hb.resolve_target
+        fail_once = [True]
+
+        def temporary_failure(target):
+            if fail_once:
+                fail_once.pop()
+                raise OSError("temporary Herdr discovery failure")
+            return resolve(target)
+
+        hb.resolve_target = temporary_failure
+        hb._ensure_spool_worker()
+        self.assertTrue(done.wait(4))
+        self.assertEqual([x[2] for x in sent], ["pane-codex"])
+        states["agy"] = "done"
+
+    def test_spool_does_not_replay_an_uncertain_delivery(self) -> None:
+        states = {"claude": "blocked"}
+        hb, sent, _observed = self._spool_bridge(states)
+        with mock.patch.object(hb, "_ensure_spool_worker"):
+            hb.call_red_phone("Review findings", target="claude")
+        attempts = []
+
+        def timeout_after_send(args, **_kwargs):
+            attempts.append(args)
+            return 1, "", "timeout after prompt was sent"
+
+        hb._run_herdr = timeout_after_send
+        states["claude"] = "done"
+        hb._ensure_spool_worker()
+        hb._spool_worker.join(timeout=5)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(hb.list_red_phone_history()[-1]["status"], "SPOOL_DELIVERY_UNCONFIRMED")
 
     def test_attention_tuning_relevance_gate_2hop_anti_drift_and_fidelity_audit(self) -> None:
         # 1. Negative cosine no longer spikes above zero, and high recall_count zero-overlap ghost loses to topical match
@@ -365,7 +479,7 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
         finally:
             svc.close()
 
-    def test_slash_agy_operator_purple_relay_and_reply_stream(self) -> None:
+    def test_slash_agents_operator_relay_queues_and_restores_status_and_reply(self) -> None:
         from gemma_os.socket_bridge import UnixSocketDaemon
         import time
 
@@ -382,12 +496,14 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
         hb = HerdrOrchestrationBridge(self.cfg, host_home_dir=fake_home)
         hb._allow_regular_file_socket_for_tests = True
         sent_prompts: List[str] = []
+        targets = {"agy": ("w7:p5", "w7:t4"), "codex": ("w7:p1", "w7:t1"), "claude": ("w7:p7", "w7:t6")}
+        states = {name: "idle" for name in targets}
 
         def _fake_herdr_relay(sub_args: List[str], *, timeout_sec: float = 10.0) -> Tuple[int, str, str]:
             if sub_args[:2] == ["tab", "list"]:
-                return 0, '{"result":{"tabs":[{"tab_id":"w7:t4","label":"agy"},{"tab_id":"w7:t1","label":"codex"}]}}', ""
+                return 0, json.dumps({"result": {"tabs": [{"tab_id": ids[1], "label": name} for name, ids in targets.items()]}}), ""
             if sub_args[:2] == ["agent", "list"]:
-                return 0, '{"result":{"agents":[{"agent":"agy","pane_id":"w7:p5","tab_id":"w7:t4","agent_status":"idle"}]}}', ""
+                return 0, json.dumps({"result": {"agents": [{"agent": name, "pane_id": ids[0], "tab_id": ids[1], "agent_status": states[name]} for name, ids in targets.items()]}}), ""
             if sub_args[:2] == ["agent", "prompt"]:
                 sent_prompts.append(sub_args[3])
                 return 0, '{"result":{"ok":true}}', ""
@@ -408,43 +524,58 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
         srv = GemmaOSDashboardServer(self.cfg, host="127.0.0.1", port=0, controller=ctrl)
         srv.start_in_background()
         try:
-            req = urllib.request.Request(
-                f"{srv.url}/api/chat",
-                data=json.dumps({"message": "/agy check SSD free space and git tree"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            self.assertTrue(payload["ok"])
-            res = payload["result"]
-            self.assertTrue(res["is_agent_relay"])
-            self.assertEqual(res["target"], "agy")
-            self.assertEqual(res["pane_id"], "w7:p5")
-            self.assertEqual(len(sent_prompts), 1)
-            self.assertIn("FROM ALAN VIA GEMMA-PRIME] check SSD free space and git tree", sent_prompts[0])
+            for index, (target, ids) in enumerate(targets.items()):
+                with self.subTest(target=target):
+                    states[target] = "blocked" if target == "codex" else "idle"
+                    req = urllib.request.Request(
+                        f"{srv.url}/api/chat",
+                        data=json.dumps({"message": f"/{target} check SSD free space and git tree"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(payload["ok"])
+                    res = payload["result"]
+                    self.assertTrue(res["is_agent_relay"])
+                    self.assertEqual(res["target"], target)
+                    self.assertEqual(res["pane_id"], ids[0])
+                    if target == "codex":
+                        self.assertTrue(res["queued"])
+                        self.assertFalse(res["answered"])
+                        self.assertEqual(len(sent_prompts), index)
+                        # A page reload while blocked must recover the honest queued status.
+                        with urllib.request.urlopen(f"{srv.url}/api/chat/history?limit=10", timeout=5.0) as resp:
+                            history = json.load(resp)["history"]["turns"]
+                        dispatch = next(t for t in history if t["turn_id"] == res["turn_id"])
+                        self.assertIn("not yet delivered or answered", dispatch["reply_text"])
+                    states[target] = "done"
 
-            # Wait briefly for daemon reply-stream watcher to capture agy's terminal response
-            deadline = time.monotonic() + 3.0
-            turns = []
-            while time.monotonic() < deadline:
-                turns = svc.handle("chat_history", {"limit": 10})["turns"]
-                if len(turns) >= 2:
-                    break
-                time.sleep(0.05)
-
-            self.assertEqual(len(turns), 2)
-            self.assertEqual(turns[0]["channel"], "GEMMA_TO_AGY")
-            self.assertIn("[ALAN VIA GEMMA -> AGY", turns[0]["user_text"])
-            self.assertEqual(turns[1]["channel"], "AGY_TO_GEMMA")
-            self.assertIn("SSD verified: 44G free on sda1", turns[1]["user_text"])
-            self.assertNotIn("────", turns[1]["user_text"])
+                    deadline = time.monotonic() + 4.0
+                    turns = []
+                    while time.monotonic() < deadline:
+                        turns = svc.handle("chat_history", {"limit": 10})["turns"]
+                        if len(turns) >= (index + 1) * 2:
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(len(sent_prompts), index + 1)
+                    self.assertIn("FROM ALAN VIA GEMMA-PRIME] check SSD free space and git tree", sent_prompts[-1])
+                    self.assertEqual(len(turns), (index + 1) * 2)
+                    self.assertEqual(turns[-2]["channel"], "GEMMA_TO_AGY")
+                    self.assertIn(f"[ALAN VIA GEMMA -> {target.upper()}", turns[-2]["user_text"])
+                    self.assertEqual(turns[-1]["channel"], "AGY_TO_GEMMA")
+                    self.assertIn("SSD verified: 44G free on sda1", turns[-1]["user_text"])
+                    self.assertNotIn("────", turns[-1]["user_text"])
 
             with urllib.request.urlopen(f"{srv.url}/", timeout=5.0) as hresp:
                 html = hresp.read().decode("utf-8")
             self.assertIn("prefillAgentSlash('/agy ')", html)
             self.assertIn("ALAN VIA GEMMA", html)
         finally:
+            for target in states:
+                states[target] = "done"
+            if hb._spool_worker:
+                hb._spool_worker.join(timeout=10)
             srv.shutdown()
             daemon.shutdown()
             svc.close()

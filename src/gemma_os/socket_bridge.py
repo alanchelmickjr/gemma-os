@@ -338,9 +338,12 @@ class GemmaOSService:
             )
             call_id = str(rp_res.get("call_id") or "RED_PHONE")
             tgt_up = target_ag.upper()
+            delivery_note = str(rp_res.get("note") or rp_res.get("error") or (
+                f"{tgt_up}@HERDR: {rp_res.get('delivery') or 'UNKNOWN'} ({call_id})"
+            ))
             turn_rec = self.graph.append_dialogue_turn(
                 user_text=f"[ALAN VIA GEMMA -> {tgt_up} • {call_id}] {clean_msg}",
-                reply_text="",
+                reply_text=delivery_note,
                 channel="GEMMA_TO_AGY",
                 now_epoch=dispatch_ep,
             )
@@ -354,11 +357,10 @@ class GemmaOSService:
                 "target": target_ag,
                 "pane_id": rp_res.get("pane_id"),
                 "delivery": rp_res.get("delivery"),
+                "queued": bool(rp_res.get("queued")),
+                "answered": bool(rp_res.get("answered")),
                 "clean_message": clean_msg,
-                "reply": (
-                    f"☎ Relayed to {tgt_up}@HERDR ({rp_res.get('pane_id') or 'spool'}) "
-                    f"[{call_id} • {rp_res.get('delivery')}]"
-                ),
+                "reply": delivery_note,
             }
 
         if method == "red_phone_to_gemma":

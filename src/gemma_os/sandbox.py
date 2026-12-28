@@ -1547,55 +1547,73 @@ class HerdrOrchestrationBridge:
             self._spool_worker.start()
 
     def _red_phone_spool_loop(self) -> None:
-        """Auto-delivers spooled Red Phone messages the moment a busy target agent hits idle/done."""
+        """Retry queued calls fairly; approval-blocked calls wait until the target is ready."""
         while True:
             try:
                 item = self._spool_queue.get(timeout=2.0)
             except queue.Empty:
-                return
+                # Pair retirement with _ensure_spool_worker so an enqueue during worker
+                # exit cannot leave a call stranded behind a still-alive thread.
+                with self._spool_lock:
+                    if not self._spool_queue.empty():
+                        continue
+                    self._spool_worker = None
+                    return
             try:
                 target = str(item.get("target") or "agy")
                 wire_msg = str(item.get("wire_message") or "")
                 call_id = str(item.get("call_id") or "")
                 eff_caller = str(item.get("caller") or "GEMMA-PRIME")
                 on_deliv = item.get("on_delivered_cb")
-                deadline = time.monotonic() + 300.0
-                delivered = False
-                while time.monotonic() < deadline:
-                    if not self.is_available():
-                        break
-                    pane_id, ag_info = self.resolve_target(target)
-                    st_now = str((ag_info or {}).get("agent_status") or "unknown").lower()
-                    if st_now in ("idle", "done", "unknown"):
+                deadline = item.setdefault("deadline", time.monotonic() + 300.0)
+                st_now = "unknown"
+                pane_id = ""
+                try:
+                    if self.is_available():
+                        pane_id, ag_info = self.resolve_target(target)
+                        st_now = str((ag_info or {}).get("agent_status") or "unknown").lower()
+                except (GateViolationError, OSError, ValueError) as exc:
+                    # Discovery can fail transiently; keep the call and re-check all
+                    # operator permissions on the next pass, without injecting input.
+                    append_sandbox_audit_log(self.cfg, f"red_phone spool waiting {call_id}: {exc}")
+                if st_now == "blocked":
+                    # Human approval may take longer than the normal busy timeout.
+                    deadline = item["deadline"] = time.monotonic() + 300.0
+                if pane_id and st_now in ("idle", "done"):
+                    # A command error may occur after delivery. Never replay an
+                    # uncertain send automatically and risk running a task twice.
+                    try:
                         rc, _, err = self._run_herdr(["agent", "prompt", pane_id, wire_msg], timeout_sec=12.0)
-                        if rc == 0:
-                            delivered = True
-                            self.record_red_phone_event(
-                                call_id=call_id,
-                                direction="GEMMA_TO_HERDR",
-                                caller=eff_caller,
-                                callee=f"{target} ({pane_id})",
-                                message=wire_msg,
-                                status="DELIVERED_FROM_SPOOL",
-                            )
-                            append_sandbox_audit_log(
-                                self.cfg, f"red_phone spool delivered {call_id} -> {target} ({pane_id})"
-                            )
-                            if callable(on_deliv):
-                                try:
-                                    on_deliv(pane_id, call_id)
-                                except Exception:
-                                    pass
-                            break
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        rc, err = -1, str(exc)
+                    status = "DELIVERED_FROM_SPOOL" if rc == 0 else "SPOOL_DELIVERY_UNCONFIRMED"
+                    self.record_red_phone_event(
+                        call_id=call_id,
+                        direction="GEMMA_TO_HERDR",
+                        caller=eff_caller,
+                        callee=f"{target} ({pane_id})",
+                        message=wire_msg,
+                        status=status,
+                        meta={"error": _truncate_and_scrub(err, 600)} if rc else None,
+                    )
+                    append_sandbox_audit_log(self.cfg, f"red_phone spool {status} {call_id} -> {target} ({pane_id})")
+                    if rc == 0 and callable(on_deliv):
+                        try:
+                            on_deliv(pane_id, call_id)
+                        except Exception:
+                            pass
+                elif time.monotonic() < deadline:
+                    # Rotate waiting calls so one blocked agent cannot starve others.
+                    self._spool_queue.put(item)
                     time.sleep(1.5)
-                if not delivered:
+                else:
                     self.record_red_phone_event(
                         call_id=call_id,
                         direction="GEMMA_TO_HERDR",
                         caller=eff_caller,
                         callee=target,
                         message=wire_msg,
-                        status="SPOOL_EXPIRED_IN_INBOX",
+                        status="SPOOL_EXPIRED_UNDELIVERED",
                     )
             finally:
                 self._spool_queue.task_done()
@@ -1610,13 +1628,12 @@ class HerdrOrchestrationBridge:
         timeout_sec: float = 75.0,
         on_delivered_cb: Optional[Callable[[str, str], None]] = None,
     ) -> Dict[str, Any]:
-        """White House Red Phone Hotline: rings Antigravity (agy) directly and ALWAYS gets through.
+        """Dispatch a Red Phone call, or queue it while its target is busy or blocked.
 
         - If `agy` is `idle` or `done`: rings immediately, optionally waits for completion, and returns
           `agy`'s clean terminal response in a single tool call (no separate `herdr_read` step needed).
-        - If `agy` is currently `working`: waits inline up to a short settle window, and if still busy,
-          spools into the background auto-dialer so `agy` receives and answers it the instant its active
-          turn completes (zero dropped calls, zero `ok: False` friction).
+        - Working targets get a short settle window before queueing.
+        - Blocked targets are queued without answering or bypassing their approval prompt.
         """
         clean_msg = (message or "").strip()
         if not clean_msg:
@@ -1666,23 +1683,12 @@ class HerdrOrchestrationBridge:
                     break
 
         if status_now in ("working", "blocked"):
-            # Never drop the call: spool for automatic delivery the instant agy becomes idle/done,
-            # and return recent terminal output so Gemma-Prime has immediate situational visibility!
-            snap = self.read_output(pane_id, lines=55)
-            if status_now == "working":
-                self._spool_queue.put(
-                    {
-                        "call_id": call_id,
-                        "target": eff_target,
-                        "caller": eff_caller,
-                        "wire_message": wire_msg,
-                        "on_delivered_cb": on_delivered_cb,
-                    }
-                )
-                self._ensure_spool_worker()
-                delivery = "AUTO_QUEUED_RINGS_ON_IDLE"
-            else:
-                delivery = "TARGET_BLOCKED_ON_PROMPT"
+            # A terminal snapshot is optional; failure must not discard the request.
+            try:
+                snap = self.read_output(pane_id, lines=55)
+            except (GateViolationError, OSError, ValueError):
+                snap = {}
+            delivery = "AUTO_QUEUED_WAITING_APPROVAL" if status_now == "blocked" else "AUTO_QUEUED_RINGS_ON_IDLE"
             self.record_red_phone_event(
                 call_id=call_id,
                 direction="GEMMA_TO_HERDR",
@@ -1692,6 +1698,16 @@ class HerdrOrchestrationBridge:
                 reply=snap.get("output", ""),
                 status=delivery,
             )
+            self._spool_queue.put(
+                {
+                    "call_id": call_id,
+                    "target": eff_target,
+                    "caller": eff_caller,
+                    "wire_message": wire_msg,
+                    "on_delivered_cb": on_delivered_cb,
+                }
+            )
+            self._ensure_spool_worker()
             append_sandbox_audit_log(
                 self.cfg, f"red_phone {call_id} -> {eff_target} ({pane_id}) status={status_now} ({delivery})"
             )
@@ -1701,12 +1717,14 @@ class HerdrOrchestrationBridge:
                 "target": eff_target,
                 "pane_id": pane_id,
                 "agent_status": status_now,
-                "answered": True,
+                "answered": False,
+                "queued": True,
                 "delivery": delivery,
                 "live_pane_tail": snap.get("output", ""),
                 "note": (
                     f"{eff_target} ({pane_id}) is currently '{status_now}'; your Red Phone message {call_id} is "
-                    "locked into the auto-dialer and will ring through automatically the instant its active turn completes."
+                    "queued in this running session, not yet delivered or answered. "
+                    "It will be sent when the agent reaches idle/done; any approval prompt must be resolved first."
                 ),
             }
 

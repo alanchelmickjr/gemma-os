@@ -3176,7 +3176,7 @@
       }
       // Color 3 (Verdigris Emerald): Antigravity reply / auto-spool ack
       if (rTxt) {
-        appendChatMessage("agy", "AGY ACK", rTxt, {
+        appendChatMessage("agy", "DELIVERY STATUS", rTxt, {
           epoch: ep,
           channel: ch,
           startFolded: isOlder,
@@ -3314,6 +3314,12 @@
           if (metaEl) {
             const paneTag = r.pane_id ? ` (${r.pane_id})` : "";
             metaEl.textContent = `${r.call_id || "HOTLINE"} \u2022 ${r.delivery || "DISPATCHED"}${paneTag}`;
+          }
+          if (r.reply) {
+            appendChatMessage("agy", "DELIVERY STATUS", r.reply, {
+              channel: "GEMMA_TO_AGY",
+              titleOverride: `${relayMatch[1].toUpperCase()}@HERDR`
+            });
           }
           return;
         }
