@@ -790,6 +790,7 @@ class AutonomousPulseEngine:
                     timeout_sec=self.cfg.http_request_timeout_seconds,
                     on_text_chunk=lambda _c: None,
                     should_abort=should_abort,
+                    cache_prompt=False,
                 )
         except Exception:
             with self.graph._lock:

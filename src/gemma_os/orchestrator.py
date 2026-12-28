@@ -207,8 +207,6 @@ class MasterOrchestrator:
             "--swa-full",
             "-cms",
             "512",
-            "--cache-reuse",
-            "256",
         ]
         if self.cfg.cpu_pinning_enabled:
             cmd.extend(

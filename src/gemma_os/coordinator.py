@@ -642,6 +642,7 @@ class CooperativeCoordinator:
         max_tokens: int,
         temperature: float,
         timeout_sec: float,
+        cache_prompt: bool = True,
     ) -> Dict[str, Any]:
         url = f"http://{host}:{port}/v1/chat/completions"
         payload = json.dumps(
@@ -649,7 +650,7 @@ class CooperativeCoordinator:
                 "messages": messages,
                 "max_tokens": max_tokens,
                 "temperature": temperature,
-                "cache_prompt": True,
+                "cache_prompt": bool(cache_prompt),
                 "chat_template_kwargs": {"enable_thinking": enable_thinking},
             }
         ).encode("utf-8")
@@ -673,6 +674,7 @@ class CooperativeCoordinator:
         timeout_sec: float,
         on_text_chunk: Optional[Callable[[str], None]] = None,
         should_abort: Optional[Callable[[], bool]] = None,
+        cache_prompt: bool = True,
     ) -> Dict[str, Any]:
         """Streams SSE tokens from llama-server, emitting spoken clauses mid-generation while guarding <tool_call>."""
         # Respect unit-test monkeypatches on self._post_chat_completion transparently
@@ -699,7 +701,7 @@ class CooperativeCoordinator:
                 "messages": messages,
                 "max_tokens": max_tokens,
                 "temperature": temperature,
-                "cache_prompt": True,
+                "cache_prompt": bool(cache_prompt),
                 "stream": True,
                 "timings_per_token": True,
                 "stream_options": {"include_usage": True},
@@ -1430,7 +1432,10 @@ class CooperativeCoordinator:
         frame = attention_frame or self.curate_pre_turn_frame(safe_message)
         tools_active = self.cfg.sandbox_tools_enabled if enable_sandbox_tools is None else bool(enable_sandbox_tools)
         ch = (channel or "TEXT").strip().upper()
-        if ch == "VOICE":
+        if not persist_to_stream and max_tokens <= 16:
+            # Explicit KV-prefix pre-warm (`max_tokens=1`) MUST stop after 1 token instead of clamping to 1024!
+            eff_max_tokens = max(1, int(max_tokens))
+        elif ch == "VOICE":
             eff_max_tokens = min(max_tokens, 420) if not enable_thinking else max(max_tokens, 1024)
         else:
             eff_max_tokens = max(max_tokens, 2560) if enable_thinking else max(max_tokens, 1024)
