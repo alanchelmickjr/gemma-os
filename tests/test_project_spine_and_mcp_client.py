@@ -511,6 +511,77 @@ class ProjectSpineAndMcpClientTest(unittest.TestCase):
             self.assertEqual(before_nodes, after_nodes)
             self.assertEqual(before_frames, after_frames)
             self.assertEqual(before_rc, after_rc)
+
+            # 6. Codex P1/P2 regressions:
+            # (a) Cannot claim lease on DONE or BACKLOG task!
+            with self.assertRaises(GateViolationError):
+                svc.coordinator.spine.claim_task_lease(sub1["task_id"], owner="WORKER_A")
+            backlog_t = svc.handle(
+                "task_create",
+                {"title": "Tomorrow Dexter task", "project_id": pid, "state": "BACKLOG"},
+            )["task"]
+            with self.assertRaises(GateViolationError):
+                svc.coordinator.spine.claim_task_lease(backlog_t["task_id"], owner="WORKER_A")
+
+            # (b) Task without WO cannot reach DONE without artifact_or_commit, or with unverified acceptance_check!
+            with self.assertRaises(GateViolationError):
+                svc.coordinator.spine.update_task(sub2["task_id"], state="DONE", actor="GEMMA_26B")
+            t_chk = svc.handle(
+                "task_create",
+                {
+                    "title": "Check-gated task",
+                    "project_id": pid,
+                    "acceptance_check": "false",
+                    "state": "READY",
+                },
+            )["task"]
+            with self.assertRaises(GateViolationError):
+                svc.coordinator.spine.update_task(
+                    t_chk["task_id"], state="DONE", artifact_or_commit="abc", actor="GEMMA_26B"
+                )
+
+            # (c) Reassignment requires explicit lease_token/attempt_id on submit_work_order!
+            wo2 = svc.handle(
+                "work_order_assign",
+                {"task_id": sub2["task_id"], "project_id": pid, "git_branch_required": "feat/pm-gate"},
+            )["work_order"]["work_order_id"]
+            c_old = svc.handle("work_order_claim", {"work_order_id": wo2, "claimed_by": "AGY@HERDR (old)"})
+            # Expire old lease and claim as second worker
+            svc.graph._conn.execute(
+                "UPDATE job_tasks SET lease_expires_epoch = 1.0 WHERE task_id = ?", (sub2["task_id"],)
+            )
+            svc.graph._conn.commit()
+            c_new = svc.handle("work_order_claim", {"work_order_id": wo2, "claimed_by": "AGY@HERDR (new)"})
+            # Omitting lease_token/attempt_id after reassignment MUST fail!
+            with self.assertRaises(GateViolationError):
+                svc.handle(
+                    "work_order_submit",
+                    {"work_order_id": wo2, "summary": "late old worker", "actor": "AGY@HERDR"},
+                )
+            # Stale token from old worker MUST fail!
+            with self.assertRaises(GateViolationError):
+                svc.handle(
+                    "work_order_submit",
+                    {
+                        "work_order_id": wo2,
+                        "summary": "late old worker",
+                        "lease_token": c_old["lease_token"],
+                        "actor": "AGY@HERDR (old)",
+                    },
+                )
+            # Valid active token from new worker succeeds!
+            sub_ok = svc.handle(
+                "work_order_submit",
+                {
+                    "work_order_id": wo2,
+                    "summary": "new worker clean",
+                    "commit_sha": "beef1234",
+                    "changed_paths": ["src/mission.py"],
+                    "lease_token": c_new["lease_token"],
+                    "actor": "AGY@HERDR (new)",
+                },
+            )
+            self.assertEqual(sub_ok["work_order"]["status"], "SUBMITTED")
         finally:
             svc.close()
 

@@ -304,9 +304,13 @@ class ConversationalSession:
 
         plasticity_ms = round((_time.monotonic() - t_plast0) * 1000.0, 2) if trained_realtime else 0.0
 
-        # Build fresh pre-turn AttentionFrame (<3ms) reflecting any brand-new belief revision
+        # Build fresh pre-turn AttentionFrame (<3ms) reflecting any brand-new belief revision.
+        # Defer recall reinforcement until _run_executive_turn_body packs & truncates recalls for TEXT/VOICE!
         t_frame0 = _time.monotonic()
-        frame = self.client.call("attention_frame", {"query": cleaned})
+        frame = self.client.call(
+            "attention_frame",
+            {"query": cleaned, "defer_reinforcement": self.reply_fn is None},
+        )
         session_frame_ms = round((_time.monotonic() - t_frame0) * 1000.0, 2)
         merged_upstream = dict(upstream_timings or {})
         merged_upstream["plasticity_ms"] = plasticity_ms

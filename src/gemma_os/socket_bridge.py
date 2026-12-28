@@ -695,6 +695,8 @@ class GemmaOSService:
                 active_symbols=p.get("active_symbols"),
                 write_lease_active=bool(p.get("write_lease_active", False)),
                 use_live_steward_if_up=p.get("use_live_steward_if_up"),
+                read_only=bool(p.get("read_only", False)),
+                defer_reinforcement=bool(p.get("defer_reinforcement", False)),
             )
 
         if method == "recall":
@@ -857,7 +859,7 @@ class GemmaOSService:
                 changed_paths=list(p.get("changed_paths") or []) if p.get("changed_paths") else None,
                 lease_token=p.get("lease_token"),
                 attempt_id=p.get("attempt_id"),
-                actor=str(p.get("actor") or "AGY@HERDR"),
+                actor=p.get("actor"),
             )
             wo_s = res_sub.get("work_order") or {}
             try:

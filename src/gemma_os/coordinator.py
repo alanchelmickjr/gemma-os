@@ -1533,7 +1533,7 @@ class CooperativeCoordinator:
             seen_norm_texts.add(norm_s)
             deduped_recalls.append(rc_cand)
         recalls_raw = deduped_recalls[:recall_cap]
-        if deferred_frame and persist_to_stream:
+        if persist_to_stream and "_reinforce_eligible_ids" in frame:
             elig_set = set(frame.get("_reinforce_eligible_ids") or [])
             admitted_ids = [
                 str(rc.get("node_id"))
