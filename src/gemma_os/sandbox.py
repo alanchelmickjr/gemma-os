@@ -20,6 +20,7 @@ import json
 import os
 import queue
 import re
+import signal
 import socket
 import stat
 import subprocess
@@ -190,6 +191,7 @@ class GemmaBubblewrapSandbox:
         cwd: Optional[str] = None,
         write_lease: Optional[WriteLease] = None,
         share_net: Optional[bool] = None,
+        expose_herdr: bool = True,
     ) -> Tuple[List[str], str]:
         if not os.path.isfile(self.cfg.bwrap_bin):
             raise FileNotFoundError(f"Bubblewrap binary not found at '{self.cfg.bwrap_bin}'")
@@ -314,7 +316,7 @@ class GemmaBubblewrapSandbox:
         herdr_bin_host = os.path.join(self.host_home_dir, ".local", "bin", "herdr")
         herdr_cfg_host = os.path.join(self.host_home_dir, ".config", "herdr")
         has_herdr_bridge = False
-        if os.path.isfile(herdr_bin_host):
+        if expose_herdr and os.path.isfile(herdr_bin_host):
             herdr_bin_real = os.path.realpath(herdr_bin_host)
             argv.extend(
                 [
@@ -326,7 +328,7 @@ class GemmaBubblewrapSandbox:
                     herdr_bin_host,
                 ]
             )
-        if os.path.isdir(herdr_cfg_host):
+        if expose_herdr and os.path.isdir(herdr_cfg_host):
             herdr_cfg_real = os.path.realpath(herdr_cfg_host)
             argv.extend(
                 [
@@ -446,6 +448,7 @@ class GemmaBubblewrapSandbox:
         timeout_sec: Optional[float] = None,
         write_lease: Optional[WriteLease] = None,
         share_net: Optional[bool] = None,
+        expose_herdr: bool = True,
     ) -> Dict[str, Any]:
         """Executes a shell command inside Gemma's Bubblewrap sandbox and returns scrubbed results."""
         if not command or not command.strip():
@@ -457,6 +460,7 @@ class GemmaBubblewrapSandbox:
             cwd=cwd,
             write_lease=write_lease,
             share_net=share_net,
+            expose_herdr=expose_herdr,
         )
         clean_env = {
             "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -471,28 +475,52 @@ class GemmaBubblewrapSandbox:
         bg_preexec = make_background_yield_preexec(self.cfg)
 
         def _bwrap_preexec() -> None:
+            try:
+                os.setsid()
+            except OSError:
+                pass
             if bg_preexec is not None:
                 bg_preexec()
             drop_all_process_capabilities_best_effort()
 
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            env=clean_env,
+            preexec_fn=_bwrap_preexec if os.name == "posix" else None,
+        )
         try:
-            proc = subprocess.run(
-                argv,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                env=clean_env,
-                timeout=eff_timeout,
-                preexec_fn=_bwrap_preexec if os.name == "posix" else None,
-                check=False,
-            )
-            rc = int(proc.returncode)
-            raw_out = proc.stdout.decode("utf-8", errors="replace")
-            raw_err = proc.stderr.decode("utf-8", errors="replace")
-        except subprocess.TimeoutExpired as exc:
+            out_bytes, err_bytes = proc.communicate(timeout=eff_timeout)
+            rc = int(proc.returncode if proc.returncode is not None else 0)
+            raw_out = (out_bytes or b"").decode("utf-8", errors="replace")
+            raw_err = (err_bytes or b"").decode("utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
             timed_out = True
             rc = 124
-            raw_out = (exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                out_bytes, _ = proc.communicate(timeout=2.0)
+            except Exception:
+                out_bytes = b""
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+            raw_out = (out_bytes or b"").decode("utf-8", errors="replace")
             raw_err = f"Command timed out after {eff_timeout:.1f}s inside Bubblewrap sandbox."
 
         dur_ms = round((time.monotonic() - t0) * 1000.0, 1)
@@ -2620,6 +2648,7 @@ class GemmaToolHarness:
                     assignee=str(a.get("assignee") or "GEMMA_26B"),
                     acceptance_check=a.get("acceptance_check"),
                     last_artifact=a.get("last_artifact") or a.get("artifact_or_commit"),
+                    actor=str(a.get("actor") or "GEMMA_26B"),
                 )
                 append_sandbox_audit_log(self.cfg, f"task_create {task['task_id']} ({task['state']}): {task['title']}")
                 if emit_to_stream:
@@ -2646,6 +2675,7 @@ class GemmaToolHarness:
                     note=a.get("note"),
                     artifact_or_commit=a.get("artifact_or_commit"),
                     lease_token=a.get("lease_token"),
+                    actor=str(a.get("actor") or "GEMMA_26B"),
                 )
                 append_sandbox_audit_log(self.cfg, f"task_update {task['task_id']} -> {task['state']}")
                 if emit_to_stream:

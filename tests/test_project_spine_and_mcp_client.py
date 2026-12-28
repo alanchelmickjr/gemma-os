@@ -242,6 +242,14 @@ class ProjectSpineAndMcpClientTest(unittest.TestCase):
             )
             self.assertTrue(updated["ok"])
             self.assertEqual(updated["spine"]["tasks"][0]["state"], "IN_PROGRESS")
+
+            # Operator clicking ✓ DONE button on dashboard (/api/spine sends actor='ALAN') succeeds without artifact!
+            done_ui = _http_post_json(
+                f"{srv.url}/api/spine",
+                {"action": "update_task", "task_id": tid, "state": "DONE"},
+            )
+            self.assertTrue(done_ui["ok"])
+            self.assertEqual(done_ui["spine"]["tasks"][0]["state"], "DONE")
         finally:
             srv.shutdown()
 
@@ -582,6 +590,114 @@ class ProjectSpineAndMcpClientTest(unittest.TestCase):
                 },
             )
             self.assertEqual(sub_ok["work_order"]["status"], "SUBMITTED")
+
+            # 7. Claude Stage-2 regressions:
+            # (a) Restricted repo_path in project_upsert (/etc, ~/.ssh, data_dir) MUST raise GateViolationError!
+            with self.assertRaises(GateViolationError):
+                svc.handle("project_upsert", {"name": "bad-etc", "repo_path": "/etc"})
+            with self.assertRaises(GateViolationError):
+                svc.handle("project_upsert", {"name": "bad-data", "repo_path": self.cfg.data_dir})
+
+            # (b) Acceptance check runs isolated inside bwrap (data_dir masked + read-only repo + --unshare-net)!
+            secret_probe = os.path.join(self.cfg.data_dir, "vault_probe.txt")
+            with open(secret_probe, "w", encoding="utf-8") as sfh:
+                sfh.write("TOP_SECRET")
+            t_bwrap = svc.handle(
+                "task_create",
+                {
+                    "title": "Verify bwrap acceptance isolation",
+                    "project_id": pid,
+                    "acceptance_check": (
+                        f"test ! -e {secret_probe} && test ! -w {repo_dir} && hostname | grep -q gemma-sandbox"
+                    ),
+                    "state": "READY",
+                },
+            )["task"]
+            wo_bw = svc.handle(
+                "work_order_assign",
+                {"task_id": t_bwrap["task_id"], "project_id": pid, "git_branch_required": "feat/pm-gate"},
+            )["work_order"]["work_order_id"]
+            c_bw = svc.handle("work_order_claim", {"work_order_id": wo_bw, "claimed_by": "AGY@HERDR"})
+            svc.handle(
+                "work_order_submit",
+                {
+                    "work_order_id": wo_bw,
+                    "summary": "Verify sandbox isolation",
+                    "commit_sha": "11223344",
+                    "changed_paths": ["src/clean.py"],
+                    "lease_token": c_bw["lease_token"],
+                },
+            )
+            rev_bw = svc.coordinator.tool_harness.execute_tool(
+                "work_order_review",
+                {"work_order_id": wo_bw, "decision": "APPROVE", "run_acceptance_check": True},
+            )
+            self.assertTrue(rev_bw["approved"], f"bwrap acceptance_check failed: {rev_bw}")
+
+            # (b2) Timeout inside bwrap kills entire process group so background grandchildren holding pipes cannot hang!
+            from gemma_os.sandbox import GemmaBubblewrapSandbox
+
+            sb_hang = GemmaBubblewrapSandbox(self.cfg).exec_command(
+                "(sleep 30 &); sleep 30",
+                timeout_sec=0.4,
+                share_net=False,
+                expose_herdr=False,
+            )
+            self.assertTrue(sb_hang["timed_out"])
+            self.assertEqual(sb_hang["return_code"], 124)
+            self.assertLess(sb_hang["duration_ms"], 3000.0)
+
+            # (c) Editing note/priority on an already-DONE task preserves completed_at_epoch & does not trip DONE gate!
+            orig_comp = rev_bw["task"]["completed_at_epoch"]
+            noted_done = svc.handle(
+                "task_update",
+                {"task_id": t_bwrap["task_id"], "note": "Post-completion audit note", "priority": "P2_NORMAL"},
+            )["task"]
+            self.assertEqual(noted_done["state"], "DONE")
+            self.assertEqual(noted_done["completed_at_epoch"], orig_comp)
+
+            # (d) Reopening a DONE task supersedes historical VERIFIED attempt so it cannot immediately flip back to DONE!
+            reopened = svc.handle(
+                "task_update",
+                {"task_id": t_bwrap["task_id"], "state": "READY", "acceptance_check": "false"},
+            )["task"]
+            self.assertEqual(reopened["state"], "READY")
+            with self.assertRaises(GateViolationError):
+                svc.coordinator.spine.update_task(
+                    t_bwrap["task_id"], state="DONE", artifact_or_commit="11223344", actor="GEMMA_26B"
+                )
+
+            # (e) Stale summary after CHANGES_REQUESTED + re-claim CANNOT approve a CLAIMED work order!
+            rej_wo2 = svc.handle(
+                "work_order_review",
+                {"work_order_id": wo2, "decision": "REQUEST_CHANGES", "notes": "Add one more assertion"},
+            )
+            self.assertFalse(rej_wo2["approved"])
+            reclaimed_wo2 = svc.handle("work_order_claim", {"work_order_id": wo2, "claimed_by": "AGY@HERDR (rev2)"})
+            self.assertEqual(reclaimed_wo2["work_order"]["status"], "CLAIMED")
+            premature_approve = svc.handle(
+                "work_order_review",
+                {"work_order_id": wo2, "decision": "APPROVE", "notes": "Premature approve while CLAIMED"},
+            )
+            self.assertFalse(premature_approve["approved"])
+            self.assertIn("SUBMITTED", premature_approve["gate_error"] or "")
+
+            # (f) Revoking a lease (IN_PROGRESS -> READY) resets CLAIMED work order -> QUEUED and blocks old worker submit!
+            svc.handle("task_update", {"task_id": sub2["task_id"], "state": "READY", "actor": "ALAN"})
+            with self.assertRaises(GateViolationError):
+                svc.handle(
+                    "work_order_submit",
+                    {"work_order_id": wo2, "summary": "revoked worker without token"},
+                )
+            with self.assertRaises(GateViolationError):
+                svc.handle(
+                    "work_order_submit",
+                    {
+                        "work_order_id": wo2,
+                        "summary": "revoked worker with revoked token",
+                        "lease_token": reclaimed_wo2["lease_token"],
+                    },
+                )
         finally:
             svc.close()
 

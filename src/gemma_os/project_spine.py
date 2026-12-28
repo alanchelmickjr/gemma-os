@@ -382,14 +382,87 @@ class ProjectJobSpine:
                 )
             eff_chk = (acceptance_check_override or cur_row["acceptance_check"] or "").strip()
             if eff_chk:
-                ver_row = self.graph._conn.execute(
-                    "SELECT 1 FROM task_attempts WHERE task_id = ? AND status = 'VERIFIED' AND verification_exit_code = 0 LIMIT 1",
-                    (tid,),
-                ).fetchone()
+                active_att = str(cur_row["active_attempt_id"] or "").strip()
+                if active_att:
+                    ver_row = self.graph._conn.execute(
+                        """
+                        SELECT artifact_sha FROM task_attempts
+                         WHERE task_id = ? AND attempt_id = ? AND status = 'VERIFIED' AND verification_exit_code = 0
+                         LIMIT 1
+                        """,
+                        (tid, active_att),
+                    ).fetchone()
+                else:
+                    ver_row = self.graph._conn.execute(
+                        """
+                        SELECT artifact_sha FROM task_attempts
+                         WHERE task_id = ? AND status = 'VERIFIED' AND verification_exit_code = 0
+                         ORDER BY updated_at_epoch DESC LIMIT 1
+                        """,
+                        (tid,),
+                    ).fetchone()
                 if ver_row is None:
                     raise GateViolationError(
-                        f"Unified Terminal DONE Gate blocked {tid}: task has acceptance_check configured without a VERIFIED exit-0 attempt"
+                        f"Unified Terminal DONE Gate blocked {tid}: task has acceptance_check configured without a current VERIFIED exit-0 attempt"
                     )
+                ver_sha = str(ver_row["artifact_sha"] or "").strip()
+                if ver_sha and artifact_or_commit and artifact_or_commit.strip() != ver_sha:
+                    raise GateViolationError(
+                        f"Unified Terminal DONE Gate blocked {tid}: artifact '{artifact_or_commit.strip()}' does not match verified attempt '{ver_sha}'"
+                    )
+
+    def _assert_safe_repo_path(self, repo_path: str) -> str:
+        raw = (repo_path or "").strip()
+        if not raw:
+            raise ValueError("Project 'repo_path' cannot be empty")
+        abs_p = os.path.abspath(raw)
+        if os.path.exists(abs_p):
+            real_p = os.path.realpath(abs_p)
+        else:
+            parent_real = os.path.realpath(os.path.dirname(abs_p))
+            real_p = os.path.join(parent_real, os.path.basename(abs_p))
+
+        forbidden_tokens = ("vault.aes256gcm", ".vault.key", "gos.sock", "codex_home_backup")
+        for cand in (abs_p, real_p):
+            parts = cand.split(os.sep)
+            for tok in forbidden_tokens:
+                if tok in parts or os.path.basename(cand) == tok:
+                    raise GateViolationError(f"Project repo_path '{repo_path}' touches protected credential boundary")
+
+        data_real = os.path.realpath(self.cfg.data_dir)
+        if real_p == data_real or real_p.startswith(data_real.rstrip(os.sep) + os.sep):
+            raise GateViolationError(f"Project repo_path '{repo_path}' cannot point inside GemmaOS data_dir")
+
+        host_home = os.path.abspath(os.path.expanduser("~"))
+        host_home_real = os.path.realpath(host_home)
+        for home_base in {host_home, host_home_real}:
+            hp = home_base.rstrip(os.sep) + os.sep
+            for cand in (abs_p, real_p):
+                if cand == home_base:
+                    raise GateViolationError(f"Project repo_path '{repo_path}' must be a specific repository subdirectory")
+                if cand.startswith(hp):
+                    first_seg = cand[len(hp) :].split(os.sep, 1)[0]
+                    if first_seg.startswith("."):
+                        raise GateViolationError(f"Project repo_path '{repo_path}' blocked: hidden dot-directory")
+
+        for sys_prefix in ("/etc", "/root", "/proc", "/sys", "/dev", "/tmp", "/var", "/boot", "/usr", "/bin", "/sbin"):
+            if real_p == sys_prefix or real_p.startswith(sys_prefix + os.sep):
+                raise GateViolationError(f"Project repo_path '{repo_path}' blocked: restricted system path '{sys_prefix}'")
+
+        storage_real = os.path.realpath(self.cfg.storage_root)
+        in_storage = real_p == storage_real or real_p.startswith(storage_real.rstrip(os.sep) + os.sep)
+        in_home_repo = False
+        for home_base in {host_home, host_home_real}:
+            hp = home_base.rstrip(os.sep) + os.sep
+            if abs_p.startswith(hp):
+                first_seg = abs_p[len(hp) :].split(os.sep, 1)[0]
+                if first_seg and not first_seg.startswith("."):
+                    in_home_repo = True
+        if not (in_storage or in_home_repo):
+            raise GateViolationError(
+                f"Project repo_path '{repo_path}' is outside authorized SSD storage_root or workspace directories"
+            )
+        return real_p
 
     def upsert_project(
         self,
@@ -410,7 +483,7 @@ class ProjectJobSpine:
         if st not in ("ACTIVE", "PAUSED", "ARCHIVED"):
             raise ValueError(f"Invalid project status '{status}'")
 
-        real_repo = os.path.realpath(repo_path) if os.path.exists(repo_path) else os.path.abspath(repo_path)
+        real_repo = self._assert_safe_repo_path(repo_path)
         branch, sha = _probe_git_branch_and_sha(real_repo) if os.path.isdir(real_repo) else (None, None)
         now_ts = time.time()
 
@@ -676,8 +749,30 @@ class ProjectJobSpine:
                 if depends_on is not None
                 else json.loads(cur["depends_on_json"] or "[]")
             )
+            was_done = str(cur["state"] or "").strip().upper() == "DONE"
+            transitioning_to_done = new_state == "DONE" and not was_done
+            reopening_from_done = was_done and new_state != "DONE"
+
+            new_art = (
+                scrub_potential_secrets(artifact_or_commit.strip())
+                if (artifact_or_commit and artifact_or_commit.strip())
+                else cur["last_artifact"]
+            )
+            new_check = (
+                scrub_potential_secrets(acceptance_check.strip())
+                if (acceptance_check and acceptance_check.strip())
+                else cur["acceptance_check"]
+            )
+            check_changed = str(new_check or "").strip() != str(cur["acceptance_check"] or "").strip()
+
+            if reopening_from_done or check_changed:
+                self.graph._conn.execute(
+                    "UPDATE task_attempts SET status = 'SUPERSEDED', updated_at_epoch = ? WHERE task_id = ? AND status = 'VERIFIED'",
+                    (now_ts, tid),
+                )
+
             unmet_deps = self._unfinished_prerequisites_locked(deps_clean)
-            if new_state == "DONE":
+            if transitioning_to_done or (new_state == "DONE" and (check_changed or depends_on is not None)):
                 self._assert_done_gate_locked(
                     cur,
                     actor=actor,
@@ -694,17 +789,10 @@ class ProjectJobSpine:
             elif new_state == "READY" and unmet_deps and state is not None:
                 new_state = "BLOCKED"
 
-            new_art = (
-                scrub_potential_secrets(artifact_or_commit.strip())
-                if (artifact_or_commit and artifact_or_commit.strip())
-                else cur["last_artifact"]
-            )
-            new_check = (
-                scrub_potential_secrets(acceptance_check.strip())
-                if (acceptance_check and acceptance_check.strip())
-                else cur["acceptance_check"]
-            )
-            comp_ts = now_ts if new_state == "DONE" else None
+            if new_state == "DONE":
+                comp_ts = (cur["completed_at_epoch"] or now_ts) if was_done else now_ts
+            else:
+                comp_ts = None
 
             base_desc = scrub_potential_secrets(description.strip()) if (description is not None and description.strip()) else cur["description"]
             new_desc = base_desc
@@ -713,7 +801,34 @@ class ProjectJobSpine:
                 stamp = time.strftime("%H:%M:%S", time.localtime(now_ts))
                 new_desc = f"{new_desc}\n[{stamp}] {safe_note}".strip() if new_desc else f"[{stamp}] {safe_note}"
 
+            revoke_lease = new_state in ("BACKLOG", "READY")
             clear_lease = new_state in ("DONE", "BACKLOG", "READY")
+            clear_active_att = revoke_lease or reopening_from_done
+            revoked_wos: List[str] = []
+            if revoke_lease:
+                self.graph._conn.execute(
+                    "UPDATE task_attempts SET status = 'SUPERSEDED', updated_at_epoch = ? WHERE task_id = ? AND status = 'ACTIVE'",
+                    (now_ts, tid),
+                )
+                claimed_wo_rows = self.graph._conn.execute(
+                    "SELECT work_order_id FROM work_orders WHERE task_id = ? AND status = 'CLAIMED'",
+                    (tid,),
+                ).fetchall()
+                revoked_wos = [str(r["work_order_id"]) for r in claimed_wo_rows]
+                if revoked_wos:
+                    self.graph._conn.execute(
+                        """
+                        UPDATE work_orders
+                           SET status = 'QUEUED',
+                               claimed_by = NULL,
+                               lease_token = NULL,
+                               attempt_id = NULL,
+                               updated_at_epoch = ?
+                         WHERE task_id = ? AND status = 'CLAIMED'
+                        """,
+                        (now_ts, tid),
+                    )
+
             self.graph._conn.execute(
                 """
                 UPDATE job_tasks
@@ -730,6 +845,7 @@ class ProjectJobSpine:
                        lease_owner = CASE WHEN ? THEN NULL ELSE lease_owner END,
                        lease_token = CASE WHEN ? THEN NULL ELSE lease_token END,
                        lease_expires_epoch = CASE WHEN ? THEN 0.0 ELSE lease_expires_epoch END,
+                       active_attempt_id = CASE WHEN ? THEN NULL ELSE active_attempt_id END,
                        updated_at_epoch = ?,
                        completed_at_epoch = ?
                  WHERE task_id = ?
@@ -748,13 +864,20 @@ class ProjectJobSpine:
                     1 if clear_lease else 0,
                     1 if clear_lease else 0,
                     1 if clear_lease else 0,
+                    1 if clear_active_att else 0,
                     now_ts,
                     comp_ts,
                     tid,
                 ),
             )
-            if new_state == "DONE":
+            if transitioning_to_done:
                 self._auto_unblock_dependents_locked(tid, now_ts)
+            for r_wo_id in revoked_wos:
+                r_wo_row = self.graph._conn.execute(
+                    "SELECT * FROM work_orders WHERE work_order_id = ?", (r_wo_id,)
+                ).fetchone()
+                if r_wo_row is not None:
+                    self._sync_inbox_files_locked(self._row_to_work_order(r_wo_row))
 
             run_status = "SUCCEEDED" if new_state == "DONE" else ("FAILED" if new_state == "BLOCKED" else "RUNNING")
             run_id = f"run_{uuid.uuid4().hex[:10]}"
@@ -1458,6 +1581,13 @@ class ProjectJobSpine:
         who = explicit_actor or "AGY@HERDR"
 
         def _validate_submit_ownership_locked(t_row: Any, wo_r: Any) -> Tuple[Optional[str], str]:
+            wo_status_up = str(wo_r["status"] or "").strip().upper()
+            if wo_status_up == "APPROVED":
+                raise GateViolationError(f"Work Order {wo_r['work_order_id']} is already APPROVED/closed")
+            if wo_status_up == "QUEUED":
+                raise GateViolationError(
+                    f"Work Order {wo_r['work_order_id']} is QUEUED (unclaimed or lease revoked); claim before submitting"
+                )
             eff_who = explicit_actor or str(wo_r["claimed_by"] or "AGY@HERDR").strip()[:48] or "AGY@HERDR"
             if t_row is None:
                 return None, eff_who
@@ -1469,6 +1599,15 @@ class ProjectJobSpine:
                 "SELECT COUNT(*) AS c FROM task_attempts WHERE task_id = ?", (str(t_row["task_id"]),)
             ).fetchone()
             att_cnt = int(att_cnt_row["c"]) if att_cnt_row else 0
+            sup_cnt_row = self.graph._conn.execute(
+                "SELECT COUNT(*) AS c FROM task_attempts WHERE task_id = ? AND status IN ('SUPERSEDED', 'EXPIRED')",
+                (str(t_row["task_id"]),),
+            ).fetchone()
+            sup_cnt = int(sup_cnt_row["c"]) if sup_cnt_row else 0
+            if sup_cnt > 0 and not active_tok:
+                raise GateViolationError(
+                    f"Lease on {wo_r['work_order_id']} ({t_row['task_id']}) was revoked or expired; re-claim before submitting"
+                )
             if att_cnt > 1 and not lease_token and not attempt_id:
                 raise GateViolationError(
                     f"Explicit lease_token or attempt_id is required on {wo_r['work_order_id']} after task reassignment/re-lease"
@@ -1631,9 +1770,9 @@ class ProjectJobSpine:
         verif_rc: Optional[int] = None
         verif_out = ""
         if want_approve:
-            if wo["status"] not in ("SUBMITTED",) and not (wo.get("submission_summary") or wo.get("commit_sha")):
+            if wo["status"] != "SUBMITTED":
                 gate_ok = False
-                gate_err = f"Work Order {wo['work_order_id']} has not been SUBMITTED with evidence yet (status={wo['status']})"
+                gate_err = f"Work Order {wo['work_order_id']} must be in SUBMITTED status before approval (status={wo['status']})"
             if gate_ok:
                 gate = SubagentWorkOrderGate(self.cfg)
                 order_obj = SubagentWorkOrder(
@@ -1661,33 +1800,40 @@ class ProjectJobSpine:
                     gate_err = str(exc)
 
             if gate_ok and run_acceptance_check and wo.get("acceptance_check"):
-                StorageBoundaryGate(self.cfg).assert_allowed_storage_path(
-                    self.cfg.tmp_dir, purpose="run work order acceptance check TMPDIR on SSD"
-                )
-                os.makedirs(self.cfg.tmp_dir, exist_ok=True)
-                env = dict(os.environ)
-                env["TMPDIR"] = self.cfg.tmp_dir
+                from .sandbox import GemmaBubblewrapSandbox
+
                 try:
-                    proc = subprocess.run(
-                        str(wo["acceptance_check"]),
-                        shell=True,
-                        cwd=repo_path if os.path.isdir(repo_path) else None,
-                        env=env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        timeout=120.0,
-                        check=False,
+                    safe_repo = self._assert_safe_repo_path(repo_path)
+                    StorageBoundaryGate(self.cfg).assert_allowed_storage_path(
+                        self.cfg.sandbox_tmp_dir, purpose="run work order acceptance check TMPDIR in bwrap on SSD"
                     )
-                    verif_rc = int(proc.returncode)
-                    verif_out = scrub_potential_secrets(proc.stdout.decode("utf-8", errors="replace")[-1600:])
-                    if verif_rc != 0:
+                    sb = GemmaBubblewrapSandbox(self.cfg)
+                    sb_res = sb.exec_command(
+                        str(wo["acceptance_check"]),
+                        cwd=safe_repo if os.path.isdir(safe_repo) else None,
+                        timeout_sec=120.0,
+                        write_lease=None,
+                        share_net=False,
+                        expose_herdr=False,
+                    )
+                    verif_rc = int(sb_res["return_code"])
+                    combined_out = "\n".join(
+                        part
+                        for part in (
+                            str(sb_res.get("stdout") or "").strip(),
+                            str(sb_res.get("stderr") or "").strip(),
+                        )
+                        if part
+                    )
+                    verif_out = scrub_potential_secrets(combined_out[-1600:])
+                    if verif_rc != 0 or not sb_res.get("ok", False):
                         gate_ok = False
-                        gate_err = f"Acceptance check exited {verif_rc}: {verif_out[-240:].strip()}"
-                except (OSError, subprocess.SubprocessError) as exc:
+                        gate_err = f"Acceptance check exited {verif_rc} in bwrap sandbox: {verif_out[-240:].strip()}"
+                except (GateViolationError, OSError, subprocess.SubprocessError, ValueError) as exc:
                     verif_rc = -1
                     verif_out = scrub_potential_secrets(str(exc))
                     gate_ok = False
-                    gate_err = f"Acceptance check execution error: {verif_out[:220]}"
+                    gate_err = f"Acceptance check sandbox gate error: {verif_out[:220]}"
 
         final_approved = bool(want_approve and gate_ok)
         new_wo_status = "APPROVED" if final_approved else "CHANGES_REQUESTED"
@@ -1736,11 +1882,19 @@ class ProjectJobSpine:
                        lease_owner = NULL,
                        lease_token = NULL,
                        lease_expires_epoch = 0.0,
+                       active_attempt_id = CASE WHEN ? THEN COALESCE(?, active_attempt_id) ELSE NULL END,
                        updated_at_epoch = ?,
                        completed_at_epoch = ?
                  WHERE task_id = ?
                 """,
-                (new_task_state, now_ts, now_ts if final_approved else None, tid),
+                (
+                    new_task_state,
+                    1 if final_approved else 0,
+                    reviewed_attempt_id,
+                    now_ts,
+                    now_ts if final_approved else None,
+                    tid,
+                ),
             )
             if reviewed_attempt_id:
                 ran_and_passed = bool(final_approved and (verif_rc == 0 or not wo.get("acceptance_check")))

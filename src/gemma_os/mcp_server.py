@@ -707,6 +707,8 @@ class GemmaOSMcpServer:
                 # Never allow external MCP callers to self-grant a WriteLease outside an approved Work Order
                 tool_args.pop("write_granted", None)
                 tool_args.pop("allowed_paths", None)
+            elif tool_name in ("gemma_task_create", "gemma_task_update"):
+                tool_args.setdefault("actor", "AGY@HERDR")
             rpc_method = _TOOL_TO_RPC_METHOD.get(tool_name)
             if not rpc_method:
                 return {
