@@ -149,6 +149,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="status",
         choices=["status", "arm", "disarm", "poll-mail", "ingest"],
     )
+    p_pulse.add_argument("--triage", action="store_true", help="Immediately run Steward E4B + 26B triage on ingested items")
+    p_pulse.add_argument("--no-evaluate", action="store_true", help="Skip immediate 26B evaluation when --triage is set")
+
+    p_pingest = sub.add_parser("pulse-ingest", help="Zero-latency push callback: ingest data/intake/inbox/ & triage immediately")
+    p_pingest.add_argument("--no-evaluate", action="store_true", help="Run E4B triage only and defer 26B evaluation to gemma-pulse")
 
     p_chat = sub.add_parser("chat", help="Interactive conversational REPL with automatic real-time correction plasticity")
     p_chat.add_argument("--think", action="store_true", help="Enable Gemma 4 native thinking trace")
@@ -459,7 +464,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif args.pulse_action == "poll-mail":
             _print_json(client.call("pulse_set_controls", {"request_mail_poll": True}))
         elif args.pulse_action == "ingest":
-            _print_json(client.call("pulse_ingest_inbox"))
+            if getattr(args, "triage", False):
+                _print_json(
+                    client.call(
+                        "pulse_ingest_and_triage",
+                        {"triage": True, "evaluate": not bool(getattr(args, "no_evaluate", False))},
+                    )
+                )
+            else:
+                _print_json(client.call("pulse_ingest_inbox"))
+    elif args.cmd == "pulse-ingest":
+        _print_json(
+            client.call(
+                "pulse_ingest_and_triage",
+                {"triage": True, "evaluate": not bool(getattr(args, "no_evaluate", False))},
+            )
+        )
     return 0
 
 

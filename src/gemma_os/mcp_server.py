@@ -533,6 +533,27 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "gemma_pulse_ingest",
+        "description": (
+            "Zero-latency push callback for Codex/subagents: immediately ingests files dropped into "
+            "data/intake/inbox/ (plus optional inline `items`), runs Steward E4B triage and Gemma-Prime 26B "
+            "evaluation, and promotes shortlisted candidates & priority/deadline emails into SalienceMemoryGraph."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "description": "Optional inline mail/resume objects ({source_kind, sender, subject, candidate_name, raw_text}).",
+                    "items": {"type": "object"},
+                },
+                "triage": {"type": "boolean", "description": "Run Lane-P1 Steward E4B triage immediately (default: true)."},
+                "evaluate": {"type": "boolean", "description": "Run Lane-P2 Gemma-Prime 26B evaluation & memory promotion immediately (default: true)."},
+                "max_items": {"type": "integer", "description": "Max queued items to process synchronously (default: 8)."},
+            },
+        },
+    },
+    {
         "name": "gemma_recurring_loops",
         "description": "List, upsert, toggle, or immediately run Gemma-Prime's standing autonomous recurring loops (e.g. LOOP-MAIL-HOURLY every 3600s via codex).",
         "inputSchema": {
@@ -593,6 +614,7 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_red_phone": "red_phone_to_gemma",
     "gemma_attention_audit": "attention_audit",
     "gemma_pulse_status": "pulse_status",
+    "gemma_pulse_ingest": "pulse_ingest_and_triage",
     "gemma_recurring_loops": "pulse_recurring_loops",
 }
 

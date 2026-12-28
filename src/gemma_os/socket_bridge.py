@@ -253,7 +253,24 @@ class GemmaOSService:
             return {"ok": True, "created": created, "pulse": self.pulse.get_status()}
 
         if method == "pulse_ingest_inbox":
+            if bool(p.get("triage", False)) or bool(p.get("evaluate", False)) or p.get("items"):
+                return self.pulse.ingest_and_triage_now(
+                    inline_items=list(p.get("items") or []),
+                    run_triage=bool(p.get("triage", True)),
+                    run_evaluate=bool(p.get("evaluate", False)),
+                    max_items=int(p.get("max_items", 8)),
+                    should_abort=should_abort,
+                )
             return self.pulse.ingest_inbox_directory()
+
+        if method == "pulse_ingest_and_triage":
+            return self.pulse.ingest_and_triage_now(
+                inline_items=list(p.get("items") or []),
+                run_triage=True if "triage" not in p else bool(p.get("triage")),
+                run_evaluate=True if "evaluate" not in p else bool(p.get("evaluate")),
+                max_items=int(p.get("max_items", 8)),
+                should_abort=should_abort,
+            )
 
         if method == "pulse_triage_next":
             return self.pulse.triage_next_item(should_abort=should_abort)
