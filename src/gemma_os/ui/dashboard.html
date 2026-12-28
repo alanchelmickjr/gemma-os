@@ -571,6 +571,9 @@
     border-left: 3px solid #ff945c;
     box-shadow: inset 0 0 12px rgba(255, 148, 92, 0.09);
   }
+  .teletype-log.direct-only .msg-card.bg-agent-chatter {
+    display: none !important;
+  }
 
   .msg-header {
     display: flex;
@@ -1569,6 +1572,7 @@
           <button class="brass-btn active" id="btnVoiceWake" onclick="triggerVoice('toggle_wake')" title="Require 'Hello Gemma-Prime' wakeword before responding">WAKE: ON</button>
           <button class="brass-btn ghost" id="btnVoiceShush" onclick="triggerVoice('sleep')" title="Stop active TTS speech immediately and put Gemma-Prime into WAKE_STANDBY sleep">&#9632; STOP / SLEEP</button>
           <button class="brass-btn ghost" id="btnVoiceMute" onclick="triggerVoice('toggle_mute')" title="Hard-mute or unmute PowerConf Microphone &amp; stop audio (Red Ring LED)">MUTE: OFF</button>
+          <button class="brass-btn active" id="btnCommFilter" onclick="toggleAgentChatterFilter()" title="Toggle background Gemma &lt;-&gt; Subagent &amp; Autonomous Pulse stream visibility (Alan's /agy relays always stay visible)">COMM: ALL</button>
         </div>
       </div>
 
@@ -1898,6 +1902,11 @@
   let lastTimelineEpoch = null;
   const renderedTurnIds = new Set();
   const turnCardsById = new Map();
+  const operatorRelayCallIds = new Set();
+  let showAllAgentComm = true;
+  try {
+    showAllAgentComm = (window.localStorage.getItem("gemma_comm_filter") !== "DIRECT");
+  } catch (_e) {}
   const pipelineTurnsById = new Map();
   const pipelineTurnOrder = [];
 
@@ -3029,7 +3038,9 @@
     dismissWelcomeBalloonSoon(1200);
 
     const div = document.createElement("div");
-    div.className = `msg-card ${role}` + (options.ephemeral ? " ephemeral" : "");
+    div.className = `msg-card ${role}`
+      + (options.ephemeral ? " ephemeral" : "")
+      + (options.isBgAgentChatter ? " bg-agent-chatter" : "");
     const title = options.titleOverride || _ROLE_TITLES[role] || "GEMMA-OS";
     const clock = new Date(epochSec * 1000).toLocaleTimeString();
     const isHotlineRole = (role === "agy" || role === "gemma-to-agy");
@@ -3120,14 +3131,18 @@
 
     if (ch === "RED_PHONE" || ch === "AGY_TO_GEMMA") {
       // Color 3 (Verdigris Emerald): the replying agent -> Gemma-Prime
-      const replyingAgent = uTxt.match(/^\[([A-Z0-9_-]+)@HERDR REPLY\b/i);
+      const replyingAgent = uTxt.match(/^\[([A-Z0-9_-]+)@HERDR REPLY(?:\s*->\s*(RP-[A-Z0-9_-]+))?\b/i);
+      const replyCid = (replyingAgent && replyingAgent[2]) ? replyingAgent[2].toUpperCase() : "";
+      const isOpReply = Boolean(replyCid && operatorRelayCallIds.has(replyCid));
       if (uTxt) {
         appendChatMessage("agy", ch === "RED_PHONE" ? "RED PHONE" : "WORK ORDER", stripHotlineWirePrefix(uTxt), {
           epoch: ep,
           channel: ch,
           titleOverride: replyingAgent ? `\u260E ${replyingAgent[1].toUpperCase()}@HERDR \u2192 GEMMA` : null,
           startFolded: isOlder,
-          skipScroll: Boolean(skipScroll)
+          skipScroll: Boolean(skipScroll),
+          isOperatorRelay: isOpReply,
+          isBgAgentChatter: !isOpReply
         });
       }
       // Color 4 (Aetheric Violet): Gemma-Prime -> Antigravity
@@ -3138,7 +3153,8 @@
           startFolded: isOlder,
           skipScroll: Boolean(skipScroll),
           turnId: tid,
-          pipelineTimings: tr.pipeline_timings || null
+          pipelineTimings: tr.pipeline_timings || null,
+          isBgAgentChatter: !isOpReply
         });
       }
       return true;
@@ -3153,7 +3169,8 @@
           channel: ch,
           startFolded: isOlder,
           skipScroll: Boolean(skipScroll),
-          turnId: tid
+          turnId: tid,
+          isBgAgentChatter: true
         });
       }
       return true;
@@ -3162,8 +3179,11 @@
     if (ch === "GEMMA_TO_AGY") {
       // Color 4 (Aetheric Violet): Gemma-Prime (or Alan via Gemma-Prime `/agy`) -> Herdr Agent
       const dispatchTarget = uTxt.match(/^\[(?:ALAN VIA GEMMA\s*->\s*|RP-[^\]]*?->\s*)([A-Z0-9_-]+)/i);
+      const opMatch = uTxt.match(/^\[ALAN VIA GEMMA\s*->\s*([A-Z0-9_-]+)(?:\s*\u2022\s*([^\]]+))?\]/i);
+      if (opMatch && opMatch[2]) {
+        operatorRelayCallIds.add(opMatch[2].trim().toUpperCase());
+      }
       if (uTxt) {
-        const opMatch = uTxt.match(/^\[ALAN VIA GEMMA\s*->\s*([A-Z0-9_-]+)(?:\s*\u2022\s*([^\]]+))?\]/i);
         const tgtName = opMatch ? opMatch[1].toUpperCase() : "";
         const callBadge = opMatch ? `${opMatch[2] ? opMatch[2].trim() + " \u2022 " : ""}ALAN \u2192 ${tgtName}` : "AGENT DISPATCH";
         const customTitle = opMatch ? `\u260E ALAN VIA GEMMA \u2192 ${tgtName}@HERDR` : null;
@@ -3174,7 +3194,8 @@
           skipScroll: Boolean(skipScroll),
           turnId: tid,
           titleOverride: customTitle,
-          isOperatorRelay: Boolean(opMatch)
+          isOperatorRelay: Boolean(opMatch),
+          isBgAgentChatter: !opMatch
         });
       }
       // Color 3 (Verdigris Emerald): Antigravity reply / auto-spool ack
@@ -3184,7 +3205,8 @@
           channel: ch,
           titleOverride: dispatchTarget ? `${dispatchTarget[1].toUpperCase()}@HERDR` : "AGENT DELIVERY",
           startFolded: isOlder,
-          skipScroll: Boolean(skipScroll)
+          skipScroll: Boolean(skipScroll),
+          isBgAgentChatter: !opMatch
         });
       }
       return true;
@@ -3314,15 +3336,23 @@
 
         if (r.is_agent_relay && relayCard) {
           if (r.turn_id) turnCardsById.set(Number(r.turn_id), relayCard);
+          if (r.call_id) operatorRelayCallIds.add(String(r.call_id).toUpperCase());
+          const relayOk = (r.ok !== false);
           const metaEl = relayCard.querySelector(".msg-meta-text");
           if (metaEl) {
             const paneTag = r.pane_id ? ` (${r.pane_id})` : "";
-            metaEl.textContent = `${r.call_id || "HOTLINE"} \u2022 ${r.delivery || "DISPATCHED"}${paneTag}`;
+            const statusLbl = relayOk ? (r.delivery || "DISPATCHED") : (r.delivery || "DELIVERY FAILED");
+            metaEl.textContent = `${r.call_id || "HOTLINE"} \u2022 ${statusLbl}${paneTag}`;
           }
-          if (r.reply) {
+          if (!relayOk) {
+            appendChatMessage("gemma", "RELAY FAULT", r.reply || "Agent hotline delivery failed.", {
+              channel: "TEXT"
+            });
+          } else if (r.reply) {
             appendChatMessage("agy", "DELIVERY STATUS", r.reply, {
               channel: "GEMMA_TO_AGY",
-              titleOverride: `${relayMatch[1].toUpperCase()}@HERDR`
+              titleOverride: `${relayMatch[1].toUpperCase()}@HERDR`,
+              isOperatorRelay: true
             });
           }
           return;
@@ -3381,6 +3411,24 @@
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
     autoResizeChatInput();
+  }
+
+  function applyCommFilterUI() {
+    const log = document.getElementById("chatLog");
+    const btn = document.getElementById("btnCommFilter");
+    if (log) log.classList.toggle("direct-only", !showAllAgentComm);
+    if (btn) {
+      btn.textContent = showAllAgentComm ? "COMM: ALL" : "COMM: DIRECT";
+      btn.className = showAllAgentComm ? "brass-btn active" : "brass-btn ghost";
+    }
+  }
+
+  function toggleAgentChatterFilter() {
+    showAllAgentComm = !showAllAgentComm;
+    try {
+      window.localStorage.setItem("gemma_comm_filter", showAllAgentComm ? "ALL" : "DIRECT");
+    } catch (_e) {}
+    applyCommFilterUI();
   }
 
   function toggleThinking() {
@@ -3504,6 +3552,7 @@
     }
   });
 
+  applyCommFilterUI();
   loadChatHistory().then(() => {
     refreshTelemetry();
     refreshSpineBoard(false);

@@ -856,6 +856,68 @@ class HerdrOrchestrationBridge:
     _call_seq_lock = threading.Lock()
     _call_seq = 0
 
+    @staticmethod
+    def extract_clean_agent_reply_after_call_id(raw_pane_text: str, call_id: str, clean_msg: str) -> str:
+        """Extracts only the newly rendered agent response after `[RED PHONE <call_id> FROM ...]`."""
+        if not raw_pane_text or not call_id:
+            return ""
+        # Anchor strictly on the prompt header (`[RED PHONE <call_id> FROM `) so an agent answer
+        # that quotes `call_id` inside its text never truncates the extracted reply.
+        header_prefix = f"[RED PHONE {call_id} FROM "
+        idx = raw_pane_text.rfind(header_prefix)
+        if idx == -1:
+            idx = raw_pane_text.rfind(f"[RED PHONE {call_id}")
+        if idx == -1:
+            return ""
+        after_anchor = raw_pane_text[idx:]
+        header_end = after_anchor.find("]")
+        if header_end == -1 or not clean_msg.strip():
+            return ""
+        payload = after_anchor[header_end + 1:]
+        # Terminal wrapping can split a long prompt anywhere, even inside a word.
+        # Match the complete echoed request before treating later text as a reply.
+        prompt_pattern = r"\s*" + r"\s*".join(re.escape(c) for c in clean_msg if not c.isspace())
+        echoed_prompt = re.match(prompt_pattern, payload)
+        if echoed_prompt is None:
+            return ""
+        lines = payload[echoed_prompt.end():].splitlines()
+
+        cleaned_lines: List[str] = []
+        chrome_prefixes = (
+            "────",
+            "════",
+            "━━",
+            "› Ask Codex",
+            "← for agents",
+            "⏵⏵ ",
+            "⏸ plan mode",
+            "✔ Update installed",
+            "✻ Cooked for",
+            "✻ Cogitated for",
+            "✻ Worked for",
+            "▸ Worked for",
+            "? for shortcuts",
+        )
+        chrome_substrings = (
+            "% context left",
+            "GPT-5",
+            "GPT-6",
+            "Claude Opus",
+        )
+        for ln in lines:
+            s = ln.rstrip()
+            st = s.strip()
+            if not st:
+                if cleaned_lines and cleaned_lines[-1] != "":
+                    cleaned_lines.append("")
+                continue
+            if st in ("❯", "›", ">") or any(st.startswith(p) for p in chrome_prefixes):
+                continue
+            if any(sub in st for sub in chrome_substrings) and ("~/" in st or "·" in st or "•" in st):
+                continue
+            cleaned_lines.append(s)
+        return "\n".join(cleaned_lines).strip()[:2800]
+
     def __init__(self, cfg: GemmaOSConfig, host_home_dir: Optional[str] = None) -> None:
         self.cfg = cfg
         self.host_home_dir = os.path.abspath(host_home_dir or os.path.expanduser("~"))
@@ -867,6 +929,7 @@ class HerdrOrchestrationBridge:
         self._allow_regular_file_socket_for_tests = False
         self._spool_lock = threading.Lock()
         self._spool_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self._pending_spool_keys: Dict[Tuple[str, str], str] = {}
         self._spool_worker: Optional[threading.Thread] = None
 
     @property
@@ -1564,6 +1627,7 @@ class HerdrOrchestrationBridge:
                 wire_msg = str(item.get("wire_message") or "")
                 call_id = str(item.get("call_id") or "")
                 eff_caller = str(item.get("caller") or "GEMMA-PRIME")
+                dedup_key = item.get("dedup_key")
                 on_deliv = item.get("on_delivered_cb")
                 deadline = item.setdefault("deadline", time.monotonic() + 300.0)
                 st_now = "unknown"
@@ -1581,6 +1645,10 @@ class HerdrOrchestrationBridge:
                     # long. Only unavailable/unknown targets consume the retry budget.
                     deadline = item["deadline"] = time.monotonic() + 300.0
                 if pane_id and st_now in ("idle", "done"):
+                    if isinstance(dedup_key, tuple):
+                        with self._spool_lock:
+                            if self._pending_spool_keys.get(dedup_key) == call_id:
+                                self._pending_spool_keys.pop(dedup_key, None)
                     # A command error may occur after delivery. Never replay an
                     # uncertain send automatically and risk running a task twice.
                     try:
@@ -1608,6 +1676,10 @@ class HerdrOrchestrationBridge:
                     self._spool_queue.put(item)
                     time.sleep(1.5)
                 else:
+                    if isinstance(dedup_key, tuple):
+                        with self._spool_lock:
+                            if self._pending_spool_keys.get(dedup_key) == call_id:
+                                self._pending_spool_keys.pop(dedup_key, None)
                     self.record_red_phone_event(
                         call_id=call_id,
                         direction="GEMMA_TO_HERDR",
@@ -1684,12 +1756,40 @@ class HerdrOrchestrationBridge:
                     break
 
         if status_now in ("working", "blocked"):
+            delivery = "AUTO_QUEUED_WAITING_APPROVAL" if status_now == "blocked" else "AUTO_QUEUED_RINGS_ON_IDLE"
+            norm_msg_sig = re.sub(r"\s+", " ", clean_msg).strip().lower()[:220]
+            dedup_key = (f"{eff_caller.upper()}->{pane_id}", norm_msg_sig)
+            with self._spool_lock:
+                existing_cid = self._pending_spool_keys.get(dedup_key)
+                if existing_cid is None and eff_caller.upper() == "GEMMA-PRIME":
+                    # Prevent autonomous/Gemma retry loops from stacking >1 queued call onto the same busy pane
+                    for (k_target, _k_sig), k_cid in self._pending_spool_keys.items():
+                        if k_target == f"GEMMA-PRIME->{pane_id}":
+                            existing_cid = k_cid
+                            break
+                if existing_cid is not None:
+                    return {
+                        "ok": True,
+                        "call_id": existing_cid,
+                        "coalesced_into": existing_cid,
+                        "target": eff_target,
+                        "pane_id": pane_id,
+                        "agent_status": status_now,
+                        "answered": False,
+                        "queued": True,
+                        "delivery": delivery,
+                        "note": (
+                            f"{eff_target} ({pane_id}) is still '{status_now}' and already has queued Red Phone call "
+                            f"{existing_cid} waiting to ring on idle; duplicate retry suppressed. Wait for completion."
+                        ),
+                    }
+                self._pending_spool_keys[dedup_key] = call_id
+
             # A terminal snapshot is optional; failure must not discard the request.
             try:
                 snap = self.read_output(pane_id, lines=55)
             except (GateViolationError, OSError, ValueError):
                 snap = {}
-            delivery = "AUTO_QUEUED_WAITING_APPROVAL" if status_now == "blocked" else "AUTO_QUEUED_RINGS_ON_IDLE"
             self.record_red_phone_event(
                 call_id=call_id,
                 direction="GEMMA_TO_HERDR",
@@ -1705,6 +1805,7 @@ class HerdrOrchestrationBridge:
                     "target": eff_target,
                     "caller": eff_caller,
                     "wire_message": wire_msg,
+                    "dedup_key": dedup_key,
                     "on_delivered_cb": on_delivered_cb,
                 }
             )
@@ -1736,7 +1837,7 @@ class HerdrOrchestrationBridge:
         rc, out, err = self._run_herdr(cmd, timeout_sec=eff_timeout + 3.0)
         # A fire-and-forget dispatch has no answer yet. Scraping immediately can
         # surface an unrelated previous turn as this call's response.
-        snap_after = self.read_output(pane_id, lines=90) if rc == 0 and wait_for_reply else {"output": ""}
+        snap_after = self.read_output(pane_id, lines=110) if rc == 0 and wait_for_reply else {"output": ""}
         reply_tail = str(snap_after.get("output") or "").strip()
 
         status_tag = "ANSWERED" if (rc == 0 and wait_for_reply) else ("DISPATCHED" if rc == 0 else "WAIT_TIMEOUT_STILL_WORKING")
@@ -1747,13 +1848,19 @@ class HerdrOrchestrationBridge:
             rc = 0
             status_tag = "DELIVERED_AGENT_WORKING"
 
+        clean_reply = (
+            self.extract_clean_agent_reply_after_call_id(reply_tail, call_id, clean_msg)
+            if (rc == 0 and status_tag == "ANSWERED" and reply_tail)
+            else ""
+        )
+
         self.record_red_phone_event(
             call_id=call_id,
             direction="GEMMA_TO_HERDR",
             caller=eff_caller,
             callee=f"{eff_target} ({pane_id})",
             message=clean_msg,
-            reply=reply_tail,
+            reply=clean_reply or reply_tail,
             status=status_tag,
         )
         append_sandbox_audit_log(
@@ -1771,6 +1878,7 @@ class HerdrOrchestrationBridge:
             "pane_id": pane_id,
             "answered": rc == 0 and status_tag == "ANSWERED",
             "delivery": status_tag,
+            "clean_reply": clean_reply,
             "reply_pane_tail": reply_tail,
             "error": _truncate_and_scrub(err, 600) if rc != 0 else "",
         }
@@ -1924,12 +2032,21 @@ class GemmaToolHarness:
                     wait_for_reply=wait_flag,
                     timeout_sec=float(a.get("timeout_sec", 75.0)),
                 )
-                if self.memory_graph is not None and msg:
-                    ack_txt = str(
-                        rp_res.get("reply_pane_tail")
-                        or rp_res.get("note")
-                        or f"Delivered ({rp_res.get('delivery', 'DISPATCHED')}) to {tgt}"
-                    ).strip()
+                if self.memory_graph is not None and msg and not rp_res.get("coalesced_into"):
+                    # Never dump raw 90-line terminal scrollback (`reply_pane_tail`) into Alan's chat stream!
+                    clean_ans = str(rp_res.get("clean_reply") or "").strip()
+                    if clean_ans:
+                        ack_txt = clean_ans
+                    elif rp_res.get("queued"):
+                        ack_txt = str(
+                            rp_res.get("note")
+                            or f"Queued on {tgt} ({rp_res.get('pane_id')}) — rings automatically on idle ({rp_res.get('call_id')})."
+                        ).strip()
+                    else:
+                        ack_txt = (
+                            str(rp_res.get("note") or rp_res.get("error") or "").strip()
+                            or f"Delivered ({rp_res.get('delivery', 'DISPATCHED')}) to {tgt} ({rp_res.get('pane_id') or 'herdr'})."
+                        )
                     try:
                         self.memory_graph.append_dialogue_turn(
                             user_text=f"[{rp_res.get('call_id', 'RED_PHONE')} -> {tgt}] {msg}",

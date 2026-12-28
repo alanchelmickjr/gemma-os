@@ -31,6 +31,7 @@ from .mcp_client import OutboundMcpClientHub
 from .memory_graph import SalienceMemoryGraph
 from .pulse_engine import AutonomousPulseEngine
 from .salience import SalienceSignals
+from .sandbox import HerdrOrchestrationBridge
 from .vault import EncryptedVault
 
 
@@ -70,8 +71,15 @@ class GemmaOSService:
         )
         self._closed = threading.Event()
         self._lock = threading.RLock()
+        self._active_relay_watchers = 0
+        self._deferred_close_requested = False
 
-    def close(self) -> None:
+    def close(self, *, defer_if_watchers_active: bool = False) -> None:
+        with self._lock:
+            if defer_if_watchers_active and self._active_relay_watchers > 0:
+                self._deferred_close_requested = True
+                return
+            self._deferred_close_requested = False
         self._closed.set()
         self.coordinator.shutdown()
         if self._owns_graph:
@@ -79,51 +87,10 @@ class GemmaOSService:
 
     @staticmethod
     def _extract_agent_reply_after_call_id(raw_pane_text: str, call_id: str, clean_msg: str) -> str:
-        """Extracts only the newly rendered agent response after `[RED PHONE <call_id> ...]`."""
-        if not raw_pane_text or not call_id:
-            return ""
-        idx = raw_pane_text.rfind(call_id)
-        if idx == -1:
-            return ""
-        after_anchor = raw_pane_text[idx:]
-        header_end = after_anchor.find("]")
-        if header_end == -1 or not clean_msg.strip():
-            return ""
-        payload = after_anchor[header_end + 1:]
-        # Terminal wrapping can split a long prompt anywhere, even inside a word.
-        # Match the complete echoed request before treating later text as a reply.
-        prompt_pattern = r"\s*" + r"\s*".join(re.escape(c) for c in clean_msg if not c.isspace())
-        echoed_prompt = re.match(prompt_pattern, payload)
-        if echoed_prompt is None:
-            return ""
-        lines = payload[echoed_prompt.end():].splitlines()
-
-        cleaned_lines: List[str] = []
-        chrome_prefixes = (
-            "────",
-            "════",
-            "━━",
-            "› Ask Codex",
-            "← for agents",
-            "⏵⏵ ",
-            "⏸ plan mode",
-            "✔ Update installed",
-            "✻ Cooked for",
-            "✻ Cogitated for",
-            "✻ Worked for",
-            "▸ Worked for",
+        """Extracts only the newly rendered agent response after `[RED PHONE <call_id> FROM ...]`."""
+        return HerdrOrchestrationBridge.extract_clean_agent_reply_after_call_id(
+            raw_pane_text, call_id, clean_msg
         )
-        for ln in lines:
-            s = ln.rstrip()
-            st = s.strip()
-            if not st:
-                if cleaned_lines and cleaned_lines[-1] != "":
-                    cleaned_lines.append("")
-                continue
-            if st in ("❯", "›", ">") or any(st.startswith(p) for p in chrome_prefixes):
-                continue
-            cleaned_lines.append(s)
-        return "\n".join(cleaned_lines).strip()[:2800]
 
     def _spawn_agent_reply_stream_watcher(
         self,
@@ -136,55 +103,69 @@ class GemmaOSService:
     ) -> None:
         """Waits for the target Herdr agent turn to settle and streams its terminal reply into #chatLog."""
         hb = self.coordinator.tool_harness.herdr_bridge
+        with self._lock:
+            if self._closed.is_set():
+                return
+            self._active_relay_watchers += 1
 
         def _watch() -> None:
-            # Brief settle so Herdr transitions pane from idle -> working after prompt injection
-            if not hb._allow_regular_file_socket_for_tests:
-                if self._closed.wait(timeout=0.9):
-                    return
-            while not self._closed.is_set():
-                rc_w, out_w, err_w = hb._run_herdr(
-                    ["agent", "wait", pane_id, "--until", "idle", "--until", "done", "--timeout", "240000"],
-                    timeout_sec=245.0,
-                )
-                if rc_w != 0:
-                    detail = (out_w + err_w).lower()
-                    if any(s in detail for s in ("timeout", "timed out")) and not self._closed.wait(1.0):
-                        continue
-                    return
-                if self._closed.is_set():
-                    return
-                try:
-                    recent_turns = self.graph.list_dialogue_turns(limit=8)
-                    already = any(
-                        float(t.get("created_at_epoch") or 0.0) >= dispatch_epoch
-                        and str(t.get("channel") or "").upper() in ("RED_PHONE", "AGY_TO_GEMMA")
-                        and call_id in (str(t.get("user_text") or "") + "\n" + str(t.get("reply_text") or ""))
-                        for t in recent_turns
-                    )
-                    if already:
+            try:
+                # Brief settle so Herdr transitions pane from idle -> working after prompt injection
+                if not hb._allow_regular_file_socket_for_tests:
+                    if self._closed.wait(timeout=0.9):
                         return
-                    snap = hb.read_output(pane_id, lines=160, source="recent-unwrapped")
-                    reply_txt = self._extract_agent_reply_after_call_id(
-                        str(snap.get("output") or ""), call_id, clean_msg,
+                while not self._closed.is_set():
+                    rc_w, out_w, err_w = hb._run_herdr(
+                        ["agent", "wait", pane_id, "--until", "idle", "--until", "done", "--timeout", "240000"],
+                        timeout_sec=245.0,
                     )
+                    if rc_w != 0:
+                        detail = (out_w + err_w).lower()
+                        if any(s in detail for s in ("timeout", "timed out")) and not self._closed.wait(1.0):
+                            continue
+                        return
                     if self._closed.is_set():
                         return
-                    if not reply_txt:
-                        # An idle notification can belong to the preceding task.
-                        # Keep waiting for this call's echoed prompt AND its answer.
-                        if self._closed.wait(1.0):
+                    try:
+                        recent_turns = self.graph.list_dialogue_turns(limit=50)
+                        already = any(
+                            float(t.get("created_at_epoch") or 0.0) >= dispatch_epoch
+                            and str(t.get("channel") or "").upper() in ("RED_PHONE", "AGY_TO_GEMMA")
+                            and call_id in (str(t.get("user_text") or "") + "\n" + str(t.get("reply_text") or ""))
+                            for t in recent_turns
+                        )
+                        if already:
                             return
-                        continue
-                    rec = self.graph.append_dialogue_turn(
-                        user_text=f"[{target.upper()}@HERDR REPLY -> {call_id}]\n{reply_txt}",
-                        reply_text="",
-                        channel="AGY_TO_GEMMA",
-                    )
-                    self.coordinator.ram_context.record_turn(rec)
-                    return
-                except Exception:
-                    return
+                        snap = hb.read_output(pane_id, lines=160, source="recent-unwrapped")
+                        reply_txt = self._extract_agent_reply_after_call_id(
+                            str(snap.get("output") or ""), call_id, clean_msg,
+                        )
+                        if self._closed.is_set():
+                            return
+                        if not reply_txt:
+                            # An idle notification can belong to the preceding task.
+                            # Keep waiting for this call's echoed prompt AND its answer.
+                            if self._closed.wait(1.0):
+                                return
+                            continue
+                        rec = self.graph.append_dialogue_turn(
+                            user_text=f"[{target.upper()}@HERDR REPLY -> {call_id}]\n{reply_txt}",
+                            reply_text="",
+                            channel="AGY_TO_GEMMA",
+                        )
+                        self.coordinator.ram_context.record_turn(rec)
+                        return
+                    except Exception:
+                        return
+            finally:
+                should_finalize_close = False
+                with self._lock:
+                    self._active_relay_watchers = max(0, self._active_relay_watchers - 1)
+                    if self._active_relay_watchers == 0 and self._deferred_close_requested:
+                        self._deferred_close_requested = False
+                        should_finalize_close = True
+                if should_finalize_close:
+                    self.close()
 
         threading.Thread(
             target=_watch,
@@ -1102,4 +1083,4 @@ class BridgeClient:
             res["_transport"] = "direct_sqlite_wal"
             return res
         finally:
-            svc.close()
+            svc.close(defer_if_watchers_active=True)
