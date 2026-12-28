@@ -3119,11 +3119,13 @@
     const rTxt = String(tr.reply_text || "");
 
     if (ch === "RED_PHONE" || ch === "AGY_TO_GEMMA") {
-      // Color 3 (Verdigris Emerald): Antigravity -> Gemma-Prime
+      // Color 3 (Verdigris Emerald): the replying agent -> Gemma-Prime
+      const replyingAgent = uTxt.match(/^\[([A-Z0-9_-]+)@HERDR REPLY\b/i);
       if (uTxt) {
         appendChatMessage("agy", ch === "RED_PHONE" ? "RED PHONE" : "WORK ORDER", stripHotlineWirePrefix(uTxt), {
           epoch: ep,
           channel: ch,
+          titleOverride: replyingAgent ? `\u260E ${replyingAgent[1].toUpperCase()}@HERDR \u2192 GEMMA` : null,
           startFolded: isOlder,
           skipScroll: Boolean(skipScroll)
         });
@@ -3159,6 +3161,7 @@
 
     if (ch === "GEMMA_TO_AGY") {
       // Color 4 (Aetheric Violet): Gemma-Prime (or Alan via Gemma-Prime `/agy`) -> Herdr Agent
+      const dispatchTarget = uTxt.match(/^\[(?:ALAN VIA GEMMA\s*->\s*|RP-[^\]]*?->\s*)([A-Z0-9_-]+)/i);
       if (uTxt) {
         const opMatch = uTxt.match(/^\[ALAN VIA GEMMA\s*->\s*([A-Z0-9_-]+)(?:\s*\u2022\s*([^\]]+))?\]/i);
         const tgtName = opMatch ? opMatch[1].toUpperCase() : "";
@@ -3179,6 +3182,7 @@
         appendChatMessage("agy", "DELIVERY STATUS", rTxt, {
           epoch: ep,
           channel: ch,
+          titleOverride: dispatchTarget ? `${dispatchTarget[1].toUpperCase()}@HERDR` : "AGENT DELIVERY",
           startFolded: isOlder,
           skipScroll: Boolean(skipScroll)
         });

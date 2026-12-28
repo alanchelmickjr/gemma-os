@@ -1576,8 +1576,9 @@ class HerdrOrchestrationBridge:
                     # Discovery can fail transiently; keep the call and re-check all
                     # operator permissions on the next pass, without injecting input.
                     append_sandbox_audit_log(self.cfg, f"red_phone spool waiting {call_id}: {exc}")
-                if st_now == "blocked":
-                    # Human approval may take longer than the normal busy timeout.
+                if st_now in ("working", "blocked"):
+                    # A legitimate long turn or human approval can take arbitrarily
+                    # long. Only unavailable/unknown targets consume the retry budget.
                     deadline = item["deadline"] = time.monotonic() + 300.0
                 if pane_id and st_now in ("idle", "done"):
                     # A command error may occur after delivery. Never replay an
@@ -1733,7 +1734,9 @@ class HerdrOrchestrationBridge:
             wait_ms = max(4000, min(105000, int((eff_timeout - 3.0) * 1000)))
             cmd.extend(["--wait", "--timeout", str(wait_ms)])
         rc, out, err = self._run_herdr(cmd, timeout_sec=eff_timeout + 3.0)
-        snap_after = self.read_output(pane_id, lines=90) if rc == 0 else {"output": ""}
+        # A fire-and-forget dispatch has no answer yet. Scraping immediately can
+        # surface an unrelated previous turn as this call's response.
+        snap_after = self.read_output(pane_id, lines=90) if rc == 0 and wait_for_reply else {"output": ""}
         reply_tail = str(snap_after.get("output") or "").strip()
 
         status_tag = "ANSWERED" if (rc == 0 and wait_for_reply) else ("DISPATCHED" if rc == 0 else "WAIT_TIMEOUT_STILL_WORKING")
@@ -1766,7 +1769,7 @@ class HerdrOrchestrationBridge:
             "call_id": call_id,
             "target": eff_target,
             "pane_id": pane_id,
-            "answered": rc == 0,
+            "answered": rc == 0 and status_tag == "ANSWERED",
             "delivery": status_tag,
             "reply_pane_tail": reply_tail,
             "error": _truncate_and_scrub(err, 600) if rc != 0 else "",

@@ -243,7 +243,7 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
         hb = HerdrOrchestrationBridge(self.cfg)
         hb.is_available = lambda: True
         sent = []
-        observed = {state: threading.Event() for state in ("blocked", "unknown", "done")}
+        observed = {state: threading.Event() for state in ("blocked", "working", "unknown", "done")}
 
         def resolve(target):
             state = states[target]
@@ -348,6 +348,59 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
         hb._spool_worker.join(timeout=5)
         self.assertEqual(len(attempts), 1)
         self.assertEqual(hb.list_red_phone_history()[-1]["status"], "SPOOL_DELIVERY_UNCONFIRMED")
+
+    def test_long_running_agent_keeps_queued_call_past_retry_deadline(self) -> None:
+        states = {"claude": "working"}
+        hb, sent, observed = self._spool_bridge(states)
+        done = threading.Event()
+        with mock.patch.object(hb, "_ensure_spool_worker"):
+            hb.call_red_phone("Finish long task", target="claude", wait_for_reply=False,
+                              on_delivered_cb=lambda *_: done.set())
+        hb._spool_queue.queue[0]["deadline"] = time.monotonic() - 1
+        observed["working"].clear()
+        hb._ensure_spool_worker()
+        self.assertTrue(observed["working"].wait(3))
+        self.assertEqual(sent, [])
+        states["claude"] = "done"
+        self.assertTrue(done.wait(4))
+        self.assertEqual(len(sent), 1)
+
+    def test_unrelated_red_phone_reply_does_not_suppress_queued_task_reply(self) -> None:
+        svc = GemmaOSService(self.cfg)
+        hb = HerdrOrchestrationBridge(self.cfg)
+        hb._allow_regular_file_socket_for_tests = True
+        waits = [(1, "", "agent wait timeout"), (0, "{}", ""), (0, "{}", "")]
+        hb._run_herdr = lambda *_args, **_kwargs: waits.pop(0)
+        snapshots = [{"output": "Previous task finished."}, {
+            "output": "[RED PHONE RP-QUEUED-TEST FROM ALAN] finish task\nCYBERWAVE_TASK_COMPLETE: verified deadline."
+        }]
+        hb.read_output = lambda *_args, **_kwargs: snapshots.pop(0)
+        svc.coordinator.tool_harness.herdr_bridge = hb
+        dispatch_epoch = time.time() - 1
+        svc.graph.append_dialogue_turn(user_text="Unrelated agent update", reply_text="OK", channel="RED_PHONE")
+        try:
+            svc._spawn_agent_reply_stream_watcher(pane_id="test-pane", target="claude",
+                call_id="RP-QUEUED-TEST", clean_msg="finish task", dispatch_epoch=dispatch_epoch)
+            deadline = time.monotonic() + 4
+            replies = []
+            while time.monotonic() < deadline:
+                replies = [t for t in svc.graph.list_dialogue_turns(limit=10) if t["channel"] == "AGY_TO_GEMMA"]
+                if replies:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(replies), 1)
+            self.assertIn("CYBERWAVE_TASK_COMPLETE", replies[0]["user_text"])
+            self.assertEqual(waits, [], "A long task must remain watched after wait timeout")
+        finally:
+            svc.close()
+
+    def test_wrapped_request_is_not_mistaken_for_its_answer(self) -> None:
+        message = "Complete the Cyberwave task and return its verified requirements " * 8
+        wrapped = "\n".join(message[i:i+30] for i in range(0, len(message), 30))
+        raw = "[RED PHONE RP-WRAPPED FROM ALAN] " + wrapped
+        extract = GemmaOSService._extract_agent_reply_after_call_id
+        self.assertEqual(extract(raw, "RP-WRAPPED", message), "")
+        self.assertEqual(extract(raw + "\nVerified task result.", "RP-WRAPPED", message), "Verified task result.")
 
     def test_attention_tuning_relevance_gate_2hop_anti_drift_and_fidelity_audit(self) -> None:
         # 1. Negative cosine no longer spikes above zero, and high recall_count zero-overlap ghost loses to topical match
@@ -540,6 +593,7 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
                     self.assertTrue(res["is_agent_relay"])
                     self.assertEqual(res["target"], target)
                     self.assertEqual(res["pane_id"], ids[0])
+                    self.assertFalse(res["answered"], "Async dispatch must not claim an agent answer")
                     if target == "codex":
                         self.assertTrue(res["queued"])
                         self.assertFalse(res["answered"])
