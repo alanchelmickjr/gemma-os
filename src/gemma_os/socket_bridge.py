@@ -75,8 +75,64 @@ class GemmaOSService:
         self._active_watcher_labels: Dict[str, str] = {}
         self._herdr_live_cache_ts = 0.0
         self._herdr_live_cache: List[str] = []
+        self._herdr_tabs_cache: List[Dict[str, Any]] = []
+        self._herdr_refresh_inflight = False
         self._deferred_close_requested = False
         self.coordinator.tool_harness.async_completion_hook = self._on_gemma_async_red_phone_dispatched
+
+    def _refresh_herdr_cache_once(self) -> None:
+        hb_tel = self.coordinator.tool_harness.herdr_bridge
+        try:
+            if hb_tel._allow_regular_file_socket_for_tests or not hb_tel.is_available():
+                return
+            hst = hb_tel.get_status()
+            busy_ag: List[str] = []
+            live_tabs: List[Dict[str, Any]] = []
+            for ag in (hst.get("agents") or []):
+                st_a = str(ag.get("agent_status") or "idle").lower()
+                raw_lbl = str(ag.get("tab_label") or ag.get("agent") or "agent").strip()
+                slug = re.sub(r"[^a-z0-9_-]+", "_", raw_lbl.lower()).strip("_-")
+                is_perm = bool(ag.get("permitted_for_gemma"))
+                pid_a = str(ag.get("pane_id") or "")
+                live_tabs.append(
+                    {
+                        "label": raw_lbl,
+                        "slash": slug if (is_perm and re.match(r"^[a-z0-9][a-z0-9_-]{0,31}$", slug)) else "",
+                        "pane_id": pid_a,
+                        "tab_id": str(ag.get("tab_id") or ""),
+                        "agent": str(ag.get("agent") or ""),
+                        "status": st_a,
+                        "gemma_permitted": is_perm,
+                    }
+                )
+                if st_a in ("working", "blocked") and raw_lbl:
+                    busy_ag.append(f"{raw_lbl.upper()} ({pid_a}): {st_a.upper()}")
+            with self._lock:
+                self._herdr_live_cache = busy_ag
+                self._herdr_tabs_cache = live_tabs
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self._herdr_refresh_inflight = False
+
+    def _trigger_herdr_cache_refresh(self, *, sync: bool = False) -> None:
+        if self._closed.is_set():
+            return
+        hb_tel = self.coordinator.tool_harness.herdr_bridge
+        if hb_tel._allow_regular_file_socket_for_tests:
+            return
+        if sync:
+            with self._lock:
+                self._herdr_live_cache_ts = time.monotonic()
+            self._refresh_herdr_cache_once()
+            return
+        with self._lock:
+            if self._herdr_refresh_inflight:
+                return
+            self._herdr_refresh_inflight = True
+            self._herdr_live_cache_ts = time.monotonic()
+        threading.Thread(target=self._refresh_herdr_cache_once, name="gemma-herdr-telemetry", daemon=True).start()
 
     def _on_gemma_async_red_phone_dispatched(
         self,
@@ -314,10 +370,21 @@ class GemmaOSService:
             return self.coordinator.audit_attention_fidelity(query=p.get("query"))
 
         if method == "pulse_status":
-            return self.pulse.get_status()
+            pst = self.pulse.get_status()
+            pst["herdr_tabs"] = list(self._herdr_tabs_cache)
+            return pst
+
+        if method == "operator_herdr_preview":
+            hb_op = self.coordinator.tool_harness.herdr_bridge
+            return hb_op.collect_operator_herdr_preview(lines_per_pane=int(p.get("lines", 16)))
 
         if method == "pulse_set_controls":
-            return {"ok": True, "controls": self.pulse.update_controls(p), "pulse": self.pulse.get_status()}
+            ctrl_updated = self.pulse.update_controls(p)
+            self._trigger_herdr_cache_refresh(sync=True)
+            pst = self.pulse.get_status()
+            with self._lock:
+                pst["herdr_tabs"] = list(self._herdr_tabs_cache)
+            return {"ok": True, "controls": ctrl_updated, "pulse": pst}
 
         if method == "pulse_touch_operator":
             self.pulse.touch_operator_activity(hold_seconds=float(p.get("hold_seconds", 8.0)))
@@ -418,8 +485,10 @@ class GemmaOSService:
 
         if method == "relay_operator_to_agent":
             target_ag = str(p.get("target") or "agy").strip().lower()
-            if target_ag not in ("agy", "codex", "claude"):
-                raise ValueError(f"Unsupported Herdr relay target '{target_ag}' (expected 'agy', 'codex', or 'claude')")
+            if not re.match(r"^[a-z0-9][a-z0-9_-]{0,31}$", target_ag):
+                raise ValueError(
+                    f"Unsupported Herdr relay target '{target_ag}' (expected permitted Herdr tab name like 'agy', 'codex', 'claude', 'claude_2')"
+                )
             clean_msg = str(p.get("message") or "").strip()
             if not clean_msg:
                 raise ValueError("'message' is required for relay_operator_to_agent")
@@ -562,26 +631,11 @@ class GemmaOSService:
             hb_tel = self.coordinator.tool_harness.herdr_bridge
             spool_info = hb_tel.get_spool_summary() if hasattr(hb_tel, "get_spool_summary") else {"queued_count": 0, "queued_call_ids": []}
             now_m = time.monotonic()
-            if (
-                int(diag_snap.get("executive_active") or 0) == 0
-                and (now_m - self._herdr_live_cache_ts) >= 3.0
-                and not hb_tel._allow_regular_file_socket_for_tests
-                and hb_tel.is_available()
-            ):
-                self._herdr_live_cache_ts = now_m
-                try:
-                    hst = hb_tel.get_status()
-                    busy_ag = []
-                    for ag in (hst.get("agents") or []):
-                        if not ag.get("permitted_for_gemma"):
-                            continue
-                        st_a = str(ag.get("agent_status") or "").lower()
-                        lbl_a = str(ag.get("tab_label") or ag.get("agent") or "").upper()
-                        if st_a in ("working", "blocked") and lbl_a:
-                            busy_ag.append(f"{lbl_a} ({ag.get('pane_id')}): {st_a.upper()}")
-                    self._herdr_live_cache = busy_ag
-                except Exception:
-                    pass
+            if (now_m - self._herdr_live_cache_ts) >= 2.5:
+                self._trigger_herdr_cache_refresh(sync=False)
+            with self._lock:
+                cached_busy = list(self._herdr_live_cache)
+                cached_tabs = list(self._herdr_tabs_cache)
             tel["activity"] = {
                 "executive_active": int(diag_snap.get("executive_active") or 0),
                 "gpu_active_phase": str(diag_snap.get("gpu_active_phase") or ""),
@@ -589,7 +643,8 @@ class GemmaOSService:
                 "active_tool": self.coordinator.tool_harness.get_active_tool_state(),
                 "active_watchers": watchers_list,
                 "queued_red_phone_count": int(spool_info.get("queued_count") or 0),
-                "busy_herdr_agents": list(self._herdr_live_cache),
+                "busy_herdr_agents": cached_busy,
+                "herdr_tabs": cached_tabs,
             }
             return tel
 

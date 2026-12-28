@@ -645,6 +645,85 @@ print('{{"result":{{}}}}')
             daemon.shutdown()
             svc.close()
 
+    def test_dynamic_sibling_tabs_claude_and_claude_2_routing_and_ui_discovery(self) -> None:
+        fake_home = os.path.join(self.test_root, "fh_dyn")
+        os.makedirs(os.path.join(fake_home, ".local", "bin"), exist_ok=True)
+        os.makedirs(os.path.join(fake_home, ".config", "herdr"), exist_ok=True)
+        hbin = os.path.join(fake_home, ".local", "bin", "herdr")
+        with open(hbin, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(hbin, 0o755)
+        with open(os.path.join(fake_home, ".config", "herdr", "herdr.sock"), "w", encoding="utf-8") as fh:
+            fh.write("")
+        hb = HerdrOrchestrationBridge(self.cfg, host_home_dir=fake_home)
+        hb._allow_regular_file_socket_for_tests = True
+        hb._avail_cache_ts = 0.0
+
+        def _fake_herdr(sub_args, *, timeout_sec=10.0):
+            if sub_args[:2] == ["tab", "list"]:
+                return 0, json.dumps({
+                    "result": {
+                        "tabs": [
+                            {"tab_id": "w7:t1", "label": "codex"},
+                            {"tab_id": "w7:t4", "label": "agy"},
+                            {"tab_id": "w7:t6", "label": "claude"},
+                            {"tab_id": "w7:t7", "label": "claude_code_reviewer"},
+                            {"tab_id": "w7:t9", "label": "astra_architect"},
+                        ]
+                    }
+                }), ""
+            if sub_args[:2] == ["agent", "list"]:
+                return 0, json.dumps({
+                    "result": {
+                        "agents": [
+                            {"agent": "codex", "pane_id": "w7:p1", "tab_id": "w7:t1", "agent_status": "idle"},
+                            {"agent": "agy", "pane_id": "w7:p5", "tab_id": "w7:t4", "agent_status": "working"},
+                            {"agent": "claude", "pane_id": "w7:p7", "tab_id": "w7:t6", "agent_status": "idle"},
+                            {"agent": "claude", "pane_id": "w7:p8", "tab_id": "w7:t7", "agent_status": "blocked"},
+                            {"agent": "codex", "pane_id": "w7:p9", "tab_id": "w7:t9", "agent_status": "idle"},
+                        ]
+                    }
+                }), ""
+            if sub_args[:2] == ["agent", "prompt"]:
+                return 0, '{"result":{"ok":true}}', ""
+            if sub_args[:2] == ["agent", "read"]:
+                return 0, '{"result":{"text":"ok"}}', ""
+            return 0, '{"result":{}}', ""
+
+        hb._run_herdr = _fake_herdr  # type: ignore[method-assign]
+        # 1. 'claude' -> w7:p7; 'claude_code_reviewer' (agy personal reviewer) & 'astra_architect' -> BLOCKED for Gemma!
+        p_cl1, _ = hb.resolve_target("claude")
+        self.assertEqual(p_cl1, "w7:p7")
+        with self.assertRaises(GateViolationError):
+            hb.resolve_target("claude_code_reviewer")
+        with self.assertRaises(GateViolationError):
+            hb.resolve_target("w7:p8")
+        with self.assertRaises(GateViolationError):
+            hb.resolve_target("astra_architect")
+
+        # 2. Dynamic SSD mirror file `data/herdr_agents.json` captures ALL 5 live tabs + notify_operator=True!
+        st = hb.get_status()
+        self.assertTrue(os.path.isfile(hb.herdr_agents_registry_path))
+        with open(hb.herdr_agents_registry_path, "r", encoding="utf-8") as rfh:
+            mirrored = json.load(rfh)
+        self.assertEqual([a["label"] for a in mirrored["agents"]], [
+            "codex", "agy", "claude", "claude_code_reviewer", "astra_architect"
+        ])
+        rev_entry = next(a for a in mirrored["agents"] if a["label"] == "claude_code_reviewer")
+        self.assertFalse(rev_entry["gemma_permitted"])
+        self.assertTrue(rev_entry["notify_operator"])
+        self.assertEqual(rev_entry["status"], "blocked")
+
+        # 3. Any arbitrary tab name ('astra_architect') works dynamically with zero hardcoded names once operator enables it!
+        os.makedirs(self.cfg.data_dir, exist_ok=True)
+        with open(hb.pulse_control_path, "w", encoding="utf-8") as cfh:
+            json.dump({"schema_version": 2, "allowed_tab_labels": ["agy", "codex", "claude", "astra_architect"]}, cfh)
+        p_arch, _ = hb.resolve_target("astra_architect")
+        self.assertEqual(p_arch, "w7:p9")
+        # While claude_code_reviewer remains strictly private!
+        with self.assertRaises(GateViolationError):
+            hb.resolve_target("claude_code_reviewer")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ Implements Section 3 of docs/ORCHESTRATOR_CHAT_AND_DUPLEX_AUDIO.md:
 """
 
 import json
+import re
 import sys
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -81,7 +82,12 @@ class ConversationalSession:
         if cmd in ("/quit", "/exit", "/q"):
             return True, "Closing GemmaOS chat session."
 
-        if cmd in ("/agy", "/codex", "/claude"):
+        _BUILTIN_CMDS = {
+            "/quit", "/exit", "/q", "/status", "/train", "/vault", "/consolidate",
+            "/rules", "/loops", "/think", "/sandbox", "/exec", "/web", "/rule",
+            "/loop", "/close", "/frame", "/inbox", "/spine", "/help",
+        }
+        if cmd not in _BUILTIN_CMDS and re.match(r"^/[a-z0-9][a-z0-9_-]{0,31}$", cmd):
             tgt = cmd.lstrip("/")
             if len(parts) < 2:
                 return False, f"Usage: /{tgt} <message> — sends your message via Gemma-Prime to {tgt.upper()}@HERDR"

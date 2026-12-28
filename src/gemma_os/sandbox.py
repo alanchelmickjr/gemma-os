@@ -1250,6 +1250,10 @@ class HerdrOrchestrationBridge:
     def pulse_control_path(self) -> str:
         return os.path.join(self.cfg.data_dir, "pulse_control.json")
 
+    @property
+    def herdr_agents_registry_path(self) -> str:
+        return os.path.join(self.cfg.data_dir, "herdr_agents.json")
+
     @staticmethod
     def normalize_target_permissions(loaded: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         defaults: Dict[str, Any] = {
@@ -1320,6 +1324,56 @@ class HerdrOrchestrationBridge:
         # Fail-closed if hand-edited to a malformed non-list (e.g. string or null)
         return set()
 
+    @classmethod
+    def _is_tab_label_permitted(cls, tab_label: str, allowed_labels: set) -> bool:
+        t_lbl = (tab_label or "").strip().lower()
+        return bool(t_lbl and t_lbl in allowed_labels)
+
+    def _sync_herdr_agents_registry(
+        self,
+        agents: List[Dict[str, Any]],
+        tabs: List[Dict[str, Any]],
+        allowed_labels: set,
+    ) -> None:
+        """Mirrors live Herdr tabs & agents dynamically into 0600 SSD data/herdr_agents.json."""
+        try:
+            reg_path = self.herdr_agents_registry_path
+            StorageBoundaryGate(self.cfg).assert_allowed_storage_path(
+                reg_path, purpose="mirror dynamic Herdr tabs & agents on SSD"
+            )
+            os.makedirs(os.path.dirname(reg_path), exist_ok=True)
+            mirrored = []
+            for ag in agents:
+                lbl = str(ag.get("tab_label") or "").strip()
+                mirrored.append(
+                    {
+                        "tab_id": str(ag.get("tab_id") or ""),
+                        "pane_id": str(ag.get("pane_id") or ""),
+                        "label": lbl,
+                        "agent": str(ag.get("agent") or ""),
+                        "status": str(ag.get("agent_status") or "unknown").lower(),
+                        "gemma_permitted": bool(ag.get("permitted_for_gemma")),
+                        "notify_operator": True,
+                    }
+                )
+            payload = {
+                "schema_version": 1,
+                "updated_at_epoch": round(time.time(), 3),
+                "herdr_socket": self.herdr_socket_path,
+                "allowed_tab_labels": sorted(allowed_labels),
+                "tab_count": len(tabs),
+                "agents": mirrored,
+            }
+            tmp_p = f"{reg_path}.{os.getpid()}.tmp"
+            fd_r = os.open(tmp_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd_r, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd_r)
+            os.replace(tmp_p, reg_path)
+        except Exception:
+            pass
+
     def get_status(self) -> Dict[str, Any]:
         """Lists live Herdr workspaces, tabs/panes, and recognized coding agents with fail-closed tab isolation."""
         if not self.is_available():
@@ -1378,11 +1432,14 @@ class HerdrOrchestrationBridge:
         for ag in agents:
             t_lbl = tab_labels_by_id.get(str(ag.get("tab_id") or ""), str(ag.get("tab_label") or ""))
             ag["tab_label"] = t_lbl
-            ag["permitted_for_gemma"] = bool(tab_discovery_ok and t_lbl.strip().lower() in allowed_labels)
+            ag["permitted_for_gemma"] = bool(tab_discovery_ok and self._is_tab_label_permitted(t_lbl, allowed_labels))
         for pn in panes:
             t_lbl = tab_labels_by_id.get(str(pn.get("tab_id") or ""), str(pn.get("tab_label") or ""))
             pn["tab_label"] = t_lbl
-            pn["permitted_for_gemma"] = bool(tab_discovery_ok and t_lbl.strip().lower() in allowed_labels)
+            pn["permitted_for_gemma"] = bool(tab_discovery_ok and self._is_tab_label_permitted(t_lbl, allowed_labels))
+
+        if tab_discovery_ok:
+            self._sync_herdr_agents_registry(agents, tabs, allowed_labels)
 
         client_info: Dict[str, str] = {}
         if rc_v == 0 and out_v:
@@ -1421,7 +1478,7 @@ class HerdrOrchestrationBridge:
         t_lbl = str((ag_info or {}).get("tab_label") or "").strip().lower()
         ag_kind = str((ag_info or {}).get("agent") or "").strip().lower()
 
-        if not t_lbl or t_lbl not in allowed_labels:
+        if not self._is_tab_label_permitted(t_lbl, allowed_labels):
             raise GateViolationError(
                 f"HerdrOrchestrationBridge BLOCKED access to protected pane '{pane_id}' "
                 f"(tab='{t_lbl or 'unlisted'}'); only operator-approved tabs {sorted(allowed_labels)} are permitted."
@@ -1436,10 +1493,10 @@ class HerdrOrchestrationBridge:
             raise GateViolationError("Operator disabled 'claude' access in Command Deck Autonomy Switchboard.")
 
     def resolve_target(self, target: str) -> Tuple[str, Optional[Dict[str, Any]]]:
-        """Resolves 'agy', 'codex', or 'claude' strictly fail-closed inside operator-allowed Herdr tabs."""
+        """Resolves any operator-permitted Herdr tab dynamically (fail-closed on private/unlisted tabs)."""
         wanted = (target or "").strip()
         if not wanted:
-            raise ValueError("'target' (e.g. 'agy', 'codex', or 'claude') is required")
+            raise ValueError("'target' (Herdr tab name or agent alias) is required")
         st = self.get_status()
         if not st.get("available"):
             raise GateViolationError("Herdr server socket is offline; call `herdr_heal` first.")
@@ -1454,13 +1511,38 @@ class HerdrOrchestrationBridge:
         allowed_labels = self._allowed_label_set(perms)
         wanted_low = wanted.lower()
 
+        # 1. Dynamic exact tab_label match for ANY operator-permitted tab name (zero hardcoded names required!)
+        exact_tab_matches = [
+            ag
+            for ag in agents
+            if str(ag.get("tab_label") or "").strip().lower() == wanted_low
+            and self._is_tab_label_permitted(wanted_low, allowed_labels)
+        ]
+        if exact_tab_matches:
+            chosen_exact = exact_tab_matches[0]
+            self._assert_pane_permitted(
+                str(chosen_exact["pane_id"]), chosen_exact, tab_discovery_ok=tab_discovery_ok, perms=perms
+            )
+            return str(chosen_exact["pane_id"]), chosen_exact
+        for pn in panes:
+            if str(pn.get("tab_label") or "").strip().lower() == wanted_low and self._is_tab_label_permitted(
+                wanted_low, allowed_labels
+            ):
+                self._assert_pane_permitted(str(pn["pane_id"]), pn, tab_discovery_ok=tab_discovery_ok, perms=perms)
+                return str(pn["pane_id"]), None
+
+        # 2. Agent-runtime aliases ('antigravity'->agy runtime, 'chatgpt'->codex runtime, 'claude-code'->claude runtime)
         if wanted_low in ("agy", "antigravity", "agy@herdr", "agent 0", "agent0", "gemini"):
             if not bool(perms.get("agy_enabled", True)):
                 raise GateViolationError("Operator disabled 'agy' access in Command Deck Autonomy Switchboard.")
             by_tab = [
                 ag
                 for ag in agents
-                if str(ag.get("tab_label") or "").strip().lower() in ({"agy", "agent 0"} & allowed_labels)
+                if self._is_tab_label_permitted(str(ag.get("tab_label") or ""), allowed_labels)
+                and (
+                    str(ag.get("tab_label") or "").strip().lower() in ("agy", "agent 0")
+                    or str(ag.get("agent") or "").strip().lower() == "agy"
+                )
             ]
             if by_tab:
                 chosen = by_tab[0]
@@ -1473,14 +1555,22 @@ class HerdrOrchestrationBridge:
         if wanted_low in ("codex", "chatgpt", "chatgpt-ops", "mail", "app-o-matic", "appomatic", "app_o_matic"):
             if not bool(perms.get("codex_enabled", True)):
                 raise GateViolationError("Operator disabled 'codex' access in Command Deck Autonomy Switchboard.")
-            valid_codex_tabs = {"codex"} & allowed_labels
             if wanted_low in ("app-o-matic", "appomatic", "app_o_matic") and "app-o-matic" in allowed_labels:
-                valid_codex_tabs = {"app-o-matic", "appomatic"} & allowed_labels
-            by_codex_tab = [
-                ag
-                for ag in agents
-                if str(ag.get("tab_label") or "").strip().lower() in valid_codex_tabs
-            ]
+                by_codex_tab = [
+                    ag
+                    for ag in agents
+                    if str(ag.get("tab_label") or "").strip().lower() in ({"app-o-matic", "appomatic"} & allowed_labels)
+                ]
+            else:
+                by_codex_tab = [
+                    ag
+                    for ag in agents
+                    if self._is_tab_label_permitted(str(ag.get("tab_label") or ""), allowed_labels)
+                    and (
+                        str(ag.get("tab_label") or "").strip().lower() == "codex"
+                        or str(ag.get("agent") or "").strip().lower() == "codex"
+                    )
+                ]
             if by_codex_tab:
                 chosen = by_codex_tab[0]
                 self._assert_pane_permitted(str(chosen["pane_id"]), chosen, tab_discovery_ok=tab_discovery_ok, perms=perms)
@@ -1495,7 +1585,11 @@ class HerdrOrchestrationBridge:
             by_claude_tab = [
                 ag
                 for ag in agents
-                if str(ag.get("tab_label") or "").strip().lower() in ({"claude"} & allowed_labels)
+                if self._is_tab_label_permitted(str(ag.get("tab_label") or ""), allowed_labels)
+                and (
+                    str(ag.get("tab_label") or "").strip().lower() == "claude"
+                    or str(ag.get("agent") or "").strip().lower() == "claude"
+                )
             ]
             if by_claude_tab:
                 chosen_cl = by_claude_tab[0]
@@ -1518,6 +1612,40 @@ class HerdrOrchestrationBridge:
         raise GateViolationError(
             f"HerdrOrchestrationBridge BLOCKED unknown or unapproved target '{wanted}'."
         )
+
+    def collect_operator_herdr_preview(self, lines_per_pane: int = 16) -> Dict[str, Any]:
+        """Operator-UI-only visible scrollback across ALL live Herdr tabs (Gemma tools remain fail-closed)."""
+        hst = self.get_status()
+        if not hst.get("available"):
+            return {"ok": False, "panes": [], "error": str(hst.get("error") or "Herdr offline")}
+        n_lines = max(6, min(40, int(lines_per_pane)))
+        out_panes: List[Dict[str, Any]] = []
+        for ag in (hst.get("agents") or []):
+            pid = str(ag.get("pane_id") or "").strip()
+            if not re.match(r"^w\d+:p\d+$", pid):
+                continue
+            rc, out, _ = self._run_herdr(["agent", "read", pid, "--source", "visible", "--lines", str(n_lines)], timeout_sec=4.0)
+            txt = out
+            try:
+                parsed = json.loads(out)
+                res_obj = parsed.get("result") or {}
+                if isinstance(res_obj.get("text"), str):
+                    txt = res_obj["text"]
+                elif isinstance(res_obj.get("content"), str):
+                    txt = res_obj["content"]
+            except ValueError:
+                pass
+            out_panes.append(
+                {
+                    "pane_id": pid,
+                    "label": str(ag.get("tab_label") or ag.get("agent") or "agent"),
+                    "agent": str(ag.get("agent") or ""),
+                    "status": str(ag.get("agent_status") or "idle").lower(),
+                    "gemma_permitted": bool(ag.get("permitted_for_gemma")),
+                    "output": _truncate_and_scrub(txt, 2400) if rc == 0 else "",
+                }
+            )
+        return {"ok": True, "panes": out_panes}
 
     def read_output(self, target: str, *, lines: int = 80, source: str = "recent-unwrapped") -> Dict[str, Any]:
         """Reads recent unwrapped terminal output from an agent or pane in Herdr (auto-falls back to visible while working)."""

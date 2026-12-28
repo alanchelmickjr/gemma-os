@@ -13,6 +13,7 @@ Implements docs/STEAMPUNK_DASHBOARD_SPEC.md:
 import ipaddress
 import json
 import os
+import re
 import socket
 import stat
 import sys
@@ -250,25 +251,20 @@ class DashboardStateController:
         src = (source or "all").strip().lower()
         limit = max(5, min(int(max_lines), 200))
         if src == "herdr":
-            # Headless Herdr live terminal feed (`codex` / `agy` / `claude`) so Alan can detach terminal heads!
+            # Operator live terminal feed across ALL active Herdr panes (dynamic tabs, including private reviewers).
             lines_h: List[str] = []
             try:
-                hst = self.client.call("herdr_status")
-                for ag in (hst.get("agents") or []):
-                    if not ag.get("permitted_for_gemma"):
-                        continue
-                    lbl = str(ag.get("tab_label") or ag.get("agent") or "agent").upper()
+                prev = self.client.call("operator_herdr_preview", {"lines": 16})
+                for ag in (prev.get("panes") or []):
+                    lbl = str(ag.get("label") or ag.get("agent") or "agent").upper()
                     pid = str(ag.get("pane_id") or "")
-                    st_a = str(ag.get("agent_status") or "unknown").upper()
-                    lines_h.append(f"[HERDR] === {lbl} ({pid}) • STATUS={st_a} ===")
-                    try:
-                        rd = self.client.call("herdr_read", {"target": pid, "lines": 18, "source": "visible"})
-                        for rln in str(rd.get("output") or "").splitlines():
-                            s_ln = rln.rstrip()
-                            if s_ln.strip() and not s_ln.strip().startswith(("────", "════", "━━")):
-                                lines_h.append(f"[HERDR:{lbl}] {scrub_potential_secrets(s_ln)}")
-                    except Exception:
-                        pass
+                    st_a = str(ag.get("status") or "unknown").upper()
+                    scope_tag = "GEMMA-ALLOWED" if ag.get("gemma_permitted") else "PRIVATE"
+                    lines_h.append(f"[HERDR] === {lbl} ({pid}) • STATUS={st_a} • {scope_tag} ===")
+                    for rln in str(ag.get("output") or "").splitlines():
+                        s_ln = rln.rstrip()
+                        if s_ln.strip() and not s_ln.strip().startswith(("────", "════", "━━")):
+                            lines_h.append(f"[HERDR:{lbl}] {scrub_potential_secrets(s_ln)}")
             except Exception as exc:
                 lines_h.append(f"[HERDR] Offline or unreachable: {scrub_potential_secrets(str(exc))}")
             return {"source": "herdr", "log_dir": self.cfg.log_dir, "lines": lines_h[-limit:]}
@@ -409,7 +405,17 @@ class DashboardStateController:
             if text.startswith("/"):
                 cmd_parts = text.split(maxsplit=1)
                 cmd_token = cmd_parts[0].lower()
-                if cmd_token in ("/agy", "/codex", "/claude") and len(cmd_parts) == 2 and cmd_parts[1].strip():
+                _BUILTIN_SLASH = {
+                    "/quit", "/exit", "/q", "/status", "/train", "/vault", "/consolidate",
+                    "/rules", "/loops", "/think", "/sandbox", "/exec", "/web", "/rule",
+                    "/loop", "/close", "/frame", "/inbox", "/spine", "/help",
+                }
+                if (
+                    cmd_token not in _BUILTIN_SLASH
+                    and re.match(r"^/[a-z0-9][a-z0-9_-]{0,31}$", cmd_token)
+                    and len(cmd_parts) == 2
+                    and cmd_parts[1].strip()
+                ):
                     tgt = cmd_token.lstrip("/")
                     rel = self.session.relay_to_herdr_agent(tgt, cmd_parts[1])
                     self._append_dash_log(
@@ -643,6 +649,17 @@ class DashboardStateController:
             want = not bool(cur.get("claude_enabled", True))
             self._append_dash_log(f"Operator toggled 'claude' Herdr tab access -> {want}")
             return self.client.call("pulse_set_controls", {"claude_enabled": want})
+        if act == "toggle_tab_permission":
+            lbl = str(payload.get("tab_label") or "").strip().lower()
+            if not lbl:
+                raise ValueError("tab_label is required")
+            cur_list = [str(x).strip().lower() for x in (cur.get("allowed_tab_labels") or []) if str(x).strip()]
+            if lbl in cur_list:
+                new_list = [x for x in cur_list if x != lbl]
+            else:
+                new_list = cur_list + [lbl]
+            self._append_dash_log(f"Operator updated Herdr tab '{lbl}' Gemma access -> {lbl in new_list}")
+            return self.client.call("pulse_set_controls", {"allowed_tab_labels": new_list})
         if act == "set_controls":
             self._append_dash_log("Operator updated gemma-pulse switchboard settings")
             return self.client.call("pulse_set_controls", payload)

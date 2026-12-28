@@ -741,6 +741,12 @@
   .chat-activity-bar.visible {
     display: flex;
   }
+  .chat-activity-bar.approval-blocked {
+    background: linear-gradient(90deg, rgba(68, 14, 18, 0.97), rgba(54, 28, 8, 0.96));
+    border-color: #ff6b6b;
+    color: #ffd4b8;
+    box-shadow: 0 0 12px rgba(255, 82, 82, 0.45);
+  }
   .activity-gear {
     display: inline-block;
     font-size: 13px;
@@ -1774,9 +1780,11 @@
       </div>
 
       <div class="quick-telegraph-bar">
-        <button class="chip-btn" onclick="prefillAgentSlash('/agy ')" title="Send a direct message to Antigravity (agy) via Gemma-Prime in her purple agent hotline box">/agy</button>
-        <button class="chip-btn" onclick="prefillAgentSlash('/codex ')" title="Send a direct message to Codex via Gemma-Prime in her purple agent hotline box">/codex</button>
-        <button class="chip-btn" onclick="prefillAgentSlash('/claude ')" title="Send a direct message to Claude via Gemma-Prime in her purple agent hotline box">/claude</button>
+        <span id="dynamicHerdrTabChips" style="display:contents;">
+          <button class="chip-btn" onclick="prefillAgentSlash('/agy ')" title="Send a direct message to Antigravity (agy) via Gemma-Prime in her purple agent hotline box">/agy</button>
+          <button class="chip-btn" onclick="prefillAgentSlash('/codex ')" title="Send a direct message to Codex via Gemma-Prime in her purple agent hotline box">/codex</button>
+          <button class="chip-btn" onclick="prefillAgentSlash('/claude ')" title="Send a direct message to Claude via Gemma-Prime in her purple agent hotline box">/claude</button>
+        </span>
         <button class="chip-btn" onclick="sendQuickCommand('/status')">/status</button>
         <button class="chip-btn" onclick="sendQuickCommand('/spine')">/spine</button>
         <button class="chip-btn" onclick="sendQuickCommand('/inbox')">/inbox</button>
@@ -2087,9 +2095,52 @@
   let inFlightSendEpoch = 0;
   let inFlightStreamTimer = null;
   let lastServerActivity = {};
+  let lastHerdrTabsSig = "__init__";
+  let lastLiveHerdrTabs = [];
+  let knownPermittedHerdrSlashes = new Set(["agy", "codex", "claude"]);
+
+  function renderDynamicHerdrTabs(tabs) {
+    const arr = Array.isArray(tabs) ? tabs : [];
+    lastLiveHerdrTabs = arr;
+    const sig = arr.map(t => `${t.label}:${t.status}:${t.pane_id}:${t.gemma_permitted ? 1 : 0}`).join("|");
+    if (sig === lastHerdrTabsSig) return;
+    lastHerdrTabsSig = sig;
+    knownPermittedHerdrSlashes = new Set(
+      arr.filter(t => t.gemma_permitted && t.slash).map(t => String(t.slash).toLowerCase())
+    );
+    const wrap = document.getElementById("dynamicHerdrTabChips");
+    if (!wrap) return;
+    if (!arr.length) {
+      wrap.innerHTML = "";
+      return;
+    }
+    wrap.innerHTML = arr.map(t => {
+      const rawLbl = String(t.label || t.agent || "agent");
+      const slash = String(t.slash || "").toLowerCase();
+      const st = String(t.status || "idle").toLowerCase();
+      const pane = String(t.pane_id || "");
+      const isPerm = Boolean(t.gemma_permitted && slash);
+      const dotCol = st === "blocked" ? "#ff5252" : (st === "working" ? "#ffae42" : "#2ee5a8");
+      if (isPerm) {
+        const tip = `Direct message /${slash} (${pane || t.agent || "Herdr"} \u2022 ${st.toUpperCase()}) via Gemma-Prime purple hotline`;
+        return `<button class="chip-btn" type="button" data-prefill-slash="/${escHtml(slash)} " title="${escHtml(tip)}">`
+             + `<span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${dotCol};margin-right:4px;vertical-align:middle;box-shadow:0 0 4px ${dotCol};"></span>`
+             + `/${escHtml(slash)}</button>`;
+      }
+      const privTip = `Private Herdr tab '${rawLbl}' (${pane} \u2022 ${st.toUpperCase()}) — off-limits to Gemma-Prime; click to inspect HERDR logs`;
+      return `<button class="chip-btn" type="button" data-open-herdr-log="1" style="opacity:0.86;border-style:dashed;" title="${escHtml(privTip)}">`
+           + `<span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${dotCol};margin-right:4px;vertical-align:middle;box-shadow:0 0 4px ${dotCol};"></span>`
+           + `\uD83D\uDD12 ${escHtml(rawLbl)}${st === "blocked" ? " \u26A0" : ""}</button>`;
+    }).join("");
+  }
 
   function renderChatActivityBar(act) {
-    if (act && typeof act === "object") lastServerActivity = act;
+    if (act && typeof act === "object") {
+      lastServerActivity = act;
+      if (Array.isArray(act.herdr_tabs)) {
+        renderDynamicHerdrTabs(act.herdr_tabs);
+      }
+    }
     const bar = document.getElementById("chatActivityBar");
     const txt = document.getElementById("chatActivityText");
     if (!bar || !txt) return;
@@ -2100,8 +2151,11 @@
     const queuedCnt = Number(a.queued_red_phone_count || 0);
     const execActive = Number(a.executive_active || 0) > 0;
     const gpuPhase = String(a.gpu_active_phase || "").replace("PHASE_", "");
+    const blockedHerdr = busyHerdr.filter(x => String(x).toUpperCase().includes("BLOCKED"));
     let label = "";
-    if (tool && tool.tool) {
+    if (blockedHerdr.length > 0) {
+      label = `\u26A0 APPROVAL REQUIRED IN HERDR: ${blockedHerdr.join(" | ")} — awaiting your permission`;
+    } else if (tool && tool.tool) {
       const el = tool.elapsed_sec !== undefined ? ` (${Math.round(Number(tool.elapsed_sec))}s)` : "";
       label = `GEMMA-PRIME \u2192 ${String(tool.tool).toUpperCase()}${tool.detail ? ": " + tool.detail : ""}${el}`;
     } else if (execActive) {
@@ -2123,13 +2177,14 @@
     if (label) {
       txt.textContent = label;
       bar.classList.add("visible");
+      bar.classList.toggle("approval-blocked", blockedHerdr.length > 0);
       if (log && (!wasVisible || nearBottom)) {
         requestAnimationFrame(() => {
           log.scrollTop = log.scrollHeight;
         });
       }
     } else {
-      bar.classList.remove("visible");
+      bar.classList.remove("visible", "approval-blocked");
     }
   }
   let lastVoiceState = { running: false, phase: "OFF", muted: false };
@@ -2545,6 +2600,33 @@
     const box = document.getElementById("pulseBoardList");
     if (!box || !Array.isArray(pulse.items)) return;
     let html = "";
+    const hTabs = Array.isArray(pulse.herdr_tabs) && pulse.herdr_tabs.length ? pulse.herdr_tabs : lastLiveHerdrTabs;
+    for (const ht of hTabs) {
+      const stLow = String(ht.status || "idle").toLowerCase();
+      const isPerm = Boolean(ht.gemma_permitted);
+      const isBlk = stLow === "blocked";
+      const isWrk = stLow === "working";
+      const dotCol = isBlk ? "#ff5252" : (isWrk ? "#ffae42" : "#2ee5a8");
+      const stBadgeCls = isBlk ? "badge" : (isWrk ? "badge cyan" : "badge emerald");
+      const stText = isBlk ? "\u26A0 BLOCKED (NEEDS AUTH)" : stLow.toUpperCase();
+      const rowStyle = isBlk ? ' style="border-left-color:#ff5252;background:rgba(90,14,22,0.28);"' : "";
+      html += `
+        <div class="mem-item ${isPerm ? 'locked' : ''}"${rowStyle}>
+          <div class="mem-meta">
+            <span>
+              <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${dotCol};margin-right:5px;box-shadow:0 0 5px ${dotCol};"></span>
+              <strong>${escHtml(ht.label)}</strong>
+              <code>${escHtml(ht.agent || "agent")} \u2022 ${escHtml(ht.pane_id || "")}</code>
+              <span class="${stBadgeCls}">${escHtml(stText)}</span>
+            </span>
+            <span style="display:inline-flex;gap:4px;">
+              <button class="fold-btn" type="button" data-herdr-log="1" title="View live terminal pane in HERDR log tab">TERMINAL</button>
+              <button class="fold-btn" type="button" data-toggle-tab="${escHtml(String(ht.label || '').toLowerCase())}" title="Toggle whether Gemma-Prime &amp; Pulse may access this tab">${isPerm ? "GEMMA: ON" : "\uD83D\uDD12 PRIVATE"}</button>
+            </span>
+          </div>
+        </div>
+      `;
+    }
     const rLoops = pulse.recurring_loops || [];
     for (const lp of rLoops) {
       const en = Boolean(lp.enabled);
@@ -3532,7 +3614,17 @@
     }
 
     const sendEpoch = Date.now() / 1000;
-    const relayMatch = text.match(/^\/(agy|codex|claude)\s+([\s\S]+)$/i);
+    const _BUILTIN_UI_SLASH = new Set([
+      "quit", "exit", "q", "status", "train", "vault", "consolidate",
+      "rules", "loops", "think", "sandbox", "exec", "web", "rule",
+      "loop", "close", "frame", "inbox", "spine", "help"
+    ]);
+    const rawSlashMatch = text.match(/^\/([a-z0-9][a-z0-9_-]{0,31})\s+([\s\S]+)$/i);
+    const relayMatch = (
+      rawSlashMatch
+      && !_BUILTIN_UI_SLASH.has(rawSlashMatch[1].toLowerCase())
+      && knownPermittedHerdrSlashes.has(rawSlashMatch[1].toLowerCase())
+    ) ? rawSlashMatch : null;
     let relayCard = null;
     if (relayMatch) {
       const tgtUp = relayMatch[1].toUpperCase();
@@ -3784,13 +3876,32 @@
     refreshLogs();
   }
 
+  const dynChipsEl = document.getElementById("dynamicHerdrTabChips");
+  if (dynChipsEl) {
+    dynChipsEl.addEventListener("click", (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest("button[data-prefill-slash], button[data-open-herdr-log]") : null;
+      if (!btn) return;
+      if (btn.dataset.prefillSlash) {
+        prefillAgentSlash(btn.dataset.prefillSlash);
+      } else if (btn.dataset.openHerdrLog) {
+        setLogSource("herdr");
+      }
+    });
+  }
+
   document.getElementById("pulseBoardList").addEventListener("click", (ev) => {
-    const btn = ev.target && ev.target.closest ? ev.target.closest("button[data-pulse-op], button[data-draft-decision]") : null;
+    const btn = ev.target && ev.target.closest
+      ? ev.target.closest("button[data-pulse-op], button[data-draft-decision], button[data-toggle-tab], button[data-herdr-log]")
+      : null;
     if (!btn) return;
     if (btn.dataset.pulseOp && btn.dataset.loopId) {
       triggerPulseLoop(btn.dataset.pulseOp, btn.dataset.loopId);
     } else if (btn.dataset.draftDecision && btn.dataset.draftId) {
       reviewPulseDraft(btn.dataset.draftId, btn.dataset.draftDecision);
+    } else if (btn.dataset.toggleTab) {
+      triggerPulseAction("toggle_tab_permission", { tab_label: btn.dataset.toggleTab });
+    } else if (btn.dataset.herdrLog) {
+      setLogSource("herdr");
     }
   });
 
