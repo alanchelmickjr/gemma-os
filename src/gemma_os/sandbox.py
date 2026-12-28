@@ -13,6 +13,7 @@ Implements docs/SANDBOX_AND_NETWORK_SPEC.md:
 
 import errno
 import fcntl
+import hashlib
 import html as html_lib
 import ipaddress
 import json
@@ -911,9 +912,6 @@ class HerdrOrchestrationBridge:
         )
         chrome_substrings = (
             "% context left",
-            "GPT-5",
-            "GPT-6",
-            "Claude Opus",
             "task(s) · /tasks",
         )
         saw_divider_after_reply = False
@@ -935,7 +933,9 @@ class HerdrOrchestrationBridge:
                 break
             if st in ("❯", "›", ">") or any(st.startswith(p) for p in chrome_prefixes):
                 continue
-            if any(sub in st for sub in chrome_substrings) and ("~/" in st or "·" in st or "•" in st):
+            if any(sub in st for sub in chrome_substrings):
+                continue
+            if st.startswith(("GPT-5", "GPT-6", "Claude Opus", "auto · Gemini ")) and ("·" in st or "•" in st):
                 continue
             saw_divider_after_reply = False
             cleaned_lines.append(s)
@@ -1787,18 +1787,36 @@ class HerdrOrchestrationBridge:
                 if status_now != "working":
                     break
 
+        # Claude Code v2.1+ collapses bracketed pastes >~360 chars into unsubmitted `[Pasted text #N]`.
+        # Spill long/multiline Claude prompts onto a 0600 SSD file BEFORE either spooling or direct send!
+        ag_kind_low = str((ag_info or {}).get("agent") or "").strip().lower()
+        tab_lbl_low = str((ag_info or {}).get("tab_label") or "").strip().lower()
+        echoed_clean_msg = clean_msg
+        if (
+            (ag_kind_low == "claude" or tab_lbl_low == "claude")
+            and not self._allow_regular_file_socket_for_tests
+            and (len(wire_msg) > 360 or "\n" in wire_msg)
+        ):
+            os.makedirs(self.cfg.tmp_dir, exist_ok=True)
+            cl_prompt_path = os.path.join(self.cfg.tmp_dir, f"claude_hotline_{call_id}.md")
+            StorageBoundaryGate(self.cfg).assert_allowed_storage_path(cl_prompt_path, purpose="spill long Claude prompt on SSD")
+            fd_cl = os.open(cl_prompt_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd_cl, (wire_msg + "\n").encode("utf-8"))
+            finally:
+                os.close(fd_cl)
+            echoed_clean_msg = f"Use your Read tool on {cl_prompt_path} and answer its request concisely in terminal."
+            wire_msg = f"[RED PHONE {call_id} FROM {eff_caller}] {echoed_clean_msg}"
+
         if status_now in ("working", "blocked"):
             delivery = "AUTO_QUEUED_WAITING_APPROVAL" if status_now == "blocked" else "AUTO_QUEUED_RINGS_ON_IDLE"
-            norm_msg_sig = re.sub(r"\s+", " ", clean_msg).strip().lower()[:220]
-            dedup_key = (f"{eff_caller.upper()}->{pane_id}", norm_msg_sig)
+            # Deduplicate strictly on exact normalized full prompt SHA-256 so distinct requests
+            # (e.g. hourly mail poll vs gap analysis, or WO-1 vs WO-2) are NEVER swallowed!
+            norm_msg_full = re.sub(r"\s+", " ", clean_msg).strip().lower()
+            msg_sha = hashlib.sha256(norm_msg_full.encode("utf-8")).hexdigest()
+            dedup_key = (f"{eff_caller.upper()}->{pane_id}", msg_sha)
             with self._spool_lock:
                 existing_cid = self._pending_spool_keys.get(dedup_key)
-                if existing_cid is None and eff_caller.upper() == "GEMMA-PRIME":
-                    # Prevent autonomous/Gemma retry loops from stacking >1 queued call onto the same busy pane
-                    for (k_target, _k_sig), k_cid in self._pending_spool_keys.items():
-                        if k_target == f"GEMMA-PRIME->{pane_id}":
-                            existing_cid = k_cid
-                            break
                 if existing_cid is not None:
                     return {
                         "ok": True,
@@ -1810,17 +1828,17 @@ class HerdrOrchestrationBridge:
                         "answered": False,
                         "queued": True,
                         "delivery": delivery,
+                        "echoed_clean_msg": echoed_clean_msg,
                         "note": (
-                            f"{eff_target} ({pane_id}) is still '{status_now}' and already has queued Red Phone call "
-                            f"{existing_cid} waiting to ring on idle; duplicate retry suppressed. Wait for completion."
+                            f"{eff_target} ({pane_id}) is still '{status_now}' and already has this exact Red Phone call "
+                            f"{existing_cid} queued to ring on idle; identical retry suppressed."
                         ),
                     }
-                self._pending_spool_keys[dedup_key] = call_id
 
-            # A terminal snapshot is optional; failure must not discard the request.
+            # A terminal snapshot is optional; failure must not discard the request or leak a dedup key.
             try:
                 snap = self.read_output(pane_id, lines=55)
-            except (GateViolationError, OSError, ValueError):
+            except Exception:
                 snap = {}
             self.record_red_phone_event(
                 call_id=call_id,
@@ -1831,16 +1849,18 @@ class HerdrOrchestrationBridge:
                 reply=snap.get("output", ""),
                 status=delivery,
             )
-            self._spool_queue.put(
-                {
-                    "call_id": call_id,
-                    "target": eff_target,
-                    "caller": eff_caller,
-                    "wire_message": wire_msg,
-                    "dedup_key": dedup_key,
-                    "on_delivered_cb": on_delivered_cb,
-                }
-            )
+            with self._spool_lock:
+                self._pending_spool_keys[dedup_key] = call_id
+                self._spool_queue.put(
+                    {
+                        "call_id": call_id,
+                        "target": eff_target,
+                        "caller": eff_caller,
+                        "wire_message": wire_msg,
+                        "dedup_key": dedup_key,
+                        "on_delivered_cb": on_delivered_cb,
+                    }
+                )
             self._ensure_spool_worker()
             append_sandbox_audit_log(
                 self.cfg, f"red_phone {call_id} -> {eff_target} ({pane_id}) status={status_now} ({delivery})"
@@ -1854,6 +1874,7 @@ class HerdrOrchestrationBridge:
                 "answered": False,
                 "queued": True,
                 "delivery": delivery,
+                "echoed_clean_msg": echoed_clean_msg,
                 "live_pane_tail": snap.get("output", ""),
                 "note": (
                     f"{eff_target} ({pane_id}) is currently '{status_now}'; your Red Phone message {call_id} is "
@@ -1861,24 +1882,6 @@ class HerdrOrchestrationBridge:
                     "It will be sent when the agent reaches idle/done; any approval prompt must be resolved first."
                 ),
             }
-
-        # Claude Code v2.1+ collapses bracketed pastes >~360 chars into unsubmitted `[Pasted text #N]`.
-        # Spill long/multiline Claude prompts onto a verified SSD file and send a compact 1-line Read pointer!
-        ag_kind_low = str((ag_info or {}).get("agent") or "").strip().lower()
-        tab_lbl_low = str((ag_info or {}).get("tab_label") or "").strip().lower()
-        echoed_clean_msg = clean_msg
-        if (
-            (ag_kind_low == "claude" or tab_lbl_low == "claude")
-            and not self._allow_regular_file_socket_for_tests
-            and (len(wire_msg) > 360 or "\n" in wire_msg)
-        ):
-            os.makedirs(self.cfg.tmp_dir, exist_ok=True)
-            cl_prompt_path = os.path.join(self.cfg.tmp_dir, f"claude_hotline_{call_id}.md")
-            StorageBoundaryGate(self.cfg).assert_allowed_storage_path(cl_prompt_path, purpose="spill long Claude prompt on SSD")
-            with open(cl_prompt_path, "w", encoding="utf-8") as cpfh:
-                cpfh.write(wire_msg + "\n")
-            echoed_clean_msg = f"Use your Read tool on {cl_prompt_path} and answer its request concisely in terminal."
-            wire_msg = f"[RED PHONE {call_id} FROM {eff_caller}] {echoed_clean_msg}"
 
         if callable(on_before_wait_cb):
             try:
@@ -1900,78 +1903,99 @@ class HerdrOrchestrationBridge:
             and bound_run is HerdrOrchestrationBridge._run_herdr
             and os.path.isfile(self.herdr_bin)
         )
+        reply_tail = ""
+        clean_reply = ""
         if use_interruptible_wait:
-            # 1) Atomic prompt delivery without --wait (~15 ms), then 2) interruptible `agent wait` event trigger!
+            # 1) Atomic prompt delivery without --wait (~15 ms), 2) settle + loop `agent wait` until
+            # a correlated post-header reply actually exists (preventing pre-working false ANSWERED!).
             rc, out, err = self._run_herdr(["agent", "prompt", pane_id, wire_msg], timeout_sec=12.0)
             if rc == 0:
-                wait_ms = max(4000, min(175000, int((eff_timeout - 2.0) * 1000)))
-                env = self._build_clean_herdr_env()
-                wait_proc = subprocess.Popen(
-                    [
-                        self.herdr_bin,
-                        "agent",
-                        "wait",
-                        pane_id,
-                        "--until",
-                        "idle",
-                        "--until",
-                        "done",
-                        "--timeout",
-                        str(wait_ms),
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    stdin=subprocess.DEVNULL,
-                    env=env,
-                )
                 wait_deadline = time.monotonic() + eff_timeout
-                aborted_wait = False
-                while wait_proc.poll() is None:
+                time.sleep(0.85)
+                while True:
                     if (should_abort is not None and should_abort()) or time.monotonic() >= wait_deadline:
-                        aborted_wait = True
-                        try:
-                            wait_proc.terminate()
-                            wait_proc.wait(timeout=0.5)
-                        except (OSError, subprocess.TimeoutExpired):
-                            try:
-                                wait_proc.kill()
-                            except OSError:
-                                pass
+                        rc = 124
+                        err = "timeout (interrupted in wait; background completion trigger active)"
                         break
-                    time.sleep(0.08)
-                w_out_b, w_err_b = wait_proc.communicate()
-                if aborted_wait or wait_proc.returncode != 0:
-                    rc = 124
-                    out = w_out_b.decode("utf-8", errors="replace").strip()
-                    err = (
-                        "timeout (interrupted in wait; background completion trigger active)"
-                        if aborted_wait
-                        else (w_err_b.decode("utf-8", errors="replace").strip() or "timeout")
+                    rem_ms = max(2000, min(12000, int((wait_deadline - time.monotonic()) * 1000)))
+                    env = self._build_clean_herdr_env()
+                    wait_proc = subprocess.Popen(
+                        [
+                            self.herdr_bin,
+                            "agent",
+                            "wait",
+                            pane_id,
+                            "--until",
+                            "idle",
+                            "--until",
+                            "done",
+                            "--timeout",
+                            str(rem_ms),
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        stdin=subprocess.DEVNULL,
+                        env=env,
                     )
+                    aborted_slice = False
+                    while wait_proc.poll() is None:
+                        if (should_abort is not None and should_abort()) or time.monotonic() >= wait_deadline:
+                            aborted_slice = True
+                            try:
+                                wait_proc.terminate()
+                                wait_proc.wait(timeout=0.5)
+                            except (OSError, subprocess.TimeoutExpired):
+                                try:
+                                    wait_proc.kill()
+                                except OSError:
+                                    pass
+                            break
+                        time.sleep(0.08)
+                    wait_proc.communicate()
+                    if aborted_slice:
+                        rc = 124
+                        err = "timeout (interrupted in wait; background completion trigger active)"
+                        break
+                    if wait_proc.returncode == 0:
+                        snap_try = self.read_output(pane_id, lines=120)
+                        cand_tail = str(snap_try.get("output") or "").strip()
+                        cand_clean = self.extract_clean_agent_reply_after_call_id(
+                            cand_tail, call_id, echoed_clean_msg
+                        )
+                        if cand_clean:
+                            reply_tail = cand_tail
+                            clean_reply = cand_clean
+                            rc = 0
+                            break
+                        # Idle notification belonged to pre-prompt state; pause briefly & keep waiting!
+                        time.sleep(0.6)
+            status_tag = "ANSWERED" if (rc == 0 and bool(clean_reply)) else ("DELIVERED_AGENT_WORKING" if rc == 124 else "WAIT_TIMEOUT_STILL_WORKING")
+            if rc == 124:
+                rc = 0
         else:
             cmd = ["agent", "prompt", pane_id, wire_msg]
             if wait_for_reply:
                 wait_ms = max(4000, min(175000, int((eff_timeout - 3.0) * 1000)))
                 cmd.extend(["--wait", "--timeout", str(wait_ms)])
             rc, out, err = self._run_herdr(cmd, timeout_sec=eff_timeout + 3.0)
-
-        # A fire-and-forget dispatch has no answer yet. Scraping immediately can
-        # surface an unrelated previous turn as this call's response.
-        snap_after = self.read_output(pane_id, lines=110) if rc == 0 and wait_for_reply else {"output": ""}
-        reply_tail = str(snap_after.get("output") or "").strip()
-
-        status_tag = "ANSWERED" if (rc == 0 and wait_for_reply) else ("DISPATCHED" if rc == 0 else "WAIT_TIMEOUT_STILL_WORKING")
-        if rc != 0 and any(s in (err + out).lower() for s in ("timeout", "timed out")):
-            # Prompt WAS delivered and agent is actively working on it! Do NOT scrape unfinished scrollback as a reply.
-            reply_tail = ""
-            rc = 0
-            status_tag = "DELIVERED_AGENT_WORKING"
-
-        clean_reply = (
-            self.extract_clean_agent_reply_after_call_id(reply_tail, call_id, echoed_clean_msg)
-            if (rc == 0 and status_tag == "ANSWERED" and reply_tail)
-            else ""
-        )
+            snap_after = self.read_output(pane_id, lines=110) if rc == 0 and wait_for_reply else {"output": ""}
+            reply_tail = str(snap_after.get("output") or "").strip()
+            status_tag = "ANSWERED" if (rc == 0 and wait_for_reply) else ("DISPATCHED" if rc == 0 else "WAIT_TIMEOUT_STILL_WORKING")
+            if rc != 0 and any(s in (err + out).lower() for s in ("timeout", "timed out")):
+                reply_tail = ""
+                rc = 0
+                status_tag = "DELIVERED_AGENT_WORKING"
+            clean_reply = (
+                self.extract_clean_agent_reply_after_call_id(reply_tail, call_id, echoed_clean_msg)
+                if (rc == 0 and status_tag == "ANSWERED" and reply_tail)
+                else ""
+            )
+            if (
+                status_tag == "ANSWERED"
+                and not clean_reply
+                and not self._allow_regular_file_socket_for_tests
+            ):
+                status_tag = "DELIVERED_AGENT_WORKING"
 
         self.record_red_phone_event(
             call_id=call_id,
@@ -2088,8 +2112,8 @@ class GemmaToolHarness:
             return
         try:
             self.memory_graph.append_dialogue_turn(
-                user_text=scrub_potential_secrets(header_line)[:700],
-                reply_text=scrub_potential_secrets(body_line)[:900],
+                user_text=scrub_potential_secrets(header_line)[:2600],
+                reply_text=scrub_potential_secrets(body_line)[:2400],
                 channel=channel,
             )
         except Exception:
@@ -2237,8 +2261,9 @@ class GemmaToolHarness:
 
                 def _on_spool_delivered(deliv_pane: str, deliv_cid: str) -> None:
                     if spool_armed["from_spool"] and callable(hook):
-                        hook(deliv_pane, tgt, deliv_cid, msg, time.time())
+                        hook(deliv_pane, tgt, deliv_cid, watch_msg_box["txt"], time.time())
 
+                watch_msg_box = {"txt": msg}
                 rp_res = self.herdr_bridge.call_red_phone(
                     msg,
                     target=tgt,
@@ -2249,6 +2274,7 @@ class GemmaToolHarness:
                     should_abort=should_abort,
                 )
                 watch_msg = str(rp_res.get("echoed_clean_msg") or msg)
+                watch_msg_box["txt"] = watch_msg
                 if rp_res.get("queued") and not rp_res.get("coalesced_into"):
                     spool_armed["from_spool"] = True
                 elif (
@@ -2276,12 +2302,17 @@ class GemmaToolHarness:
                 if self.memory_graph is not None and msg and not rp_res.get("coalesced_into"):
                     clean_ans = str(rp_res.get("clean_reply") or "").strip()
                     if pre_emitted["done"]:
-                        # Outbound purple card was already streamed live at 0 ms; now stream inline reply if answered!
                         if clean_ans:
                             self._emit_inside_action_card(
                                 f"[{tgt.upper()}@HERDR REPLY -> {rp_res.get('call_id', 'RED_PHONE')}]\n{clean_ans}",
                                 "",
                                 channel="AGY_TO_GEMMA",
+                            )
+                        elif not rp_res.get("ok"):
+                            self._emit_inside_action_card(
+                                f"[{tgt.upper()}@HERDR DELIVERY FAULT -> {rp_res.get('call_id', 'RED_PHONE')}]",
+                                str(rp_res.get("error") or "Herdr prompt failed")[:900],
+                                channel="GEMMA_TO_AGY",
                             )
                     else:
                         if clean_ans:
@@ -2493,6 +2524,7 @@ class GemmaToolHarness:
                         f"Work Order {wo['work_order_id']} ({wo['task_id']}) assigned in {res.get('inbox_path')}: "
                         f"{wo['objective'][:240]} (Allowed paths: {wo.get('allowed_paths')})",
                         target=str(a.get("target") or "agy"),
+                        caller_label="GEMMA-SPINE",
                         wait_for_reply=False,
                     )
                     res["red_phone_ring"] = {

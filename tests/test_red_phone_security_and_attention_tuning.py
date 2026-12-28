@@ -701,22 +701,28 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
             )
             r2 = svc.coordinator.tool_harness.execute_tool(
                 "red_phone",
-                {"target": "codex", "message": "Check Gmail inbox again", "wait_for_reply": False},
+                {"target": "codex", "message": "  check gmail   inbox now ", "wait_for_reply": False},
+            )
+            r3 = svc.coordinator.tool_harness.execute_tool(
+                "red_phone",
+                {"target": "codex", "message": "Perform CyberWave Track 2 gap analysis", "wait_for_reply": False},
             )
             self.assertTrue(r1["queued"])
             self.assertTrue(r2["queued"])
+            self.assertTrue(r3["queued"])
             self.assertEqual(r2.get("coalesced_into"), r1["call_id"])
+            self.assertIsNone(r3.get("coalesced_into"), "Distinct GEMMA-PRIME request must never be dropped!")
 
             turns = svc.graph.list_dialogue_turns(limit=10)
-            self.assertEqual(len(turns), 1, "Coalesced retry must not spam duplicate GEMMA_TO_AGY cards")
+            self.assertEqual(len(turns), 2, "Identical retry coalesces; distinct request emits its own card")
             self.assertNotIn("RAW TUI GARBAGE", turns[0]["reply_text"])
             self.assertIn("queued", turns[0]["reply_text"].lower())
 
             pane_state["status"] = "idle"
             deadline = time.monotonic() + 4.0
-            while time.monotonic() < deadline and not delivered:
+            while time.monotonic() < deadline and len(delivered) < 2:
                 time.sleep(0.05)
-            self.assertEqual(len(delivered), 1, "Only one spooled prompt should be delivered once idle")
+            self.assertEqual(len(delivered), 2, "Both distinct queued prompts must deliver once idle")
         finally:
             pane_state["status"] = "done"
             if hb._spool_worker:

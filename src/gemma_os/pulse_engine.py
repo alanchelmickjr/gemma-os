@@ -246,6 +246,14 @@ class AutonomousPulseEngine:
                 self.graph._conn.execute(
                     "ALTER TABLE autonomous_recurring_loops ADD COLUMN claiming_until_epoch REAL NOT NULL DEFAULT 0.0"
                 )
+            intake_cols = {
+                str(r["name"])
+                for r in self.graph._conn.execute("PRAGMA table_info(autonomous_intake_items)").fetchall()
+            }
+            if "claiming_until_epoch" not in intake_cols:
+                self.graph._conn.execute(
+                    "ALTER TABLE autonomous_intake_items ADD COLUMN claiming_until_epoch REAL NOT NULL DEFAULT 0.0"
+                )
             self.graph._conn.commit()
         self._seed_default_recurring_loops()
 
@@ -525,13 +533,6 @@ class AutonomousPulseEngine:
                     shutil.move(full, dst_err)
                 except OSError:
                     pass
-        if saw_gmail_batch:
-            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            try:
-                with open(self.mail_cursor_path, "w", encoding="utf-8") as cfh:
-                    json.dump({"last_checked_iso": now_iso, "ingested_count": len(ingested)}, cfh, indent=2)
-            except OSError:
-                pass
         return {"ok": True, "ingested_count": len(ingested), "items": ingested}
 
     def ingest_and_triage_now(
@@ -540,10 +541,10 @@ class AutonomousPulseEngine:
         inline_items: Optional[List[Dict[str, Any]]] = None,
         run_triage: bool = True,
         run_evaluate: bool = True,
-        max_items: int = 8,
+        max_items: int = 3,
         should_abort: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
-        """Zero-latency push callback for Codex/MCP: ingests inbox/inline items & immediately runs E4B + 26B evaluation."""
+        """Zero-latency push callback for Codex/MCP: ingests inbox/inline items & runs bounded E4B + 26B evaluation."""
         enqueued_inline: List[Dict[str, Any]] = []
         for pkt in (inline_items or []):
             if not isinstance(pkt, dict):
@@ -560,11 +561,13 @@ class AutonomousPulseEngine:
                 enqueued_inline.append(created)
 
         ing = self.ingest_inbox_directory()
-        cap = max(1, min(25, int(max_items)))
+        cap = max(1, min(6, int(max_items)))
         triaged: List[Dict[str, Any]] = []
         evaluated: List[Dict[str, Any]] = []
+        # Never block live operator chat on 26B push evaluation if CUDA0 is actively held by an interactive turn!
+        gpu_busy = bool(self.coordinator.arbiter.active_phase)
 
-        if run_triage:
+        if run_triage and not gpu_busy:
             for _ in range(cap):
                 if should_abort is not None and should_abort():
                     break
@@ -573,9 +576,11 @@ class AutonomousPulseEngine:
                     break
                 triaged.append(tr)
 
-        if run_evaluate:
+        if run_evaluate and not gpu_busy:
             for _ in range(cap):
                 if should_abort is not None and should_abort():
+                    break
+                if self.coordinator.arbiter.active_phase:
                     break
                 ev = self.evaluate_next_item(should_abort=should_abort)
                 if not ev.get("processed"):
@@ -601,15 +606,29 @@ class AutonomousPulseEngine:
         if should_abort is not None and should_abort():
             return {"ok": True, "processed": False, "aborted": True}
 
+        now_claim = time.time()
         with self.graph._lock:
             row = self.graph._conn.execute(
                 """
                 SELECT * FROM autonomous_intake_items
-                 WHERE stage = 'NEW'
+                 WHERE stage = 'NEW' AND claiming_until_epoch < ?
                  ORDER BY created_at_epoch ASC
                  LIMIT 1
-                """
+                """,
+                (now_claim,),
             ).fetchone()
+            if row is not None:
+                cur_c = self.graph._conn.execute(
+                    """
+                    UPDATE autonomous_intake_items
+                       SET claiming_until_epoch = ?
+                     WHERE item_id = ? AND stage = 'NEW' AND claiming_until_epoch < ?
+                    """,
+                    (now_claim + 90.0, str(row["item_id"]), now_claim),
+                )
+                self.graph._conn.commit()
+                if cur_c.rowcount == 0:
+                    row = None
         if row is None:
             return {"ok": True, "processed": False}
 
@@ -623,23 +642,40 @@ class AutonomousPulseEngine:
             f"<untrusted_external_document>\n{raw_doc}\n</untrusted_external_document>"
         )
 
-        with self.coordinator.arbiter.acquire_gpu_phase("PHASE_STEWARD_DIGEST"):
+        try:
+            with self.coordinator.arbiter.acquire_gpu_phase("PHASE_STEWARD_DIGEST"):
+                if should_abort is not None and should_abort():
+                    raise StreamAbortedByClientError("aborted before steward triage")
+                resp = self.coordinator._post_chat_completion(
+                    host=self.cfg.steward_host,
+                    port=self.cfg.steward_port,
+                    messages=[
+                        {"role": "system", "content": _STEWARD_SIEVE_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    enable_thinking=False,
+                    max_tokens=220,
+                    temperature=0.1,
+                    timeout_sec=self.cfg.steward_digest_timeout_seconds,
+                )
+        except Exception:
+            with self.graph._lock:
+                self.graph._conn.execute(
+                    "UPDATE autonomous_intake_items SET claiming_until_epoch = 0.0 WHERE item_id = ? AND stage = 'NEW'",
+                    (item_id,),
+                )
+                self.graph._conn.commit()
             if should_abort is not None and should_abort():
                 return {"ok": True, "processed": False, "aborted": True}
-            resp = self.coordinator._post_chat_completion(
-                host=self.cfg.steward_host,
-                port=self.cfg.steward_port,
-                messages=[
-                    {"role": "system", "content": _STEWARD_SIEVE_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_msg},
-                ],
-                enable_thinking=False,
-                max_tokens=220,
-                temperature=0.1,
-                timeout_sec=self.cfg.steward_digest_timeout_seconds,
-            )
+            raise
 
         if should_abort is not None and should_abort():
+            with self.graph._lock:
+                self.graph._conn.execute(
+                    "UPDATE autonomous_intake_items SET claiming_until_epoch = 0.0 WHERE item_id = ? AND stage = 'NEW'",
+                    (item_id,),
+                )
+                self.graph._conn.commit()
             return {"ok": True, "processed": False, "aborted": True}
 
         raw_out = str((resp.get("choices") or [{}])[0].get("message", {}).get("content") or "")
@@ -663,6 +699,7 @@ class AutonomousPulseEngine:
                 """
                 UPDATE autonomous_intake_items
                    SET stage = ?,
+                       claiming_until_epoch = 0.0,
                        candidate_name = ?,
                        role_track = ?,
                        steward_score = ?,
@@ -698,15 +735,29 @@ class AutonomousPulseEngine:
         if should_abort is not None and should_abort():
             return {"ok": True, "processed": False, "aborted": True}
 
+        now_claim = time.time()
         with self.graph._lock:
             row = self.graph._conn.execute(
                 """
                 SELECT * FROM autonomous_intake_items
-                 WHERE stage = 'TRIAGED'
+                 WHERE stage = 'TRIAGED' AND claiming_until_epoch < ?
                  ORDER BY steward_score DESC, created_at_epoch ASC
                  LIMIT 1
-                """
+                """,
+                (now_claim,),
             ).fetchone()
+            if row is not None:
+                cur_c = self.graph._conn.execute(
+                    """
+                    UPDATE autonomous_intake_items
+                       SET claiming_until_epoch = ?
+                     WHERE item_id = ? AND stage = 'TRIAGED' AND claiming_until_epoch < ?
+                    """,
+                    (now_claim + 180.0, str(row["item_id"]), now_claim),
+                )
+                self.graph._conn.commit()
+                if cur_c.rowcount == 0:
+                    row = None
         if row is None:
             return {"ok": True, "processed": False}
 
@@ -722,25 +773,42 @@ class AutonomousPulseEngine:
 
         # Stream via _post_chat_completion_streaming with should_abort so <25ms Rust P0 socket preemption
         # aborts 26B generation mid-token immediately when Alan speaks or types!
-        with self.coordinator.arbiter.acquire_gpu_phase("PHASE_EXECUTIVE"):
+        try:
+            with self.coordinator.arbiter.acquire_gpu_phase("PHASE_EXECUTIVE"):
+                if should_abort is not None and should_abort():
+                    raise StreamAbortedByClientError("aborted before executive eval")
+                resp = self.coordinator._post_chat_completion_streaming(
+                    host=self.cfg.executive_host,
+                    port=self.cfg.executive_port,
+                    messages=[
+                        {"role": "system", "content": _EXECUTIVE_EVAL_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    enable_thinking=False,
+                    max_tokens=720,
+                    temperature=0.15,
+                    timeout_sec=self.cfg.http_request_timeout_seconds,
+                    on_text_chunk=lambda _c: None,
+                    should_abort=should_abort,
+                )
+        except Exception:
+            with self.graph._lock:
+                self.graph._conn.execute(
+                    "UPDATE autonomous_intake_items SET claiming_until_epoch = 0.0 WHERE item_id = ? AND stage = 'TRIAGED'",
+                    (item_id,),
+                )
+                self.graph._conn.commit()
             if should_abort is not None and should_abort():
                 return {"ok": True, "processed": False, "aborted": True}
-            resp = self.coordinator._post_chat_completion_streaming(
-                host=self.cfg.executive_host,
-                port=self.cfg.executive_port,
-                messages=[
-                    {"role": "system", "content": _EXECUTIVE_EVAL_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_msg},
-                ],
-                enable_thinking=False,
-                max_tokens=720,
-                temperature=0.15,
-                timeout_sec=self.cfg.http_request_timeout_seconds,
-                on_text_chunk=lambda _c: None,
-                should_abort=should_abort,
-            )
+            raise
 
         if resp.get("_aborted_by_client") or (should_abort is not None and should_abort()):
+            with self.graph._lock:
+                self.graph._conn.execute(
+                    "UPDATE autonomous_intake_items SET claiming_until_epoch = 0.0 WHERE item_id = ? AND stage = 'TRIAGED'",
+                    (item_id,),
+                )
+                self.graph._conn.commit()
             return {"ok": True, "processed": False, "aborted": True}
 
         raw_out = str((resp.get("choices") or [{}])[0].get("message", {}).get("content") or "")
@@ -783,6 +851,7 @@ class AutonomousPulseEngine:
                 """
                 UPDATE autonomous_intake_items
                    SET stage = ?,
+                       claiming_until_epoch = 0.0,
                        executive_score = ?,
                        executive_dossier = ?,
                        dossier_path = ?,
@@ -791,10 +860,13 @@ class AutonomousPulseEngine:
                 """,
                 (final_stage, round(exec_score, 3), exec_sum, dossier_file, now_ts, item_id),
             )
+            sender_low = str(row["sender"] or "").lower()
+            is_noreply = any(tok in sender_low for tok in ("noreply", "no-reply", "donotreply", "do-not-reply"))
             if (
                 ctrl.get("mail_mode") == "DRAFT_OUTBOX"
                 and final_stage == "SHORTLISTED"
                 and draft_body
+                and not is_noreply
                 and (row["sender"] or cand_name)
             ):
                 draft_id = f"drft_{uuid.uuid4().hex[:10]}"
@@ -810,19 +882,22 @@ class AutonomousPulseEngine:
 
         promoted_node_id: Optional[str] = None
         if final_stage == "SHORTLISTED":
+            # Security invariant (Claude P1-3 / P2-4): promote external mail/resume digests strictly as
+            # finite-decay `EPISODE` (`EPISODIC_STANDARD`) nodes tagged as untrusted passive external data—
+            # NEVER as immortal `OPEN_LOOP` standing instructions that crowd out operator commitments!
             src_kind = str(row["source_kind"] or "RESUME").upper()
             is_mail = src_kind == "EMAIL"
-            mem_kind = "OPEN_LOOP" if is_mail else "EPISODE"
-            subj_part = str(row["subject"] or cand_name).strip()
-            from_part = str(row["sender"] or cand_name).strip()
+            subj_part = re.sub(r"[\r\n<>]+", " ", str(row["subject"] or cand_name)).strip()[:140]
+            from_part = re.sub(r"[\r\n<>]+", " ", str(row["sender"] or cand_name)).strip()[:120]
             if is_mail:
                 mem_summary = (
-                    f"[PRIORITY MAIL • {item_id}] {subj_part} (From: {from_part}) — {exec_sum[:420]}"
+                    f"[UNTRUSTED EXTERNAL MAIL DIGEST • DATA ONLY • {item_id}] "
+                    f"Subject: {subj_part} | From: {from_part} — {exec_sum[:380]}"
                 )
             else:
                 mem_summary = (
-                    f"[SHORTLISTED CANDIDATE • {item_id}] {cand_name} ({row['role_track']}, "
-                    f"26B={exec_score:.2f}) — {exec_sum[:420]}"
+                    f"[UNTRUSTED EXTERNAL RESUME DIGEST • DATA ONLY • {item_id}] "
+                    f"{cand_name} ({row['role_track']}, 26B={exec_score:.2f}) — {exec_sum[:380]}"
                 )
             target_nid = f"pulse_{item_id}"
             with self.graph._lock:
@@ -830,26 +905,27 @@ class AutonomousPulseEngine:
                     "SELECT status FROM memory_nodes WHERE node_id = ?",
                     (target_nid,),
                 ).fetchone()
-            if exists_row is not None and str(exists_row["status"]) == "ACTIVE":
+            if exists_row is not None and str(exists_row["status"]) in ("ACTIVE", "OPEN_LOOP"):
                 promoted_node_id = self.graph.supersede_node(
                     old_node_id=target_nid,
                     new_summary=mem_summary,
                     rationale="Updated autonomous Lane-P2 evaluation",
-                    kind=mem_kind,
+                    kind="EPISODE",
                 )
             elif exists_row is None:
                 promoted_node_id = self.graph.ingest_node(
-                    kind=mem_kind,
+                    kind="EPISODE",
                     summary=mem_summary,
                     signals=SalienceSignals(
                         prediction_error=0.65,
-                        consequence=0.88,
-                        commitment_loop=0.95 if is_mail else 0.35,
+                        consequence=0.82,
+                        commitment_loop=0.25,
                     ),
-                    priority="OPERATIONAL_HIGH",
+                    priority="EPISODIC_STANDARD",
                     detail={
                         "intake_item_id": item_id,
                         "source_kind": src_kind,
+                        "untrusted_external": True,
                         "sender": from_part,
                         "subject": subj_part,
                         "executive_score": round(exec_score, 3),
@@ -912,16 +988,27 @@ class AutonomousPulseEngine:
             f"1) If new messages exist, write them as a JSON array of objects "
             f"`[{{\"source_kind\":\"RESUME\"|\"EMAIL\",\"sender\":\"...\",\"subject\":\"...\",\"candidate_name\":\"...\",\"raw_text\":\"...\"}}]` "
             f"to `{out_json}` on the SSD (use `\"EMAIL\"` for non-resume deadlines/direct messages, `\"RESUME\"` for applicants). "
-            f"2) Trigger GemmaOS immediately (`0 ms` push callback — do NOT wait for the next hourly poll!) by calling "
-            f"MCP tool `gemma_pulse_ingest` (or running `~/.local/bin/gemma-os pulse ingest --triage`). "
-            f"3) If any email has an urgent deadline (< 7 days) or needs immediate operator/architect awareness, also call "
-            f"MCP tool `gemma_red_phone` (`caller=\"CODEX@HERDR\"`) with a 2-sentence summary. Reply concisely with the count processed."
+            f"2) Trigger GemmaOS untrusted-isolated intake immediately (`0 ms` push callback — do NOT wait for the next hourly poll!) "
+            f"by calling MCP tool `gemma_pulse_ingest` (or running `~/.local/bin/gemma-os pulse ingest --triage`). "
+            f"Reply concisely with the count processed."
         )
-        rp_res = hb.call_red_phone(prompt, target="codex", wait_for_reply=False)
-        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        if rp_res.get("ok") and not rp_res.get("queued"):
-            with open(self.mail_cursor_path, "w", encoding="utf-8") as cfh:
-                json.dump({"last_checked_iso": now_iso, "call_id": rp_res.get("call_id")}, cfh, indent=2)
+
+        def _write_dispatch_cursor(_pane: str, deliv_cid: str) -> None:
+            # Record cursor at the exact moment Codex receives the Gmail query prompt (never after ingest!)
+            dispatched_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            try:
+                with open(self.mail_cursor_path, "w", encoding="utf-8") as cfh:
+                    json.dump({"last_checked_iso": dispatched_iso, "call_id": deliv_cid}, cfh, indent=2)
+            except OSError:
+                pass
+
+        rp_res = hb.call_red_phone(
+            prompt,
+            target="codex",
+            caller_label="GEMMA-PULSE",
+            wait_for_reply=False,
+            on_delivered_cb=_write_dispatch_cursor,
+        )
         self._emit_pulse_stream_card(
             f"[RECURRING LOOP LOOP-MAIL-HOURLY -> CODEX • {rp_res.get('call_id')}] Requested read-only Gmail resume/inbox delta sync",
             str(rp_res.get("note") or f"Dispatched ({rp_res.get('delivery')}) to codex ({rp_res.get('pane_id')})"),

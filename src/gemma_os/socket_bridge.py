@@ -132,12 +132,13 @@ class GemmaOSService:
             self._active_watcher_labels[call_id] = f"{target.upper()} ({pane_id}) • {call_id}"
 
         def _watch() -> None:
+            watcher_deadline = time.monotonic() + 900.0
             try:
                 # Brief settle so Herdr transitions pane from idle -> working after prompt injection
                 if not hb._allow_regular_file_socket_for_tests:
                     if self._closed.wait(timeout=0.9):
                         return
-                while not self._closed.is_set():
+                while not self._closed.is_set() and time.monotonic() < watcher_deadline:
                     rc_w, out_w, err_w = hb._run_herdr(
                         ["agent", "wait", pane_id, "--until", "idle", "--until", "done", "--timeout", "8000"],
                         timeout_sec=11.0,
@@ -180,11 +181,18 @@ class GemmaOSService:
                         if self._closed.is_set():
                             return
                         if not reply_txt:
-                            # An idle notification can belong to the preceding task.
-                            # Keep waiting for this call's echoed prompt AND its answer.
+                            # Cleanup any temporary spilled Claude prompt file only once replied or expired;
+                            # while empty, an idle notification can belong to the preceding task.
                             if self._closed.wait(1.0):
                                 return
                             continue
+
+                        cl_tmp = os.path.join(self.cfg.tmp_dir, f"claude_hotline_{call_id}.md")
+                        if os.path.isfile(cl_tmp):
+                            try:
+                                os.unlink(cl_tmp)
+                            except OSError:
+                                pass
 
                         if str(target).strip().lower() == "codex":
                             try:
@@ -330,9 +338,9 @@ class GemmaOSService:
             if bool(p.get("triage", False)) or bool(p.get("evaluate", False)) or p.get("items"):
                 return self.pulse.ingest_and_triage_now(
                     inline_items=list(p.get("items") or []),
-                    run_triage=bool(p.get("triage", True)),
-                    run_evaluate=bool(p.get("evaluate", False)),
-                    max_items=int(p.get("max_items", 8)),
+                    run_triage=True if "triage" not in p else bool(p.get("triage")),
+                    run_evaluate=True if "evaluate" not in p else bool(p.get("evaluate")),
+                    max_items=int(p.get("max_items", 3)),
                     should_abort=should_abort,
                 )
             return self.pulse.ingest_inbox_directory()
@@ -342,7 +350,7 @@ class GemmaOSService:
                 inline_items=list(p.get("items") or []),
                 run_triage=True if "triage" not in p else bool(p.get("triage")),
                 run_evaluate=True if "evaluate" not in p else bool(p.get("evaluate")),
-                max_items=int(p.get("max_items", 8)),
+                max_items=int(p.get("max_items", 3)),
                 should_abort=should_abort,
             )
 
@@ -423,10 +431,11 @@ class GemmaOSService:
                     pane_id=deliv_pane,
                     target=target_ag,
                     call_id=deliv_cid,
-                    clean_msg=clean_msg,
+                    clean_msg=watch_relay_box["txt"],
                     dispatch_epoch=dispatch_ep,
                 )
 
+            watch_relay_box = {"txt": clean_msg}
             rp_res = hb.call_red_phone(
                 clean_msg,
                 target=target_ag,
@@ -434,6 +443,7 @@ class GemmaOSService:
                 wait_for_reply=False,
                 on_delivered_cb=_on_delivered,
             )
+            watch_relay_box["txt"] = str(rp_res.get("echoed_clean_msg") or clean_msg)
             call_id = str(rp_res.get("call_id") or "RED_PHONE")
             tgt_up = target_ag.upper()
             delivery_note = str(rp_res.get("note") or rp_res.get("error") or (

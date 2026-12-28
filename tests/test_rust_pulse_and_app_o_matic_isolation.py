@@ -618,16 +618,26 @@ print('{{"result":{{}}}}')
             self.assertEqual(push_res["inbox_ingested_count"], 1)
             self.assertEqual(push_res["triaged_count"], 1)
             self.assertEqual(push_res["evaluated_count"], 1)
-            self.assertTrue(os.path.isfile(svc.pulse.mail_cursor_path))
 
             promoted_nid = push_res["evaluated"][0]["promoted_node_id"]
             self.assertTrue(promoted_nid and promoted_nid.startswith("pulse_intk_"))
 
-            # 3. Gemma-Prime immediately recalls the Cyberwave deadline as an active OPEN_LOOP in SalienceMemoryGraph!
+            # 3. Security invariant (Claude P1-3 / P2-4): untrusted external email promotes as finite-decay
+            # EPISODE (`UNTRUSTED EXTERNAL MAIL DIGEST`) recalled via semantic search—NEVER injected into
+            # immortal `OPEN_COMMITMENT_LOOPS`!
             open_loops = svc.graph.list_open_loops()
-            self.assertTrue(any(lp["loop_id"] == promoted_nid and "Cohort 3" in lp["summary"] for lp in open_loops))
+            self.assertFalse(any(lp["loop_id"] == promoted_nid for lp in open_loops))
             recalls = svc.handle("recall", {"query": "Cyberwave Cohort 3 project submission deadline"})["recalls"]
-            self.assertTrue(any(r["node_id"] == promoted_nid for r in recalls))
+            self.assertTrue(any(r["node_id"] == promoted_nid and "UNTRUSTED EXTERNAL MAIL DIGEST" in r["summary"] for r in recalls))
+
+            # 4. Once codex becomes idle and receives the queued mail poll, mail_cursor.json updates at delivery time!
+            codex_state["status"] = "idle"
+            deadline_c = os.times()[4] + 4.0
+            import time as _t
+            t_end = _t.monotonic() + 4.0
+            while _t.monotonic() < t_end and not os.path.isfile(svc.pulse.mail_cursor_path):
+                _t.sleep(0.05)
+            self.assertTrue(os.path.isfile(svc.pulse.mail_cursor_path))
         finally:
             codex_state["status"] = "done"
             if hb._spool_worker:
