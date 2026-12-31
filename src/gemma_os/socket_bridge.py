@@ -721,6 +721,7 @@ class GemmaOSService:
                 write_lease_active=bool(p.get("write_lease_active", False)),
                 use_live_steward_if_up=p.get("use_live_steward_if_up"),
                 read_only=bool(p.get("read_only", False)),
+                skip_ingest=bool(p.get("skip_ingest", False)),
                 defer_reinforcement=bool(p.get("defer_reinforcement", False)),
             )
 

@@ -314,7 +314,7 @@ class ConversationalSession:
         frame = self.client.call(
             "attention_frame",
             {"query": cleaned, "defer_reinforcement": self.reply_fn is None,
-             "read_only": bool(new_correction_id)},
+             "skip_ingest": bool(new_correction_id)},
         )
         if new_correction_id:
             frame["pre_ingested_node_id"] = new_correction_id

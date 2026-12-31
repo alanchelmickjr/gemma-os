@@ -876,6 +876,7 @@ class CooperativeCoordinator:
         write_lease_active: bool = False,
         use_live_steward_if_up: Optional[bool] = None,
         read_only: bool = False,
+        skip_ingest: bool = False,
         defer_reinforcement: bool = False,
     ) -> Dict[str, Any]:
         """PHASE_PRE_FRAME: <3 ms deterministic anchors + recall (or optional sync Steward)."""
@@ -939,7 +940,7 @@ class CooperativeCoordinator:
 
         pre_stored_node_id: Optional[str] = None
         # Pre-turn writes use literal operator input, never a model's scene summary.
-        if heur["should_store"] and not read_only:
+        if heur["should_store"] and not (read_only or skip_ingest):
             signals = SalienceSignals(**{k: heur[k] for k in
                 ("prediction_error", "consequence", "user_correction", "commitment_loop", "rule_touch")})
             prio = "OPERATIONAL_HIGH" if heur["kind"] in ("OPEN_LOOP", "CORRECTION") else "EPISODIC_STANDARD"
