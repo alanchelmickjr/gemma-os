@@ -709,7 +709,7 @@
     border-color: rgba(199, 125, 255, 0.68);
     box-shadow: inset 0 0 12px rgba(199, 125, 255, 0.09);
   }
-  /* 5th Color: Rust gemma-pulse Autonomous Loops & Resume/Mail Sieve — Burnished Copper-Coral */
+  /* 5th Color: Rust gemma-pulse activity — Burnished Copper-Coral */
   .msg-card.pulse {
     align-self: flex-start;
     background: linear-gradient(155deg, rgba(46, 22, 13, 0.95), rgba(24, 12, 8, 0.97));
@@ -1852,7 +1852,7 @@
           </div>
         </div>
 
-        <!-- TAB -0.5: RUST GEMMA-PULSE AUTONOMY SWITCHBOARD, STANDING RECURRING LOOPS & RESUME/MAIL SIEVE -->
+        <!-- TAB -0.5: PULSE SCHEDULER AND AGENT PEN -->
         <div class="tab-pane" id="panePulse">
           <div class="probe-bar" style="flex-wrap:wrap;">
             <button class="brass-btn ghost" id="btnDeckPulseArm" onclick="triggerPulseAction('toggle_arm')">&#9889; PULSE: DISARMED</button>
@@ -1863,14 +1863,9 @@
           </div>
           <div class="mini-stats-strip">
             <div class="mini-stat"><div class="v cyan" id="pulseStatPhase">DISARMED</div><div class="l">Rust Core</div></div>
-            <div class="mini-stat"><div class="v" id="pulseStatQueue">0 / 0</div><div class="l">New / Sieve</div></div>
-            <div class="mini-stat"><div class="v cyan" id="pulseStatShortlist">0</div><div class="l">Shortlisted</div></div>
-            <div class="mini-stat"><div class="v" id="pulseStatDrafts">0</div><div class="l">Draft Outbox</div></div>
-          </div>
-          <div class="probe-bar">
-            <input class="brass-field" id="inPulseCandidate" placeholder="Candidate / Sender..." style="max-width:130px;" />
-            <input class="brass-field" id="inPulseResumeText" placeholder="Drop resume/email snippet or put PDF/DOCX in data/intake/inbox/..." onkeydown="if(event.key==='Enter'){submitPulseIntake();}" />
-            <button class="brass-btn" onclick="submitPulseIntake()">+ QUEUE</button>
+            <div class="mini-stat"><div class="v" id="pulseStatWorking">0</div><div class="l">Working</div></div>
+            <div class="mini-stat"><div class="v cyan" id="pulseStatBlocked">0</div><div class="l">Blocked</div></div>
+            <div class="mini-stat"><div class="v" id="pulseStatHeld">0</div><div class="l">Held skills</div></div>
           </div>
           <details id="agentPen">
             <summary>AGENT PEN &nbsp; <span id="penCount"></span> &nbsp; · &nbsp; Assign skills</summary>
@@ -1884,7 +1879,7 @@
             <div class="pen-note">Enable a tab below to assign it. Removing a skill leaves the tab open.</div>
           </details>
           <div class="scroll-pane" id="pulseBoardList">
-            <div style="color:var(--muted);padding:6px;">Rust <code>gemma-pulse</code> boots <strong>DISARMED</strong> so you control when autonomous loops run. Drop PDFs/DOCX/emails into <code>data/intake/inbox/</code> or toggle <strong>ARM</strong> above.</div>
+            <div style="color:var(--muted);padding:6px;">Checking the scheduler and agent tabs…</div>
           </div>
         </div>
 
@@ -2643,7 +2638,6 @@
     if (!pulse) return;
     const ctrl = pulse.controls || {};
     const rd = pulse.rust_daemon || {};
-    const cnt = pulse.counts || {};
     updateAgentPen(pulse);
     const coding = Boolean(ctrl.coding_only);
     const armed = Boolean(ctrl.armed);
@@ -2682,18 +2676,15 @@
     }
     const stPhase = document.getElementById("pulseStatPhase");
     if (stPhase) stPhase.textContent = phase.replace("P0_YIELDING_TO_OPERATOR", "P0 YIELD").replace("IDLE_WATCHING", "WATCHING").replace("RECURRING_LOOPS_CHECK", "LOOP SYNC");
-    const stQ = document.getElementById("pulseStatQueue");
-    if (stQ) stQ.textContent = `${cnt.NEW || 0} / ${cnt.TRIAGED || 0}`;
-    const stS = document.getElementById("pulseStatShortlist");
-    if (stS) stS.textContent = String(cnt.SHORTLISTED || 0);
-    const drafts = pulse.draft_outbox || [];
-    const stD = document.getElementById("pulseStatDrafts");
-    if (stD) stD.textContent = String(drafts.length);
-
     const box = document.getElementById("pulseBoardList");
-    if (!box || !Array.isArray(pulse.items)) return;
+    if (!box) return;
     let html = "";
     const hTabs = Array.isArray(pulse.herdr_tabs) ? pulse.herdr_tabs : lastLiveHerdrTabs;
+    const countStatus = key => hTabs.filter(t => String(t.status).toLowerCase() === key).length;
+    document.getElementById("pulseStatWorking").textContent = countStatus("working");
+    document.getElementById("pulseStatBlocked").textContent = countStatus("blocked");
+    const held = penSkills.filter(r => r.reason);
+    document.getElementById("pulseStatHeld").textContent = held.length;
     const pm = pulse.pm_status || {};
     if (running && pm.checked_at_epoch) {
       const when = new Date(pm.checked_at_epoch * 1000).toLocaleTimeString();
@@ -2706,7 +2697,7 @@
     if (pm.needs_evidence?.length) {
       html += `<div class="pen-note pen-warning">${escHtml(pm.needs_evidence.join(", "))} · Waiting for evidence in Spine &amp; PM</div>`;
     }
-    for (const role of penSkills.filter(r => r.reason)) {
+    for (const role of held) {
       html += `<div class="pen-note pen-warning">${escHtml(skillTitle(role.skill))} · ${escHtml(role.reason)}</div>`;
     }
     for (const ht of hTabs) {
@@ -2746,6 +2737,7 @@
     }
     const rLoops = pulse.recurring_loops || [];
     for (const lp of rLoops) {
+      if (!armed && lp.kind === "MAIL_SYNC") continue;
       const en = Boolean(lp.enabled);
       const ivMin = Math.max(1, Math.round(Number(lp.interval_sec || 3600) / 60));
       const ivLabel = ivMin >= 60 && (ivMin % 60 === 0) ? `every ${ivMin / 60}h` : `every ${ivMin}m`;
@@ -2765,6 +2757,7 @@
         </div>
       `;
     }
+    const drafts = armed ? (pulse.draft_outbox || []) : [];
     for (const d of drafts) {
       html += `
         <div class="mem-item vault-ptr">
@@ -2780,25 +2773,8 @@
         </div>
       `;
     }
-    for (const it of pulse.items) {
-      const isShort = it.stage === "SHORTLISTED";
-      const cls = isShort ? "mem-item locked" : "mem-item";
-      const bCls = isShort ? "badge emerald" : (it.stage === "TRIAGED" ? "badge cyan" : "badge");
-      const scStr = it.executive_score > 0
-        ? `26B ${it.executive_score.toFixed(2)} (E4B ${it.steward_score.toFixed(2)})`
-        : `E4B ${it.steward_score.toFixed(2)}`;
-      html += `
-        <div class="${cls}">
-          <div class="mem-meta">
-            <span><strong>${escHtml(it.candidate_name)}</strong> <code>${escHtml(it.role_track || it.source_kind)}</code></span>
-            <span><span class="${bCls}">${escHtml(it.stage)}</span> <span class="badge">${escHtml(scStr)}</span></span>
-          </div>
-          <div>${escHtml(it.summary || it.subject || "Queued for Steward E4B Sieve")}</div>
-        </div>
-      `;
-    }
     if (!html) {
-      html = `<div style="color:var(--muted);padding:6px;">No intake items yet — drop resumes/emails into <code>${escHtml(pulse.inbox_dir || "data/intake/inbox")}</code> or arm <code>gemma-pulse</code> so Gemma-Prime's hourly <code>codex</code> mail loop runs automatically.</div>`;
+      html = '<div class="pen-note">No live agent tabs. Open a tab in Herdr to see it here.</div>';
     }
     box.innerHTML = html;
   }
@@ -2836,23 +2812,6 @@
 
   function triggerPulseLoop(action, loop_id) {
     return triggerPulseAction(action, { loop_id });
-  }
-
-  async function submitPulseIntake() {
-    const cEl = document.getElementById("inPulseCandidate");
-    const tEl = document.getElementById("inPulseResumeText");
-    const raw_text = (tEl ? tEl.value : "").trim();
-    if (!raw_text) return;
-    const candidate_name = (cEl ? cEl.value : "").trim();
-    if (tEl) tEl.value = "";
-    if (cEl) cEl.value = "";
-    const resp = await fetch("/api/pulse", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "submit_intake", candidate_name, raw_text, source_kind: "RESUME" })
-    });
-    const data = await resp.json();
-    if (data.ok && data.result && data.result.pulse) renderPulseControlsAndBoard(data.result.pulse);
   }
 
   async function reviewPulseDraft(draft_id, decision) {
