@@ -183,14 +183,9 @@ TMPDIR=/path/to/mounted/ssd/gemma-os/tmp PYTHONPATH=src python3 -B -m unittest d
 
 ## 🔁 Progressive Multi-Agent Engineering Workflow
 
-Locked permanently in Gemma-Prime's immutable standing rules (`R-PROGRESSIVE-REVIEW-AND-COMMITS`):
+[Run coding tasks and epics from Spine & PM](docs/HERDR_MANUAL_WORK_ORDER_SUPERVISION.md). The steward checks cited requirements. Pulse queues a single bounded action on each eligible tick. Gemma asks Codex about uncertain work, assigns AGY, gathers separate Codex and Claude reviews, and runs acceptance on the exact commit before releasing dependent work. All commits stay local unless the operator separately requests a push.
 
-1. **Liberal Atomic Commits ("Git Is Your Free Time Machine"):** Commit locally for each independent logic change—never bundle feature code, review fixes, bootstrap scripts, and doc updates into a single commit.
-2. **Progressive (Non-Repetitive) Outside Reviews:**
-   * **`agy`** implements & commits the change locally on SSD-backed `main`.
-   * **`codex`** runs the first independent read-only review $\rightarrow$ assumptions are tested empirically, real findings are fixed and committed (`fix(codex-review): ...`).
-   * **`claude`** (`/review`) runs the second pass against the **already-hardened** commit $\rightarrow$ assumptions are verified with a grain of salt, real findings are fixed and committed (`fix(claude-review): ...`).
-3. **Push Only Tested Green Iterations:** Run `./scripts/build_gemma_pulse.sh` + the full SSD `unittest` suite and `git push origin main` only when every test is green.
+Pulse also controls recurring mail. Verify the switchboard before arming it. Older tasks require source confirmation before dispatch.
 
 ---
 
