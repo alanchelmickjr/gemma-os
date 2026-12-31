@@ -661,11 +661,18 @@ fn run_reactor_tick(
             &cfg.socket_path,
             "pulse_pace_open_loops",
             "{}",
-            Duration::from_secs(30),
+            // A 60s private Git checkout and 180s acceptance run may share this tick.
+            Duration::from_secs(260),
             make_preempt_check(),
         ) {
             if extract_json_bool(&resp, "paced").unwrap_or(false) {
                 counters.open_loop_paces += 1;
+                if let Some(action) = extract_json_str(&resp, "action") {
+                    if action != "IDLE" {
+                        let tid = extract_json_str(&resp, "task_id").unwrap_or_default();
+                        counters.last_event = format!("PM {} {}", tid, action);
+                    }
+                }
             }
         }
     }

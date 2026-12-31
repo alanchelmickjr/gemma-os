@@ -22,7 +22,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from .config import GemmaOSConfig
 from .gates import GateViolationError, StorageBoundaryGate, SubagentWorkOrder, SubagentWorkOrderGate, WriteLease
 from .memory_graph import SalienceMemoryGraph
-from .pm_evidence import EvidenceSteward, repository_head, submitted_diff, run_check
+from .pm_evidence import EvidenceSteward, git, repository_head, submitted_diff, run_check
 from .vault import scrub_potential_secrets
 
 TASK_STATES = ("BACKLOG", "READY", "IN_PROGRESS", "VERIFYING", "BLOCKED", "DONE")
@@ -325,6 +325,27 @@ class ProjectJobSpine:
             visited.add(cur)
             stack.extend(adj.get(cur, []))
         return cleaned
+
+    def _check_schedule(self, tid, parent, deps):
+        # Each epic waits on its children. A dependency must never point back up that chain.
+        edges = {tid: set(deps)}
+        rows = self.graph._conn.execute("SELECT task_id,parent_task_id,depends_on_json FROM job_tasks").fetchall()
+        for task_id, old_parent, old_deps in rows:
+            if task_id != tid:
+                edges[task_id] = set(json.loads(old_deps))
+        for task_id, old_parent, _ in rows:
+            if old_parent and task_id != tid:
+                edges.setdefault(old_parent, set()).add(task_id)
+        if parent:
+            edges.setdefault(parent, set()).add(tid)
+        stack, visited = list(edges[tid]), set()
+        while stack:
+            node = stack.pop()
+            if node == tid:
+                raise GateViolationError("A prerequisite would make an epic wait on itself")
+            if node not in visited:
+                visited.add(node)
+                stack.extend(edges.get(node, ()))
 
     def _unfinished_prerequisites_locked(self, depends_on_ids: List[str]) -> List[str]:
         unmet: List[str] = []
@@ -632,6 +653,7 @@ class ProjectJobSpine:
             eff_proj = (project_id or "").strip() or None
             self._check_parent(tid, eff_parent, eff_proj)
             deps_clean = self._normalize_depends_on_locked(tid, depends_on)
+            self._check_schedule(tid, eff_parent, deps_clean)
             unmet_deps = self._unfinished_prerequisites_locked(deps_clean)
             description = scrub_potential_secrets((description or "").strip()) or None
             acceptance_check = scrub_potential_secrets((acceptance_check or "").strip()) or None
@@ -749,6 +771,7 @@ class ProjectJobSpine:
                 if depends_on is not None
                 else json.loads(cur["depends_on_json"] or "[]")
             )
+            self._check_schedule(tid, new_parent, deps_clean)
             was_done = str(cur["state"] or "").strip().upper() == "DONE"
             transitioning_to_done = new_state == "DONE" and not was_done
             reopening_from_done = was_done and new_state != "DONE"
@@ -780,6 +803,11 @@ class ProjectJobSpine:
                             or deps_clean != json.loads(cur["depends_on_json"]) or new_question != cur["decision_question"]
                             or new_who != cur["assignee"] or source_ref is not None)
             has_order = db.execute("SELECT 1 FROM work_orders WHERE task_id=? AND status!='APPROVED'", (tid,)).fetchone()
+            if not operator and (reopening_from_done or
+                    (cur["assignee"] == "OPERATOR" and (spec_changed or new_state != cur["state"]))):
+                raise GateViolationError("Use the dashboard to reopen or revise operator work")
+            if not operator and artifact_or_commit:
+                raise GateViolationError("An artifact is recorded by verified submission")
             if spec_changed and (has_order or (was_done and not reopening_from_done)):
                 raise GateViolationError("Cannot edit an open contract or a completed specification")
             if transitioning_to_done:
@@ -795,6 +823,8 @@ class ProjectJobSpine:
                 raise GateViolationError("A model cannot reset active work")
             if cur["state"] == "VERIFYING" and new_state != cur["state"]:
                 raise GateViolationError("Review the submitted work order")
+            if has_order and not operator and new_state != cur["state"]:
+                raise GateViolationError("Only the operator can hold or resume assigned work")
             if cur["state"] == "BLOCKED" and not cur["dependency_hold"] and not operator and new_state != "BLOCKED":
                 raise GateViolationError("Operator hold")
             evidence = json.loads(cur["evidence_json"] or "null")
@@ -1209,6 +1239,8 @@ class ProjectJobSpine:
                     or (acceptance_check and acceptance_check != eff_check)):
                 raise GateViolationError("Assignment cannot override the verified task contract or main")
             base = repository_head(repo_path)
+            if git(repo_path, "status", "--porcelain", "--untracked-files=all"):
+                raise GateViolationError("Start work from a clean project checkout")
             if task["decision_question"]:
                 decision = db.execute(
                     "SELECT reply FROM pm_calls WHERE task_id=? AND generation=? AND stage='DECIDE' "
@@ -1347,6 +1379,8 @@ class ProjectJobSpine:
             if work_order_id is None and self.graph._conn.execute(
                     "SELECT 1 FROM work_orders WHERE task_id=? AND status!='APPROVED'", (tid,)).fetchone():
                 raise GateViolationError("Claim the work order directly")
+            if work_order_id is None and cur["assignee"] == "FRONTIER_SUBAGENT":
+                raise GateViolationError("Coding tasks require a work order")
             if cur_state not in ("READY", "IN_PROGRESS"):
                 raise GateViolationError(
                     f"Cannot claim lease on {tid} in state '{cur_state}' (must be READY or expired/owned IN_PROGRESS)"
@@ -1487,6 +1521,9 @@ class ProjectJobSpine:
                     raise GateViolationError(
                         f"Atomic claim conflict: {wo_id} ({tid}) is already claimed by '{cur_claimed_by}'"
                     )
+            if cur_wo_status == "QUEUED" and not wo_row["commit_sha"]:
+                if repository_head(wo_row["repo_path"]) != wo_row["base_sha"]:
+                    raise GateViolationError("Reconcile work committed since assignment before reclaiming")
             lease_res = self.claim_task_lease(
                 tid,
                 owner=who_claim,
@@ -1761,6 +1798,11 @@ class ProjectJobSpine:
                     raise GateViolationError("No passing verification on the current revision")
             else:
                 db.execute("UPDATE job_tasks SET generation=generation+1 WHERE task_id=?", (tid,))
+                failed = db.execute("SELECT COUNT(*) FROM task_attempts WHERE work_order_id=? "
+                                    "AND status IN ('FAILED','EXPIRED')", (wo_id,)).fetchone()[0]
+                if failed >= 2:
+                    new_task_state = "BLOCKED"
+                    eff_notes = "Operator review required after three unsuccessful attempts. " + eff_notes
             self._finish_runs(tid, final_approved, now_ts)
             self.graph._conn.execute(
                 """
@@ -1911,6 +1953,11 @@ class ProjectJobSpine:
                 ).fetchone()
             if not row:
                 return None
+            try:
+                current = self.steward.current(row)
+            except (OSError, ValueError):
+                current = False
+            dependencies = json.loads(row["depends_on_json"])
             parent = db.execute("SELECT task_id,title FROM job_tasks WHERE task_id=?",
                                 (row["parent_task_id"],)).fetchone()
             calls = db.execute("SELECT stage,target,state,reply FROM pm_calls WHERE task_id=? AND generation=? "
@@ -1918,8 +1965,10 @@ class ProjectJobSpine:
             return {"task_id": row["task_id"], "project_id": row["project_id"],
                     "epic": dict(parent) if parent else None, "state": row["state"], "title": row["title"][:180],
                     "requirements": (row["description"] or "")[:520], "check": (row["acceptance_check"] or "")[:200],
-                    "evidence": json.loads(row["evidence_json"] or "null"), "question": row["decision_question"],
-                    "dependencies": json.loads(row["depends_on_json"]),
+                    "evidence": json.loads(row["evidence_json"]) if current else None,
+                    "evidence_status": "CURRENT" if current else "UNVERIFIED",
+                    "question": row["decision_question"], "dependencies": dependencies,
+                    "unmet": self._unfinished_prerequisites_locked(dependencies),
                     "agent_results": [dict(r, reply=(r["reply"] or "")[:360]) for r in calls]}
 
     def get_board_snapshot(self, *, project_id: Optional[str] = None) -> Dict[str, Any]:

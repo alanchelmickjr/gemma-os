@@ -71,7 +71,7 @@ def run_check(cfg, repo, sha, command):
         isolated = dataclasses.replace(cfg, sandbox_home_dir=os.path.join(root, "workspace"),
                                        sandbox_tmp_dir=os.path.join(root, "scratch"))
         result = GemmaBubblewrapSandbox(isolated).exec_command(
-            command, cwd=checkout, timeout_sec=120, write_lease=None,
+            "ulimit -c 0\n" + command, cwd=checkout, timeout_sec=180, write_lease=None,
             share_net=False, expose_herdr=False, acceptance=True,
         )
         output = "\n".join(filter(None, (result["stdout"], result["stderr"])))

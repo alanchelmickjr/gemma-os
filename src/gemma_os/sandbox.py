@@ -263,14 +263,24 @@ class GemmaBubblewrapSandbox:
 
         # Read-only SSD storage root (models, python toolchains, SSD repos)
         storage_real = os.path.realpath(self.cfg.storage_root)
-        if os.path.isdir(storage_real):
+        if acceptance:
+            # Expose only the detached source and the installed Pulse runtime to untrusted tests.
+            # The apparent SSD root is an empty, private directory on that same filesystem.
+            checkout = self.storage_gate.assert_allowed_storage_path(cwd or "", "mount verification checkout")
+            private_volume = os.path.join(os.path.dirname(self.cfg.sandbox_tmp_dir), "volume")
+            os.makedirs(private_volume, mode=0o700, exist_ok=True)
+            argv.extend(["--bind", private_volume, storage_real, "--ro-bind", checkout, checkout])
+            pulse_bin = os.path.join(storage_real, "gemma-os", "bin", "gemma-pulse")
+            if os.path.isfile(pulse_bin):
+                argv.extend(["--ro-bind", pulse_bin, pulse_bin])
+        elif os.path.isdir(storage_real):
             argv.extend(["--ro-bind", storage_real, storage_real])
             if os.path.abspath(self.cfg.storage_root) != storage_real and os.path.exists(self.cfg.storage_root):
                 argv.extend(["--ro-bind", storage_real, os.path.abspath(self.cfg.storage_root)])
 
         # Read-only non-dot entries of /home/robot (repos & docs ONLY — zero ~/.ssh, ~/.gnupg, ~/.config, etc.)
         # Start with --tmpfs over host_home_dir so dotfiles remain hidden even if host_home_dir is under storage_root.
-        if os.path.isdir(self.host_home_dir):
+        if not acceptance and os.path.isdir(self.host_home_dir):
             home_real = os.path.realpath(self.host_home_dir)
             argv.extend(["--tmpfs", home_real])
             if self.host_home_dir != home_real:
@@ -291,7 +301,7 @@ class GemmaBubblewrapSandbox:
             os.path.join(storage_real, "gemma-os", "data"),
             os.path.join(storage_real, "dexter-work-20260912", "codex_home_backup"),
         }
-        for secret_dir in sorted(masked_dirs):
+        for secret_dir in sorted(masked_dirs) if not acceptance else ():
             if os.path.isdir(secret_dir):
                 argv.extend(["--tmpfs", secret_dir])
 
@@ -363,7 +373,7 @@ class GemmaBubblewrapSandbox:
             p
             for p in (
                 "/workspace/.local/bin",
-                trainer_bin_dir,
+                trainer_bin_dir if not acceptance else "",
                 "/usr/local/sbin",
                 "/usr/local/bin",
                 "/usr/sbin",
@@ -422,6 +432,8 @@ class GemmaBubblewrapSandbox:
                          "--setenv", "GEMMA_OS_DATA_DIR", os.path.join(sb_tmp_real, "data"),
                          "--setenv", "GEMMA_OS_LOG_DIR", os.path.join(sb_tmp_real, "logs"),
                          "--setenv", "PYTHONPATH", "src",
+                         "--setenv", "EXECUTIVE_PORT", "18090",
+                         "--setenv", "STEWARD_PORT", "18091",
                          "--setenv", "XDG_CACHE_HOME", os.path.join(sb_tmp_real, "cache")])
         effective_cwd = "/workspace"
         if cwd:
@@ -536,6 +548,9 @@ class GemmaBubblewrapSandbox:
             raw_err = f"Command timed out after {eff_timeout:.1f}s inside Bubblewrap sandbox."
 
         dur_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        if acceptance:
+            raw_out = raw_out[-self.cfg.sandbox_max_output_chars:]
+            raw_err = raw_err[-(self.cfg.sandbox_max_output_chars // 2):]
         out_clean = _truncate_and_scrub(raw_out.strip(), self.cfg.sandbox_max_output_chars)
         err_clean = _truncate_and_scrub(raw_err.strip(), self.cfg.sandbox_max_output_chars // 2)
 

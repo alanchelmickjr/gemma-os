@@ -7,7 +7,7 @@ import time
 import uuid
 
 from .gates import GateViolationError, StorageBoundaryGate
-from .pm_evidence import repository_head, run_check
+from .pm_evidence import repository_head
 from .vault import scrub_potential_secrets
 
 
@@ -46,6 +46,10 @@ class ProjectScheduler:
                 self.spine._finish_runs(tid, False, now)
             if expired:
                 self.spine._sync_inbox_files_locked()
+            self.db.execute("UPDATE job_runs SET status='FAILED',finished_at_epoch=?,"
+                            "summary=COALESCE(summary,'') || ' [orphaned run closed without verification]' "
+                            "WHERE status='RUNNING' AND task_id IN (SELECT task_id FROM job_tasks WHERE state='DONE')",
+                            (now,))
 
     def _current(self, task):
         row = self.db.execute("SELECT * FROM job_tasks WHERE task_id=?", (task["task_id"],)).fetchone()
@@ -98,8 +102,9 @@ class ProjectScheduler:
                 return dict(existing)
             cid = "PM-" + uuid.uuid4().hex[:16]
             findings = [dict(r) for r in self.db.execute(
-                "SELECT stage,reply FROM pm_calls WHERE task_id=? AND generation=? "
-                "AND state='APPROVE' ORDER BY updated", args)]
+                "SELECT stage,reply,revision FROM pm_calls WHERE task_id=? AND generation<=? "
+                "AND state IN ('APPROVE','CHANGES') AND (generation=? OR stage='DECIDE' OR state='CHANGES') "
+                "ORDER BY updated DESC LIMIT 5", (*args, task["generation"]))]
             path = self._packet(task, order, dict(call_id=cid, stage=stage, repo=repo,
                                                   revision=revision, findings=findings))
             role = "Claim and implement" if stage == "BUILD" else "Read-only review"
@@ -150,6 +155,8 @@ class ProjectScheduler:
         # No redelivery after send, even if the prior process died before recording the receipt.
         raw = self.bridge.read_output(pane, lines=240, source="recent-unwrapped").get("output", "")
         answer = self.bridge.extract_clean_agent_reply_after_call_id(raw, cid, call["prompt"])
+        # Only the answer to this request counts. A subsequent terminal prompt ends the response.
+        answer = re.split(r"(?m)^\s*(?:[›❯>] |\[RED PHONE )", answer, maxsplit=1)[0]
         matches = re.findall(r"(?m)^\s*(?:[●•]\s*)?PM_RESULT\s+" + re.escape(cid) + r"\s+"
                              + re.escape(revision) + r"\s+(APPROVE|CHANGES|HOLD)[ \t]+([^\n]+)$", answer)
         if len(matches) != 1 or not matches[0][1].strip():
