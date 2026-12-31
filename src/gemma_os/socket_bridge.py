@@ -755,7 +755,7 @@ class GemmaOSService:
                 summary=summary,
                 signals=signals,
                 priority=priority,
-                detail=p.get("detail"),
+                detail=dict(p.get("detail") or {}, origin="operator"),
                 edges=edges,
                 node_id=p.get("node_id"),
             )
@@ -825,6 +825,7 @@ class GemmaOSService:
             "herdr_prompt",
             "project_list",
             "task_list",
+            "steward_research",
             "task_create",
             "task_update",
             "work_order_assign",

@@ -2204,6 +2204,7 @@ class GemmaToolHarness:
         "recurring_loop_run",
         "project_list",
         "task_list",
+        "steward_research",
         "task_create",
         "task_update",
         "work_order_assign",
@@ -2616,6 +2617,9 @@ class GemmaToolHarness:
                         include_done=bool(a.get("include_done", True)),
                     ),
                 }
+            if name == "steward_research":
+                hits = self.project_spine.steward.find(a.get("quote"), a.get("project_id"), a.get("source_ref"))
+                return {"ok": True, "status": "MATCH" if hits else "UNVERIFIED", "sources": hits}
             if name == "task_create":
                 if self.project_spine is None:
                     return {"ok": False, "error": "ProjectJobSpine not attached"}
@@ -2807,6 +2811,8 @@ class GemmaToolHarness:
                 nid = self.memory_graph.ingest_node(
                     kind=kind, summary=summary, signals=SalienceSignals(consequence=0.5),
                     priority=prio, detail={"evidence": evidence, "origin": "source_quote"})
+                if a.get("project_id"):
+                    self.project_spine.link_memory_to_project(a["project_id"], nid)
                 append_sandbox_audit_log(self.cfg, f"memory_store {nid} ({kind}/{prio}): {summary[:80]}")
                 if emit_to_stream:
                     self._emit_inside_action_card(

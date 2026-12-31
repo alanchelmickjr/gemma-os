@@ -175,6 +175,7 @@ class T3LoraHotSwapTest(unittest.TestCase):
             for idx in range(4):
                 svc.graph.ingest_node(
                     kind="CORRECTION",
+                    detail={"origin": "operator"},
                     summary=f"Volta sm_72 FP16 lesson #{idx + 1}: keep mmproj and LoRA pure F16",
                     signals=SalienceSignals(consequence=0.95, user_correction=0.95, rule_touch=0.8),
                     priority="CRITICAL_LOCKED",

@@ -289,6 +289,19 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "gemma_steward_research",
+        "description": "Check a literal quote against a named source or search a project's tracked documentation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "quote": {"type": "string"},
+                "source_ref": {"type": "string", "description": "repo:path, turn:ID or doc:ID"},
+                "project_id": {"type": "string"},
+            },
+            "required": ["quote"],
+        },
+    },
+    {
         "name": "gemma_task_create",
         "description": "Create a task or subordinate subtask in GemmaOS's relational AI PM Job Spine tied to a Project/Repo.",
         "inputSchema": {
@@ -370,7 +383,6 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
                 "attempt_id": {"type": "string"},
                 "commit_sha": {"type": "string"},
                 "changed_paths": {"type": "array", "items": {"type": "string"}},
-                "actor": {"type": "string"},
             },
             "required": ["work_order_id", "summary", "lease_token", "commit_sha"],
         },
@@ -389,6 +401,7 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
                 "git_branch_required": {"type": "string"},
                 "acceptance_check": {"type": "string"},
             },
+            "required": ["task_id"],
         },
     },
     {
@@ -558,6 +571,7 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_net_fetch": "net_fetch",
     "gemma_web_search": "web_search",
     "gemma_spine_board": "spine_board",
+    "gemma_steward_research": "steward_research",
     "gemma_task_create": "task_create",
     "gemma_task_update": "task_update",
     "gemma_work_order_inbox": "work_order_list",
@@ -659,7 +673,7 @@ class GemmaOSMcpServer:
                 # Never allow external MCP callers to self-grant a WriteLease outside an approved Work Order
                 tool_args.pop("write_granted", None)
                 tool_args.pop("allowed_paths", None)
-            elif tool_name in ("gemma_task_create", "gemma_task_update"):
+            elif tool_name in ("gemma_task_create", "gemma_task_update", "gemma_work_order_submit"):
                 tool_args.pop("actor", None)
             elif tool_name == "gemma_consult_architect":
                 tool_args.update(channel="MCP", enable_sandbox_tools=False)
@@ -680,7 +694,7 @@ class GemmaOSMcpServer:
                         "content": [
                             {"type": "text", "text": json.dumps(result, indent=2, sort_keys=True)}
                         ],
-                        "isError": result.get("ok") is False,
+                        "isError": isinstance(result, dict) and result.get("ok") is False,
                     },
                 }
             except Exception as exc:

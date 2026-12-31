@@ -279,7 +279,7 @@ class SalienceMemoryGraph:
         merged_detail["priority"] = prio
         if kind in ("CORRECTION", "PROCEDURAL"):
             merged_detail["operator_correction"] = (kind == "CORRECTION" and signals.user_correction >= 0.9
-                                                   and merged_detail.get("origin", "operator") == "operator")
+                                                   and merged_detail.get("origin") == "operator")
         detail_json = json.dumps(merged_detail, sort_keys=True)
 
         with self._conn:

@@ -99,7 +99,31 @@ class EvidenceSteward:
                             (ref, scrub_potential_secrets(url), content, time.time()))
         return ref
 
-    def research(self, ref, project_id, *quotes):
+    def find(self, quote, project_id=None, ref=None):
+        """Bounded lookup in a named source or tracked project documentation."""
+        quote = str(quote or "").strip()
+        if not quote or len(quote) > 2000:
+            raise ValueError("Supply a nonempty excerpt of at most 2000 characters")
+        if ref:
+            hit = self.research(ref, project_id, quote)
+            return [hit] if hit else []
+        with self.graph._lock:
+            project = self.db.execute("SELECT * FROM projects WHERE project_id=?", (project_id,)).fetchone()
+        if not project or len(quote) < 8:
+            raise ValueError("Choose a project and at least eight characters to search documentation")
+        paths = git(project["repo_path"], "ls-tree", "--name-only", "-rz", "HEAD", "--",
+                    "README.md", "docs/").split("\0")
+        hits = []
+        for path in [p for p in paths if p.endswith((".md", ".txt", ".rst"))
+                     and not any(t.startswith(".") for t in p.split("/"))][:32]:
+            hit = self.research("repo:" + path, project_id, quote)
+            if hit:
+                hits.append(hit)
+            if len(hits) == 3:
+                break
+        return hits
+
+    def research(self, ref, project_id, *quotes, command=None):
         """Re-read a tracked spec, operator statement, or retrieved document and bind exact excerpts."""
         ref = str(ref or "").strip()
         if not ref or not all(str(q or "").strip() for q in quotes):
@@ -135,6 +159,8 @@ class EvidenceSteward:
             else:
                 return None
         excerpts = [str(q).strip() for q in quotes]
+        if command and not any(line.strip().strip(chr(96)) == command for line in text.splitlines()):
+            return None
         if not all(q in text for q in excerpts):
             return None
         return {"ref": ref, "origin": origin, "sha256": digest(text),
@@ -154,10 +180,14 @@ class EvidenceSteward:
         else:
             if str(ref).startswith("doc:"):
                 return None
-            quotes = [title, description]
-            if check != project["test_command"]:
-                quotes.append(check)
-            evidence = self.research(ref, project_id, *quotes)
+            # A missing citation may be resolved from tracked documentation, never a guessed command.
+            refs = [ref] if ref else [r["ref"] for r in self.find(description, project_id)] if len(description) >= 8 else []
+            evidence = None
+            for candidate in refs:
+                evidence = self.research(candidate, project_id, title, description,
+                                         command=check if check != project["test_command"] else None)
+                if evidence:
+                    break
         if evidence:
             evidence["brief_sha256"] = digest(json.dumps(
                 [project_id, project["repo_path"], title, description, check], ensure_ascii=False))

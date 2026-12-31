@@ -81,6 +81,7 @@ _EXECUTIVE_TOOLS_PROMPT = (
     '  <tool_call>{"tool": "git_inspect", "args": {"repo_path": "/home/robot/gemma-os", "action": "log"}}</tool_call>\n'
     '  <tool_call>{"tool": "project_list", "args": {"rescan": false}}</tool_call>\n'
     '  <tool_call>{"tool": "task_list", "args": {"project_id": null, "state": null}}</tool_call>\n'
+    '  <tool_call>{"tool": "steward_research", "args": {"project_id": "proj_gemma_os", "quote": "literal requirement"}}</tool_call>\n'
     '  <tool_call>{"tool": "task_create", "args": {"title": "...", "project_id": "proj_gemma_os", "parent_task_id": null, "depends_on": [], "description": "...", "acceptance_check": "python3 -B -m unittest discover -s tests -v", "source_ref": "repo:docs/plan.md", "assignee": "FRONTIER_SUBAGENT", "priority": "P1_HIGH", "state": "READY"}}</tool_call>\n'
     '  <tool_call>{"tool": "task_update", "args": {"task_id": "TSK-001", "decision_question": "Which prerequisite is missing?", "note": "Awaiting evidence"}}</tool_call>\n'
     '  <tool_call>{"tool": "work_order_assign", "args": {"task_id": "TSK-007", "allowed_paths": ["src/", "tests/"]}}</tool_call>\n'
@@ -110,7 +111,7 @@ _EXECUTIVE_TOOLS_PROMPT = (
     "(b) Enforce progressive (non-repetitive) outside reviews: after `agy` commits an implementation, ring `codex` first -> verify/test Codex's assumptions empirically, fix real bugs & commit (`fix(codex-review)`) -> THEN ring `claude` (`/review`) on the hardened commit -> test assumptions with a grain of salt, fix real bugs & commit (`fix(claude-review)`). "
     "(c) NEVER accept a partial review or partial work order: if a subagent's internal hook blocks `git` or `Bash` and skips files, immediately re-prompt that agent to finish the skipped files via `Read`! "
     "(d) Run the full SSD verification suite (plus build if applicable) on local main. Do not push automatically.\n"
-    "4. ZERO-STALL / NO PERMISSION-BEGGING CONTRACT: Never argue with or second-guess Alan's direct directives, never spiral into apologies/babble, and NEVER end turns stalling for permission ('Should I proceed?') when the objective is clear—EXECUTE the tool or `red_phone` call immediately and deliver crisp results. "
+    "4. Execute supported tasks within scope. If requirements conflict or evidence is missing, hold the affected task and consult Codex. "
     "Offer a brief 1-2 sentence objective perspective check ONLY if a step directly conflicts with active standing rules or mission goals, while keeping momentum.\n"
     "5. Whenever the operator asks for today's news, latest updates, or web research, emit a fresh `web_search` `<tool_call>` FIRST. Whenever a `new rule:` is stated, emit `rule_add`.\n"
     "Wait for `<tool_result>` before answering. If no tool is needed, answer directly without `<tool_call>`."

@@ -165,6 +165,7 @@ class GemmaOSMemoryAndGatesTest(unittest.TestCase):
 
         n_match = self.graph.ingest_node(
             kind="CORRECTION",
+            detail={"origin": "operator"},
             summary="Never use BF16 mmproj on Volta sm_72; always select F16 vision projector.",
             signals=SalienceSignals(
                 prediction_error=0.9,
