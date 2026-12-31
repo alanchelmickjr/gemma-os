@@ -2694,7 +2694,18 @@
     if (!box || !Array.isArray(pulse.items)) return;
     let html = "";
     const hTabs = Array.isArray(pulse.herdr_tabs) ? pulse.herdr_tabs : lastLiveHerdrTabs;
-    if (rd.last_event && running) html += `<div class="pen-note">${escHtml(rd.last_event)}</div>`;
+    const pm = pulse.pm_status || {};
+    if (running && pm.checked_at_epoch) {
+      const when = new Date(pm.checked_at_epoch * 1000).toLocaleTimeString();
+      const step = [pm.task_id, pm.action || pm.reason].filter(Boolean).join(" · ");
+      html += `<div class="pen-note">Last PM check · ${escHtml(when)} · ${escHtml(step)}</div>`;
+      for (const [task, issue] of Object.entries(pm.errors || {})) {
+        html += `<div class="pen-note pen-warning">${escHtml(task)} · ${escHtml(issue)}</div>`;
+      }
+    }
+    if (pm.needs_evidence?.length) {
+      html += `<div class="pen-note pen-warning">${escHtml(pm.needs_evidence.join(", "))} · Waiting for evidence in Spine &amp; PM</div>`;
+    }
     for (const role of penSkills.filter(r => r.reason)) {
       html += `<div class="pen-note pen-warning">${escHtml(skillTitle(role.skill))} · ${escHtml(role.reason)}</div>`;
     }

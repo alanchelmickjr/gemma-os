@@ -502,6 +502,7 @@ class ProjectWorkflowTest(SpineFixture):
         self.assign("drift_review", "")
         held = self.svc.handle("pulse_pace_open_loops", {})
         self.assertIn("unassigned", held["errors"][tid])
+        self.assertEqual(self.svc.pulse.get_status()["pm_status"]["errors"], held["errors"])
         with self.assertRaisesRegex(GateViolationError, "DRIFT"):
             self.spine.review_work_order(tid, decision="APPROVE")
         self.assign("drift_review", "claude")

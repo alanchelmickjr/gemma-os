@@ -226,6 +226,7 @@ class AutonomousPulseEngine:
         self.gate = StorageBoundaryGate(cfg)
         self._ctrl_lock = threading.RLock()
         self.scheduler = ProjectScheduler(self)
+        self.last_pm_step = {}
 
         self.intake_root = os.path.join(cfg.data_dir, "intake")
         self.inbox_dir = os.path.join(self.intake_root, "inbox")
@@ -1364,6 +1365,7 @@ class AutonomousPulseEngine:
     def pace_open_loops(self, should_abort=None) -> Dict[str, Any]:
         result = self.scheduler.tick(should_abort)
         with self.graph._lock:
+            self.last_pm_step = dict(result, checked_at_epoch=time.time())
             result["active_tasks"] = self.graph._conn.execute(
                 "SELECT count(*) FROM job_tasks WHERE state!='DONE'").fetchone()[0]
             result["pending_supervision_count"] = self.graph._conn.execute(
@@ -1421,6 +1423,11 @@ class AutonomousPulseEngine:
 
         stage_counts = {"NEW": 0, "TRIAGED": 0, "SHORTLISTED": 0, "ARCHIVED": 0, "SPAM": 0}
         with self.graph._lock:
+            pm = dict(self.last_pm_step)
+            pm["needs_evidence"] = [r[0] for r in self.graph._conn.execute(
+                "SELECT task_id FROM job_tasks JOIN projects USING(project_id) WHERE projects.status='ACTIVE' "
+                "AND state='READY' AND evidence_json IS NULL AND assignee='FRONTIER_SUBAGENT' "
+                "ORDER BY priority,task_id LIMIT 8")]
             for r in self.graph._conn.execute(
                 "SELECT stage, COUNT(*) AS c FROM autonomous_intake_items GROUP BY stage"
             ).fetchall():
@@ -1480,6 +1487,7 @@ class AutonomousPulseEngine:
             "dossiers_dir": self.dossiers_dir,
             "controls": ctrl,
             "rust_daemon": rust_state,
+            "pm_status": pm,
             "recurring_loops": self.list_recurring_loops(),
             "counts": stage_counts,
             "items": recent_items,
