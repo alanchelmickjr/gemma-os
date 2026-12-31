@@ -2830,15 +2830,23 @@
         const move = state => "setSpineTaskState(" + ident + ",'" + state + "')";
         if (st === "VERIFYING" && wo) {
           actionBtns += cmd("VERIFY", "approveSpineWorkOrder('" + escHtml(wo.work_order_id) + "')");
-        } else if (!wo || wo.status === "APPROVED") {
+        } else if (!wo || ["APPROVED","CANCELLED"].includes(wo.status)) {
           actionBtns += cmd("EDIT", "editBrief(" + ident + ")");
           if (t.assignee === "OPERATOR" && !t.acceptance_check) actionBtns += cmd("DONE", move("DONE"));
           if (t.assignee === "FRONTIER_SUBAGENT" && st === "READY" && t.evidence && !t.decision_question)
             actionBtns += cmd("QUEUE", "assignTaskToAgy(" + ident + ")");
-        } else {
-          actionBtns += cmd("COPY", "copyHerdrInstruction('" + escHtml(wo.work_order_id) + "'," + ident + ")");
+        } else if (st === "READY" && !(t.pm_calls || []).some(c =>
+                   c.stage === "BUILD" && !["MANUAL","QUEUED"].includes(c.state))) {
+          actionBtns += cmd("BRIEF", "resolveSpine('manual_brief'," + ident + ",'" + escHtml(wo.work_order_id) + "')");
         }
-        actionBtns += st === "BLOCKED" ? cmd("RESUME", move("READY")) : cmd("HOLD", move("BLOCKED"));
+        const pending = (t.pm_calls || []).find(c =>
+          ["SENDING","SENT","UNCERTAIN","CHANGES","HOLD","MANUAL"].includes(c.state));
+        if (pending && ["READY","VERIFYING"].includes(st))
+          actionBtns += cmd("RETRY", "resolveSpine('retry_call'," + ident + ",'" + escHtml(pending.call_id) + "')");
+        if (wo && !["APPROVED","CANCELLED"].includes(wo.status))
+          actionBtns += cmd("CANCEL", "resolveSpine('cancel_order'," + ident + ",'" + escHtml(wo.work_order_id) + "')");
+        if (st !== "VERIFYING")
+          actionBtns += st === "BLOCKED" ? cmd("RESUME", move("READY")) : cmd("HOLD", move("BLOCKED"));
       }
       const evidence = t.evidence ? t.evidence.origin : (t.assignee === "OPERATOR" ? "" : "Needs evidence");
       const findings = (t.pm_calls || []).map(c => [c.stage, c.state, c.reply].filter(Boolean).join(" · "));
@@ -3001,12 +3009,18 @@
     refreshLogs();
   }
 
-  function copyHerdrInstruction(woId, taskId) {
-    const msg = `Read /home/robot/gemma-os/data/work_orders/AGY_INBOX.md and claim & execute ${woId} (${taskId}).`;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(msg);
-    }
-    showPlasticityBanner(`COPIED FOR HERDR: "${msg}"`);
+  async function resolveSpine(action, taskId, ref) {
+    if (action === "cancel_order" && !confirm("Cancel this order and revoke its lease? Stop any active worker first. Existing commits will stay on disk.")) return;
+    if (action === "retry_call" && !confirm("Check the agent terminal first. Retry only if the previous request is no longer running. Prior replies will be ignored.")) return;
+    const resp = await fetch("/api/spine", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({action, task_id: taskId, call_id: ref, work_order_id: ref,
+                            filter_project_id: document.getElementById("selSpineProject").value || null})
+    });
+    const data = await resp.json();
+    if (!data.ok) return alert(data.error || "Cannot reconcile the request");
+    renderSpineBoard(data.spine);
+    if (data.spine.manual_prompt) prompt("Give this instruction to AGY", data.spine.manual_prompt);
   }
 
   function setLogSource(src) {

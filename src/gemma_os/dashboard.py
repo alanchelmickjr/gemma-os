@@ -594,6 +594,14 @@ class DashboardStateController:
                 f"Queued {wo.get('work_order_id')} ({wo.get('task_id')}) -> AGY@HERDR manual-read inbox"
             )
             return self.client.call("spine_board", {"project_id": payload.get("filter_project_id")})
+        if act in ("manual_brief", "cancel_order", "retry_call"):
+            res = self.client.call("dashboard_reconcile", payload)
+            if not res.get("ok"):
+                raise ValueError(res.get("error") or "Reconciliation failed")
+            board = self.client.call("spine_board", {"project_id": payload.get("filter_project_id")})
+            if res.get("prompt"):
+                board["manual_prompt"] = res["prompt"]
+            return board
         if act == "approve_wo":
             wo_id = str(payload.get("work_order_id") or payload.get("task_id") or "").strip()
             res = self.client.call(

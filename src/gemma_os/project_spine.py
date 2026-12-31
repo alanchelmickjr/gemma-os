@@ -22,13 +22,13 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from .config import GemmaOSConfig
 from .gates import GateViolationError, StorageBoundaryGate, SubagentWorkOrder, SubagentWorkOrderGate, WriteLease
 from .memory_graph import SalienceMemoryGraph
-from .pm_evidence import EvidenceSteward, git, repository_head, submitted_diff, run_check
+from .pm_evidence import EvidenceSteward, digest, git, repository_head, submitted_diff, run_check
 from .vault import scrub_potential_secrets
 
 TASK_STATES = ("BACKLOG", "READY", "IN_PROGRESS", "VERIFYING", "BLOCKED", "DONE")
 TASK_PRIORITIES = ("P0_CRITICAL", "P1_HIGH", "P2_NORMAL", "P3_LOW")
 TASK_ASSIGNEES = ("GEMMA_26B", "STEWARD_E4B", "FRONTIER_SUBAGENT", "OPERATOR")
-WORK_ORDER_STATUSES = ("QUEUED", "CLAIMED", "SUBMITTED", "APPROVED", "CHANGES_REQUESTED")
+WORK_ORDER_STATUSES = ("QUEUED", "CLAIMED", "SUBMITTED", "APPROVED", "CHANGES_REQUESTED", "CANCELLED")
 
 _ASSIGNEE_ALIASES = {
     "AGY": "FRONTIER_SUBAGENT",
@@ -246,6 +246,8 @@ class ProjectJobSpine:
         )
         with self.graph._lock:
             self.graph._conn.executescript(_SPINE_DDL)
+            if "claim_hash" not in {r["name"] for r in self.graph._conn.execute("PRAGMA table_info(pm_calls)")}:
+                self.graph._conn.execute("ALTER TABLE pm_calls ADD COLUMN claim_hash TEXT")
             jt_cols = {
                 str(r["name"])
                 for r in self.graph._conn.execute("PRAGMA table_info(job_tasks)").fetchall()
@@ -268,6 +270,7 @@ class ProjectJobSpine:
                 for r in self.graph._conn.execute("PRAGMA table_info(work_orders)").fetchall()
             }
             for col_name, col_ddl in (
+                ("cancelled_at", "REAL"),
                 ("base_sha", "TEXT"),
                 ("attempt_id", "TEXT"),
                 ("lease_token", "TEXT"),
@@ -802,7 +805,7 @@ class ProjectJobSpine:
                             or new_proj != cur["project_id"] or new_parent != cur["parent_task_id"]
                             or deps_clean != json.loads(cur["depends_on_json"]) or new_question != cur["decision_question"]
                             or new_who != cur["assignee"] or source_ref is not None)
-            has_order = db.execute("SELECT 1 FROM work_orders WHERE task_id=? AND status!='APPROVED'", (tid,)).fetchone()
+            has_order = db.execute("SELECT 1 FROM work_orders WHERE task_id=? AND cancelled_at IS NULL AND status!='APPROVED'", (tid,)).fetchone()
             if not operator and (reopening_from_done or
                     (cur["assignee"] == "OPERATOR" and (spec_changed or new_state != cur["state"]))):
                 raise GateViolationError("Use the dashboard to reopen or revise operator work")
@@ -1072,7 +1075,7 @@ class ProjectJobSpine:
             (tid,),
         ).fetchall()
         task["pm_calls"] = [dict(r) for r in self.graph._conn.execute(
-            "SELECT call_id,stage,target,state,reply,revision FROM pm_calls "
+            "SELECT call_id,stage,target,state,reply,revision,updated FROM pm_calls "
             "WHERE task_id=? AND generation=? ORDER BY updated DESC", (tid, row["generation"]))]
         task["subtask_ids"] = [str(sr["task_id"]) for sr in sub_rows]
         return task
@@ -1102,7 +1105,7 @@ class ProjectJobSpine:
             "allowed_paths": json.loads(row["allowed_paths_json"] or "[]"),
             "forbidden_paths": json.loads(row["forbidden_paths_json"] or '[]'),
             "acceptance_check": row["acceptance_check"],
-            "status": str(row["status"]),
+            "status": "CANCELLED" if row["cancelled_at"] is not None else str(row["status"]),
             "assigned_by": str(row["assigned_by"]),
             "claimed_by": row["claimed_by"],
             "attempt_id": row["attempt_id"] if "attempt_id" in keys else None,
@@ -1149,13 +1152,14 @@ class ProjectJobSpine:
             "",
             f"- **Updated:** `{time.strftime('%Y-%m-%d %H:%M:%S %Z')}`",
             "- **Protocol:** Manual-read cooperative queue (zero hidden background subprocesses).",
-            "  1. **Claim** before editing (`gemma_work_order_claim` or `ProjectJobSpine.claim_work_order`) so `SPINE & PM` shows `IN_PROGRESS` under `AGY@HERDR`.",
+            "  1. Use gemma_work_order_claim with work_order_id and the private claim_key in the current AGY brief.",
+            "     The dashboard can issue a manual brief. Do not publish the key or lease token.",
             "  2. **Execute & Commit Atomically** inside `allowed_paths` on `git_branch_required` (commit liberally for each independent logic change; strictly use SSD `TMPDIR`).",
             "  3. Test on SSD and commit on local main. Never push. Submit the SHA, summary and claim lease_token.",
             "  4. Gemma coordinates Codex review followed by Claude and independent acceptance. Reclaim to revise.",
             "",
         ]
-        active_orders = [o for o in orders if o["status"] != "APPROVED"]
+        active_orders = [o for o in orders if o["status"] not in ("APPROVED", "CANCELLED")]
         if not active_orders:
             lines.append("_No pending or active Work Orders in the queue._")
         else:
@@ -1248,7 +1252,7 @@ class ProjectJobSpine:
                     (tid, task["generation"], base)).fetchone()
                 if not decision:
                     raise GateViolationError("Pending Codex decision for this revision")
-            if db.execute("SELECT 1 FROM work_orders WHERE repo_path=? AND status!='APPROVED'", (repo_path,)).fetchone():
+            if db.execute("SELECT 1 FROM work_orders WHERE repo_path=? AND cancelled_at IS NULL AND status!='APPROVED'", (repo_path,)).fetchone():
                 raise GateViolationError("This repository already has an open work order")
             clean_allowed = [str(p).strip() for p in (allowed_paths if allowed_paths is not None
                                                       else ["src/", "tests/", "docs/", "scripts/"])]
@@ -1330,11 +1334,13 @@ class ProjectJobSpine:
     ) -> Dict[str, Any]:
         clauses: List[str] = []
         params: List[Any] = []
-        if status and status.strip():
-            clauses.append("status = ?")
+        if (status or "").strip().upper() == "CANCELLED":
+            clauses.append("cancelled_at IS NOT NULL")
+        elif status and status.strip():
+            clauses.append("cancelled_at IS NULL AND status = ?")
             params.append(status.strip().upper())
         elif not include_approved:
-            clauses.append("status != 'APPROVED'")
+            clauses.append("cancelled_at IS NULL AND status != 'APPROVED'")
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
 
         with self.graph._lock:
@@ -1377,7 +1383,7 @@ class ProjectJobSpine:
             cur_state = str(cur["state"] or "").strip().upper()
             self._assert_eligible(cur)
             if work_order_id is None and self.graph._conn.execute(
-                    "SELECT 1 FROM work_orders WHERE task_id=? AND status!='APPROVED'", (tid,)).fetchone():
+                    "SELECT 1 FROM work_orders WHERE task_id=? AND cancelled_at IS NULL AND status!='APPROVED'", (tid,)).fetchone():
                 raise GateViolationError("Claim the work order directly")
             if work_order_id is None and cur["assignee"] == "FRONTIER_SUBAGENT":
                 raise GateViolationError("Coding tasks require a work order")
@@ -1496,6 +1502,59 @@ class ProjectJobSpine:
                 )
             return {"ok": True, "task_id": tid, "lease_token": tok, "lease_expires_epoch": new_exp}
 
+    def reconcile_dispatch(self, task_id, action, *, call_id=None, work_order_id=None):
+        """Explicit operator recovery. Never convert a delivery receipt to an approval."""
+        db = self.graph._conn
+        with self._immediate_tx():
+            task = db.execute("SELECT * FROM job_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if not task or task["state"] == "DONE":
+                raise GateViolationError("Only pending tasks can be reconciled")
+            now = time.time()
+            if action == "retry_call":
+                call = db.execute("SELECT * FROM pm_calls WHERE call_id=? AND task_id=? AND generation=?",
+                                  (call_id, task_id, task["generation"])).fetchone()
+                if (not call or call["state"] not in ("SENDING", "SENT", "UNCERTAIN", "CHANGES", "HOLD", "MANUAL")
+                        or task["state"] not in ("READY", "VERIFYING")):
+                    raise GateViolationError("No current unresolved request")
+                db.execute("UPDATE pm_calls SET state='SUPERSEDED',updated=? WHERE call_id=?", (now, call_id))
+                db.execute("UPDATE job_tasks SET generation=generation+1,updated_at_epoch=? WHERE task_id=?",
+                           (now, task_id))
+            elif action == "cancel_order":
+                order = db.execute("SELECT * FROM work_orders WHERE task_id=? AND work_order_id=? "
+                                   "AND status!='APPROVED' AND cancelled_at IS NULL", (task_id, work_order_id)).fetchone()
+                if not order:
+                    raise GateViolationError("No matching open order")
+                db.execute("UPDATE work_orders SET cancelled_at=?,updated_at_epoch=?,lease_token=NULL "
+                           "WHERE work_order_id=?", (now, now, work_order_id))
+                db.execute("UPDATE task_attempts SET status='SUPERSEDED',updated_at_epoch=? "
+                           "WHERE work_order_id=? AND status IN ('ACTIVE','SUBMITTED')", (now, work_order_id))
+                db.execute("UPDATE job_tasks SET generation=generation+1,updated_at_epoch=?,state='BLOCKED',"
+                           "dependency_hold=0,lease_owner=NULL,lease_token=NULL,lease_expires_epoch=0,"
+                           "active_attempt_id=NULL WHERE task_id=?", (now, task_id))
+                self._finish_runs(task_id, False, now)
+                self._sync_inbox_files_locked(self._row_to_work_order(self._resolve_work_order_row_locked(work_order_id)))
+            else:
+                raise ValueError("Unknown recovery action")
+            append_work_order_log(self.cfg, f"Operator {action} {task_id} {call_id or work_order_id}")
+            return {"ok": True, "task": self._fetch_enriched_task_locked(task_id)}
+
+    def claim_dispatched_order(self, order_id, claim_key, **kwargs):
+        """Only an AGY brief carries the single-use claim capability. Labels confer no authority."""
+        with self._immediate_tx():
+            db = self.graph._conn
+            order = self._resolve_work_order_row_locked(order_id)
+            call = db.execute(
+                "SELECT c.* FROM pm_calls c JOIN job_tasks t ON c.task_id=t.task_id AND c.generation=t.generation "
+                "WHERE c.work_order_id=? AND c.stage='BUILD' AND c.target='agy' AND c.claim_hash=? "
+                "AND c.state IN ('SENT','SENDING','UNCERTAIN','MANUAL') AND t.state='READY'",
+                (order["work_order_id"], digest(str(claim_key or "")))).fetchone()
+            if not call or not claim_key:
+                raise GateViolationError("Use the single-use claim key in the current AGY brief")
+            result = self.claim_work_order(order_id, claimed_by="AGY@HERDR", **kwargs)
+            db.execute("UPDATE pm_calls SET state='CLAIMED',claim_hash=NULL,attempt_id=?,updated=? "
+                       "WHERE call_id=?", (result["attempt_id"], time.time(), call["call_id"]))
+            return result
+
     def claim_work_order(
         self,
         work_order_or_task_id: str,
@@ -1511,6 +1570,8 @@ class ProjectJobSpine:
             wo_row = self._resolve_work_order_row_locked(work_order_or_task_id)
             wo_id = str(wo_row["work_order_id"])
             tid = str(wo_row["task_id"])
+            if wo_row["cancelled_at"] is not None:
+                raise GateViolationError("Order cancelled")
             cur_wo_status = str(wo_row["status"])
             cur_claimed_by = str(wo_row["claimed_by"] or "").strip()
             if cur_wo_status not in ("QUEUED", "CHANGES_REQUESTED", "CLAIMED"):
@@ -1610,7 +1671,7 @@ class ProjectJobSpine:
         who = explicit_actor or "AGY@HERDR"
 
         def _validate_submit_ownership_locked(t_row: Any, wo_r: Any) -> Tuple[Optional[str], str]:
-            if wo_r["status"] != "CLAIMED" or not t_row or t_row["state"] != "IN_PROGRESS":
+            if wo_r["cancelled_at"] is not None or wo_r["status"] != "CLAIMED" or not t_row or t_row["state"] != "IN_PROGRESS":
                 raise GateViolationError("Claim or reclaim the work order before submitting")
             if not lease_token or lease_token != t_row["lease_token"] or lease_token != wo_r["lease_token"]:
                 raise GateViolationError("Missing or stale claim token")

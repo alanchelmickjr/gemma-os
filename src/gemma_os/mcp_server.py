@@ -353,7 +353,7 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "status": {"type": "string", "enum": ["QUEUED", "CLAIMED", "SUBMITTED", "APPROVED", "CHANGES_REQUESTED"]},
+                "status": {"type": "string", "enum": ["QUEUED", "CLAIMED", "SUBMITTED", "APPROVED", "CHANGES_REQUESTED", "CANCELLED"]},
                 "include_approved": {"type": "boolean"},
             },
         },
@@ -365,10 +365,10 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "work_order_id": {"type": "string", "description": "WO-XXX or TSK-XXX identifier."},
-                "claimed_by": {"type": "string", "description": "Worker label (default: AGY@HERDR)."},
+                "claim_key": {"type": "string", "description": "Single-use key in the private AGY brief."},
                 "note": {"type": "string"},
             },
-            "required": ["work_order_id"],
+            "required": ["work_order_id", "claim_key"],
         },
     },
     {

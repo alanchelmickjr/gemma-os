@@ -576,7 +576,7 @@ class GemmaOSService:
             turn_res = self.coordinator.run_executive_turn(
                 wire_in,
                 enable_thinking=bool(p.get("enable_thinking", False)),
-                enable_sandbox_tools=bool(p.get("enable_sandbox_tools", True)),
+                enable_sandbox_tools=False,
                 channel="RED_PHONE",
                 persist_to_stream=bool(p.get("persist_to_stream", True)),
                 async_steward_digest=bool(p.get("async_steward_digest", True)),
@@ -851,6 +851,12 @@ class GemmaOSService:
                 )
             return self.coordinator.tool_harness.execute_tool(method, p, write_lease=lease)
 
+        if method == "dashboard_reconcile":
+            if p["action"] == "manual_brief":
+                return self.pulse.scheduler.manual_brief(p["task_id"], p["work_order_id"])
+            return self.coordinator.spine.reconcile_dispatch(
+                p["task_id"], p["action"], call_id=p.get("call_id"), work_order_id=p.get("work_order_id"))
+
         if method in ("dashboard_task_create", "dashboard_task_update"):
             # Dedicated local dashboard route. Neither model tools nor MCP expose operator authority.
             args = {k: p[k] for k in ("title", "project_id", "parent_task_id", "depends_on", "priority",
@@ -869,9 +875,8 @@ class GemmaOSService:
             return self.coordinator.spine.get_board_snapshot(project_id=p.get("project_id"))
 
         if method == "work_order_claim":
-            res_claim = self.coordinator.spine.claim_work_order(
-                str(p["work_order_id"]),
-                claimed_by=str(p.get("claimed_by") or "AGY@HERDR"),
+            res_claim = self.coordinator.spine.claim_dispatched_order(
+                str(p["work_order_id"]), p.get("claim_key"),
                 note=p.get("note"),
                 lease_ttl_sec=float(p.get("lease_ttl_sec", 1800.0)),
             )

@@ -171,7 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_claim = sub.add_parser("claim", help="Claim a queued Work Order as AGY@HERDR (-> IN_PROGRESS)")
     p_claim.add_argument("work_order_id", help="WO-XXX or TSK-XXX")
-    p_claim.add_argument("--by", default="AGY@HERDR", help="Claiming worker handle")
+    p_claim.add_argument("--brief", required=True, help="Path to the private JSON brief for this dispatch")
     p_claim.add_argument("--note", default=None, help="Optional progress note")
 
     p_submit = sub.add_parser("submit", help="Submit completed AGY@HERDR Work Order (-> VERIFYING for Gemma-Prime supervision)")
@@ -428,10 +428,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     elif args.cmd == "inbox":
         _print_json(client.call("work_order_list", {"include_approved": args.all}))
     elif args.cmd == "claim":
+        with open(args.brief, encoding="utf-8") as brief:
+            claim_key = json.load(brief)["claim_key"]
         _print_json(
             client.call(
                 "work_order_claim",
-                {"work_order_id": args.work_order_id, "claimed_by": args.by, "note": args.note},
+                {"work_order_id": args.work_order_id, "claim_key": claim_key, "note": args.note},
             )
         )
     elif args.cmd == "submit":
