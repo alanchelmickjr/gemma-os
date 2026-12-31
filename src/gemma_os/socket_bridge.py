@@ -1023,6 +1023,16 @@ class GemmaOSService:
                 arbiter=self.arbiter,
             )
 
+        if method == "agent_train_feedback":
+            with self.graph._lock:
+                row = self.graph._conn.execute(
+                    "SELECT detail_json FROM memory_nodes WHERE node_id=? AND status='ACTIVE' AND kind='CORRECTION'",
+                    (p["positive_node_id"],)).fetchone()
+                detail = json.loads(row[0]) if row else {}
+                if not detail.get("operator_correction") or not detail.get("supersedes") or \
+                        detail["supersedes"] != p.get("negative_node_id"):
+                    return {"ok": False, "error": "Training requires an operator-confirmed correction pair"}
+            method = "train_feedback"
         if method == "train_feedback":
             return self.graph.record_recall_feedback(
                 query=str(p["query"]),
@@ -1160,6 +1170,7 @@ class UnixSocketDaemon:
         with _short_unix_socket_addr(self.socket_path) as bind_addr:
             self._server = _ThreadedUnixStreamServer(bind_addr, Handler)
         os.chmod(self.socket_path, 0o600)
+        svc.pulse.scheduler.recover()
         svc.coordinator.tool_harness.herdr_bridge.resume_spool(svc._restore_delivery)
         t = threading.Thread(target=self._server.serve_forever, daemon=True)
         t.start()
@@ -1235,7 +1246,10 @@ class BridgeClient:
             cancel_done = threading.Event()
             connected_and_sent = False
             try:
-                sock.settimeout(self.cfg.socket_request_timeout_seconds)
+                timeout = self.cfg.socket_request_timeout_seconds
+                if method in ("work_order_review", "pulse_pace_open_loops"):
+                    timeout = max(260, timeout)
+                sock.settimeout(timeout)
                 with _short_unix_socket_addr(self.cfg.socket_path) as conn_addr:
                     sock.connect(conn_addr)
                 if cancel_event is not None:

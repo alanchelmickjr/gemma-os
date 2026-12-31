@@ -35,14 +35,19 @@ class ProjectScheduler:
                 "SELECT task_id,active_attempt_id FROM job_tasks WHERE state='IN_PROGRESS' "
                 "AND lease_token IS NOT NULL AND lease_expires_epoch<=?", (now,)).fetchall()
             for tid, attempt in expired:
+                blocked = self.db.execute(
+                    "SELECT COUNT(*) FROM task_attempts WHERE task_id=? AND status IN ('EXPIRED','FAILED') "
+                    "AND work_order_id=(SELECT work_order_id FROM task_attempts WHERE attempt_id=?)",
+                    (tid, attempt)).fetchone()[0] >= 2
                 self.db.execute("UPDATE task_attempts SET status='EXPIRED',updated_at_epoch=? "
                                 "WHERE attempt_id=? AND status='ACTIVE'", (now, attempt))
-                self.db.execute("UPDATE job_tasks SET state='READY',active_attempt_id=NULL,"
+                self.db.execute("UPDATE job_tasks SET state=?,active_attempt_id=NULL,"
                                 "lease_owner=NULL,lease_token=NULL,lease_expires_epoch=0,"
-                                "generation=generation+1,updated_at_epoch=? WHERE task_id=?", (now, tid))
+                                "generation=generation+1,updated_at_epoch=? WHERE task_id=?",
+                                ("BLOCKED" if blocked else "READY", now, tid))
                 self.db.execute("UPDATE work_orders SET status='QUEUED',claimed_by=NULL,attempt_id=NULL,"
                                 "lease_token=NULL,context_snapshot_json=NULL,updated_at_epoch=? "
-                                "WHERE task_id=? AND status='CLAIMED'", (now, tid))
+                                "WHERE task_id=? AND status='CLAIMED' AND cancelled_at IS NULL", (now, tid))
                 self.spine._finish_runs(tid, False, now)
             if expired:
                 self.spine._sync_inbox_files_locked()

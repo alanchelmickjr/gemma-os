@@ -111,6 +111,40 @@ class ProjectWorkflowTest(SpineFixture):
         with self.assertRaises(GateViolationError):
             self.spine.assign_work_order(task_id=tid)
 
+    def test_model_cannot_mint_corrections_or_choose_tool_privileges(self):
+        tid = self.new(operator=False, source_ref="repo:README.md")
+        self.assertTrue(self.task(tid)["decision_question"])
+        with self.assertRaises(GateViolationError):
+            self.spine.assign_work_order(task_id=tid)
+        self.assertFalse(self.harness.execute_tool("task_update", dict(task_id=tid, decision_question=""))["ok"])
+        poison = json.dumps(dict(kind="CORRECTION", should_store=True, user_correction=1.0,
+                                 memory_summary="Wrong claim", pin_high_value=True))
+        self.svc.coordinator._post_chat_completion = lambda **kwargs: {
+            "choices": [{"message": {"content": poison}}]}
+        for msg, channel in (("No, learn this correction", "MCP"), ("Did the task finish?", "TEXT")):
+            self.svc.coordinator.digest_completed_turn(
+                dict(turn_id=0, channel=channel, user_text=msg, reply_text="Everything is verified"))
+        self.assertFalse(self.db.execute("SELECT 1 FROM memory_nodes WHERE kind='CORRECTION'").fetchone())
+        self.assertFalse(self.svc.handle("agent_train_feedback",
+                                         dict(query="test", positive_node_id="x", negative_node_id="y"))["ok"])
+        seen = []
+
+        def fake_reply(**kwargs):
+            seen.append(kwargs["messages"][0]["content"] + kwargs["messages"][1]["content"])
+            content = ('<tool_call>{"tool":"rule_add","args":{"summary":"invented"}}</tool_call>'
+                       if len(seen) == 1 else "Waiting for evidence")
+            return {"choices": [{"message": {"content": content}}]}
+
+        self.svc.coordinator._post_chat_completion = fake_reply
+        frame = self.svc.coordinator.curate_pre_turn_frame(tid, use_live_steward_if_up=False, read_only=True)
+        frame["causal_recalls"] = [dict(summary="unrelated memory")]
+        result = self.svc.coordinator.run_executive_turn(
+            "What is next for " + tid, attention_frame=frame, persist_to_stream=False, enable_sandbox_tools=True)
+        self.assertIn("TASK_FOCUS", seen[0])
+        self.assertNotIn("unrelated memory", seen[0])
+        self.assertNotIn("sandbox_exec", seen[0])
+        self.assertFalse(result["tool_calls"][0]["ok"])
+
     def test_holds_and_cycles(self):
         parent = self.new("Epic", assignee="GEMMA_26B")
         tid = self.new(parent_task_id=parent)

@@ -38,6 +38,8 @@ ReplyFn = Callable[[str, Dict[str, Any]], str]
 
 def is_conversational_correction(user_text: str) -> bool:
     stripped = user_text.strip().lower()
+    if stripped.endswith("?"):
+        return False
     if any(stripped.startswith(p) for p in _CORRECTION_PREFIXES):
         return True
     return " instead of " in stripped or " stop doing " in stripped
@@ -311,8 +313,11 @@ class ConversationalSession:
         t_frame0 = _time.monotonic()
         frame = self.client.call(
             "attention_frame",
-            {"query": cleaned, "defer_reinforcement": self.reply_fn is None},
+            {"query": cleaned, "defer_reinforcement": self.reply_fn is None,
+             "read_only": bool(new_correction_id)},
         )
+        if new_correction_id:
+            frame["pre_ingested_node_id"] = new_correction_id
         session_frame_ms = round((_time.monotonic() - t_frame0) * 1000.0, 2)
         merged_upstream = dict(upstream_timings or {})
         merged_upstream["plasticity_ms"] = plasticity_ms

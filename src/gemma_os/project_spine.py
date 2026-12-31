@@ -28,6 +28,7 @@ from .vault import scrub_potential_secrets
 TASK_STATES = ("BACKLOG", "READY", "IN_PROGRESS", "VERIFYING", "BLOCKED", "DONE")
 TASK_PRIORITIES = ("P0_CRITICAL", "P1_HIGH", "P2_NORMAL", "P3_LOW")
 TASK_ASSIGNEES = ("GEMMA_26B", "STEWARD_E4B", "FRONTIER_SUBAGENT", "OPERATOR")
+DEFAULT_DECISION = "Do the cited requirements support this coding task, scope and acceptance check? Identify blockers."
 WORK_ORDER_STATUSES = ("QUEUED", "CLAIMED", "SUBMITTED", "APPROVED", "CHANGES_REQUESTED", "CANCELLED")
 
 _ASSIGNEE_ALIASES = {
@@ -662,6 +663,8 @@ class ProjectJobSpine:
             acceptance_check = scrub_potential_secrets((acceptance_check or "").strip()) or None
             evidence = self.steward.task_evidence(
                 eff_proj, clean_title, description, acceptance_check, source_ref, confirmed=operator)
+            if who == "FRONTIER_SUBAGENT" and (not operator or prio == "P0_CRITICAL") and not (decision_question or "").strip():
+                decision_question = DEFAULT_DECISION
             if st in ("DONE", "VERIFYING", "IN_PROGRESS"):
                 raise GateViolationError("Start with a proposal or a ready task, then claim it")
             if st == "READY" and not evidence and not (operator and who == "OPERATOR"):
@@ -694,7 +697,7 @@ class ProjectJobSpine:
                     who,
                     linked_node_id,
                     scrub_potential_secrets(acceptance_check) if acceptance_check else None,
-                    scrub_potential_secrets(last_artifact) if last_artifact else None,
+                    scrub_potential_secrets(last_artifact) if last_artifact and operator else None,
                     now_ts,
                     now_ts,
                     None,
@@ -801,10 +804,16 @@ class ProjectJobSpine:
             db = self.graph._conn
             new_question = (scrub_potential_secrets(decision_question.strip())[:600]
                             if decision_question is not None else cur["decision_question"])
-            spec_changed = (check_changed or new_desc != cur["description"] or new_title != cur["title"]
+            brief_changed = (check_changed or new_desc != cur["description"] or new_title != cur["title"]
                             or new_proj != cur["project_id"] or new_parent != cur["parent_task_id"]
-                            or deps_clean != json.loads(cur["depends_on_json"]) or new_question != cur["decision_question"]
+                            or deps_clean != json.loads(cur["depends_on_json"])
                             or new_who != cur["assignee"] or source_ref is not None)
+            if (new_who == "FRONTIER_SUBAGENT" and not new_question and
+                    (brief_changed and not operator or new_prio == "P0_CRITICAL" and not was_done)):
+                new_question = DEFAULT_DECISION
+            if not operator and cur["decision_question"] and new_question != cur["decision_question"]:
+                raise GateViolationError("An open Codex decision can only be replaced by the operator")
+            spec_changed = brief_changed or new_question != cur["decision_question"]
             has_order = db.execute("SELECT 1 FROM work_orders WHERE task_id=? AND cancelled_at IS NULL AND status!='APPROVED'", (tid,)).fetchone()
             if not operator and (reopening_from_done or
                     (cur["assignee"] == "OPERATOR" and (spec_changed or new_state != cur["state"]))):
@@ -831,7 +840,7 @@ class ProjectJobSpine:
             if cur["state"] == "BLOCKED" and not cur["dependency_hold"] and not operator and new_state != "BLOCKED":
                 raise GateViolationError("Operator hold")
             evidence = json.loads(cur["evidence_json"] or "null")
-            if spec_changed or (operator and new_state == "READY" and not evidence):
+            if brief_changed or (operator and state == "READY" and not has_order):
                 evidence = self.steward.task_evidence(new_proj, new_title, new_desc, new_check,
                                                      source_ref, confirmed=operator)
             if new_state == "READY" and not evidence and not (operator and new_who == "OPERATOR"):
@@ -2008,9 +2017,10 @@ class ProjectJobSpine:
                 row = db.execute(base + "AND t.task_id=?", (requested.group(),)).fetchone()
             else:
                 row = db.execute(base +
-                    "AND t.state IN ('READY','IN_PROGRESS','VERIFYING') AND t.evidence_json IS NOT NULL "
+                    "AND t.state IN ('READY','IN_PROGRESS','VERIFYING') "
                     "AND NOT EXISTS(SELECT 1 FROM job_tasks child WHERE child.parent_task_id=t.task_id) "
-                    "ORDER BY t.state='VERIFYING' DESC,t.state='IN_PROGRESS' DESC,t.priority,t.created_at_epoch LIMIT 1"
+                    "ORDER BY t.evidence_json IS NOT NULL DESC,t.state='VERIFYING' DESC,"
+                    "t.state='IN_PROGRESS' DESC,t.priority,t.created_at_epoch LIMIT 1"
                 ).fetchone()
             if not row:
                 return None

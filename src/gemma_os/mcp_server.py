@@ -133,7 +133,7 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "gemma_train_feedback",
-        "description": "Execute a real-time (<5 ms) T1 online contrastive plasticity step promoting positive_node_id over negative_node_id for query.",
+        "description": "Reinforce a specific operator-confirmed correction and its superseded belief.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -557,7 +557,7 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_consolidate": "consolidate",
     "gemma_consult_architect": "consult_architect",
     "gemma_training_status": "training_status",
-    "gemma_train_feedback": "train_feedback",
+    "gemma_train_feedback": "agent_train_feedback",
     "gemma_train_cuda_replay": "train_cuda_replay",
     "gemma_rollback_training": "rollback_training",
     "gemma_lora_status": "lora_status",
