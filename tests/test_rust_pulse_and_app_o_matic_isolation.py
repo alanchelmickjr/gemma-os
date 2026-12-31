@@ -365,6 +365,8 @@ print('{{"result":{{}}}}')
 
         svc.coordinator._post_chat_completion = _mock_llm  # type: ignore[method-assign]
         svc.coordinator._post_chat_completion_streaming = lambda **kw: _mock_llm(**kw)  # type: ignore[method-assign]
+        # This legacy fixture has a single Codex pane. The operator explicitly assigns it.
+        svc.pulse.update_controls({"skill_assignment": {"skill": "communication", "label": "codex"}})
         daemon = UnixSocketDaemon(self.cfg, service=svc)
         daemon.start_in_background()
         ctrl = DashboardStateController(self.cfg)
@@ -375,7 +377,7 @@ print('{{"result":{{}}}}')
             loops0 = svc.coordinator.tool_harness.execute_tool("recurring_loop_list")["recurring_loops"]
             self.assertEqual(len(loops0), 1)
             self.assertEqual(loops0[0]["loop_id"], "LOOP-MAIL-HOURLY")
-            self.assertEqual(loops0[0]["target_agent"], "codex")
+            self.assertEqual(loops0[0]["target_agent"], "skill:communication")
             self.assertEqual(loops0[0]["interval_sec"], 3600)
 
             up_res = svc.coordinator.tool_harness.execute_tool(
@@ -580,6 +582,8 @@ print('{{"result":{{}}}}')
 
         svc.coordinator._post_chat_completion = _fake_steward  # type: ignore[method-assign]
         svc.coordinator._post_chat_completion_streaming = _fake_exec_stream  # type: ignore[method-assign]
+        # This legacy fixture has a single Codex pane. The operator explicitly assigns it.
+        svc.pulse.update_controls({"skill_assignment": {"skill": "communication", "label": "codex"}})
         daemon = UnixSocketDaemon(self.cfg, service=svc)
         daemon.start_in_background()
         try:

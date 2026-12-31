@@ -13,6 +13,9 @@ from test_project_spine_and_mcp_client import SpineFixture
 class Terminal(HerdrOrchestrationBridge):
     def __init__(self, cfg):
         super().__init__(cfg, host_home_dir=cfg.tmp_dir)
+        self.extra_agents = [
+            dict(agent="claude", pane_id="review", terminal_id="terminal-review",
+                 tab_label="claude_code_reviewer", agent_status="idle", permitted_for_gemma=True)]
         self.wires = []
         self.answer = ""
         self.status = "idle"
@@ -59,7 +62,8 @@ class ProjectWorkflowTest(SpineFixture):
         self.harness = self.svc.coordinator.tool_harness
         self.harness.herdr_bridge = self.terminal
         self.db = self.svc.graph._conn
-        self.svc.pulse.update_controls(dict(armed=True, paused=False))
+        self.svc.pulse.update_controls(dict(armed=True, paused=False,
+            allowed_tab_labels=["agy", "codex", "claude", "claude_code_reviewer", "communication_scheduling"]))
 
     def tearDown(self):
         self.svc.close()
@@ -223,6 +227,8 @@ class ProjectWorkflowTest(SpineFixture):
         self.assertFalse(self.terminal.packet()["prior_findings"])
         self.assertNotIn("supervisor_notes", self.terminal.packet()["work_order"])
         self.terminal.respond()
+        self.tick("DRIFT_SENT")
+        self.terminal.respond()
         self.tick("VERIFIED")
         self.assertEqual(self.task(tid)["state"], "DONE")
         self.assertEqual(self.task(dep)["state"], "READY")
@@ -307,6 +313,8 @@ class ProjectWorkflowTest(SpineFixture):
         self.terminal.respond()
         self.tick("CLAUDE_SENT")
         self.terminal.respond()
+        self.tick("DRIFT_SENT")
+        self.terminal.respond()
         with patch.object(self.spine, "review_work_order", side_effect=GateViolationError("pause before dashboard")):
             self.assertFalse(self.svc.pulse.scheduler.tick()["ok"])
         result = self.svc.handle("work_order_review", {"work_order_id": tid, "decision": "APPROVE",
@@ -341,6 +349,8 @@ class ProjectWorkflowTest(SpineFixture):
         self.tick("CODEX_SENT")
         self.terminal.respond()
         self.tick("CLAUDE_SENT")
+        self.terminal.respond()
+        self.tick("DRIFT_SENT")
         self.terminal.respond()
         self.tick("CHANGES_REQUESTED")
         self.assertIn(".env", self.task(tid)["work_order"]["supervisor_notes"])
@@ -381,6 +391,8 @@ class ProjectWorkflowTest(SpineFixture):
         self.terminal.respond()
         self.tick("CLAUDE_SENT")
         self.terminal.respond()
+        self.tick("DRIFT_SENT")
+        self.terminal.respond()
         self.tick("VERIFIED")
         completed = self.task(tid)["completed_at_epoch"]
         self.assertEqual(self.spine.update_task(tid, note="note")["completed_at_epoch"], completed)
@@ -390,3 +402,196 @@ class ProjectWorkflowTest(SpineFixture):
         self.assertEqual(self.task(dep)["state"], "BLOCKED")
         with self.assertRaises(GateViolationError):
             self.spine.update_task(tid, state="DONE", operator=True)
+
+    def agent(self, label, kind, pane):
+        return dict(agent=kind, pane_id=pane, terminal_id="terminal-" + pane, tab_id="tab-" + pane,
+                    tab_label=label, agent_status="idle", permitted_for_gemma=True)
+
+    def pen(self):
+        self.terminal.is_available = lambda: True
+        self.terminal.extra_agents = [
+            self.agent("communication_scheduling", "codex", "messages"),
+            self.agent("claude_code_reviewer", "claude", "review"),
+        ]
+        self.svc.pulse.update_controls({"allowed_tab_labels": [
+            "agy", "codex", "claude", "communication_scheduling", "claude_code_reviewer"]})
+        self.assign("communication", "communication_scheduling")
+        self.assign("scheduling", "communication_scheduling")
+        self.assign("code_review", "claude_code_reviewer")
+        self.assign("drift_review", "claude")
+
+    def assign(self, name, label):
+        return self.svc.handle("pulse_set_controls", {"skill_assignment": dict(skill=name, label=label)})["pulse"]
+
+    def test_agent_pen_cards_and_communication_delivery(self):
+        self.pen()
+        from gemma_os import agent_cards
+        root = Path(self.terminal.host_home_dir) / ".claude"
+        (root / "hooks").mkdir(parents=True)
+        path = root / "hooks/drift-judge.py"
+        path.write_text("raise AssertionError('hook sources must never be run')")
+        (root / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": [
+            {"hooks": [{"type": "command", "command": "python3 " + str(path)}]}]}}))
+        self.assertEqual(agent_cards.inspect_claude_hooks(root.parent)[0]["source_status"], "changed")
+        status = self.svc.handle("pulse_status", {})
+        cards = {c["label"]: c for c in status["agent_cards"]}
+        self.assertEqual(cards["claude"]["routable_skills"], ["drift_review"])
+        self.assertEqual(cards["claude_code_reviewer"]["routable_skills"], ["code_review"])
+        self.assertEqual(cards["communication_scheduling"]["routable_skills"], ["communication", "scheduling"])
+        self.assertEqual(cards["codex"]["routable_skills"], ["decision", "verification"])
+        self.assertEqual(cards["agy"]["routable_skills"], ["code_planning", "implementation"])
+        schema = json.loads((Path(__file__).resolve().parents[1] / "docs/agent-card.schema.json").read_text())
+        for card in cards.values():
+            self.assertEqual(set(card), set(schema["required"]))
+            self.assertEqual(card["schema_version"], schema["properties"]["schema_version"]["const"])
+            self.assertNotIn(str(root), json.dumps(card))
+        poll = self.svc.pulse.poll_mail_via_codex(force=True)
+        self.assertTrue(poll["polled"])
+        self.assertEqual(self.terminal.wires[-1][2], "messages")
+        self.assertEqual(self.terminal.resolve_target("skill:scheduling")[0], "messages")
+        self.assertEqual(self.terminal.resolve_target("skill:code_planning")[0], "agy")
+        self.assertEqual(self.terminal.resolve_target("skill:decision")[0], "codex")
+
+    def test_pen_rebinding_disabling_ambiguous_and_private_tabs(self):
+        self.pen()
+        with self.assertRaises(GateViolationError):
+            self.assign("code_review", "claude")
+        with self.assertRaises(GateViolationError):
+            self.assign("verification", "agy")
+        self.assign("research notes", "communication_scheduling")
+        self.svc.close()
+        self.start()
+        self.assertEqual(self.terminal.resolve_target("skill:research_notes")[0], "messages")
+        self.assign("research_notes", "")
+        with self.assertRaises(GateViolationError):
+            self.terminal.resolve_target("skill:research_notes")
+        self.terminal.extra_agents.append(self.agent("claude_code_reviewer", "claude", "duplicate"))
+        with self.assertRaisesRegex(GateViolationError, "multiple"):
+            self.terminal.resolve_target("skill:code_review")
+        self.terminal.extra_agents.pop()
+        self.terminal.extra_agents[1]["agent"] = "codex"
+        with self.assertRaises(GateViolationError):
+            self.terminal.resolve_target("skill:code_review")
+        self.terminal.extra_agents.pop()
+        with self.assertRaisesRegex(GateViolationError, "offline"):
+            self.terminal.resolve_target("skill:code_review")
+        self.svc.pulse.update_controls({"codex_enabled": False})
+        with self.assertRaisesRegex(GateViolationError, "disabled"):
+            self.terminal.resolve_target("skill:communication")
+        self.svc.pulse.update_controls({"codex_enabled": True, "allowed_tab_labels": ["codex"]})
+        with self.assertRaisesRegex(GateViolationError, "private"):
+            self.terminal.resolve_target("skill:communication")
+        self.assertFalse(self.terminal.wires)
+
+    def test_three_independent_checks_pinned_even_if_assignment_removed(self):
+        self.pen()
+        tid = self.new()
+        dep = self.new("Next", depends_on=[tid])
+        self.tick("QUEUED")
+        self.tick("BUILD_SENT")
+        self.assertEqual(self.terminal.packet()["skill"], "implementation")
+        claim = self.svc.handle("work_order_claim", {"work_order_id": tid,
+                                "claim_key": self.terminal.packet()["claim_key"]})
+        self.submit(tid, claim, self.commit())
+        self.tick("CODEX_SENT")
+        self.terminal.respond()
+        self.tick("CLAUDE_SENT")
+        self.assertEqual(self.terminal.wires[-1][2], "review")
+        self.assertFalse(self.terminal.packet()["prior_findings"])
+        self.terminal.respond()
+        self.assign("drift_review", "")
+        held = self.svc.handle("pulse_pace_open_loops", {})
+        self.assertIn("unassigned", held["errors"][tid])
+        with self.assertRaisesRegex(GateViolationError, "DRIFT"):
+            self.spine.review_work_order(tid, decision="APPROVE")
+        self.assign("drift_review", "claude")
+        self.tick("DRIFT_SENT")
+        self.assertEqual(self.terminal.wires[-1][2], "claude")
+        self.assertEqual(self.terminal.packet()["skill"], "drift_review")
+        self.assertFalse(self.terminal.packet()["prior_findings"])
+        self.assertEqual(self.task(dep)["state"], "BLOCKED")
+        self.terminal.respond()
+        self.tick("VERIFIED")
+        self.assertEqual(self.task(dep)["state"], "READY")
+
+    def test_replaced_agent_cannot_answer_a_pending_call(self):
+        self.pen()
+        self.assign("decision", "communication_scheduling")
+        tid = self.new(decision_question="Is the specification sufficient?")
+        self.tick("DECIDE_SENT")
+        self.terminal.respond()
+        self.terminal.extra_agents[0]["terminal_id"] = "replacement"
+        held = self.svc.handle("pulse_pace_open_loops", {})
+        self.assertIn("changed after delivery", held["errors"][tid])
+        self.assign("decision", "codex")
+        self.assertFalse(self.svc.handle("pulse_pace_open_loops", {})["ok"])
+        self.assertEqual(len(self.terminal.wires), 1)
+        self.assertIsNone(self.task(tid)["work_order"])
+
+    def test_dashboard_disarms_coding_without_starting_mail(self):
+        from gemma_os.dashboard import DashboardStateController
+        class Local:
+            def call(local, method, params=None):
+                return self.svc.handle(method, params or {})
+        dash = DashboardStateController(self.cfg, client=Local())
+        ctrl = dash.handle_pulse_action({"action": "arm_coding"})["controls"]
+        self.assertFalse(ctrl["armed"])
+        self.assertTrue(ctrl["coding_only"])
+        self.new()
+        self.tick("QUEUED")
+        self.assertFalse(self.svc.pulse.fire_due_recurring_loops()["fired"])
+        self.assertFalse(self.svc.pulse.poll_mail_via_codex()["polled"])
+        ctrl = dash.handle_pulse_action({"action": "toggle_arm"})["controls"]
+        self.assertFalse(ctrl["armed"] or ctrl["coding_only"])
+        self.tick("disarmed_paused_or_busy")
+        with self.assertRaises(ValueError):
+            self.svc.pulse.update_controls(dict(coding_only=True, armed=True))
+        with self.assertRaises(ValueError):
+            self.svc.pulse.update_controls(dict(armed="false"))
+        self.assertFalse(self.terminal.wires)
+
+    def test_fresh_roles_never_substitute_generic_tabs(self):
+        ctrl = self.svc.pulse.get_controls()
+        self.assertNotIn("skill_routes", ctrl)
+        self.assertEqual(self.terminal.resolve_target("skill:code_review")[0], "review")
+        self.assertEqual(self.terminal.resolve_target("skill:drift_review")[0], "claude")
+        for skill in ("communication", "scheduling"):
+            with self.assertRaisesRegex(GateViolationError, "offline"):
+                self.terminal.resolve_target("skill:" + skill)
+        self.terminal.extra_agents = []
+        with self.assertRaisesRegex(GateViolationError, "offline"):
+            self.terminal.resolve_target("skill:code_review")
+        self.assertFalse(self.terminal.wires)
+
+    def test_review_wrapping_duplicate_and_hook_rejection(self):
+        from gemma_os.pm_scheduler import parse_review
+        sha = self.git("rev-parse", "HEAD")
+        cid = "PM-1234567890abcdef"
+        line = f"● PM_RESULT {cid} {sha} CHANGES Read the whole diff.\n  Route missing."
+        for body in (line, line.replace(sha, sha[:13] + "\n  " + sha[13:])):
+            self.assertEqual(parse_review(body + "\n\n✻ Done", cid, sha),
+                             ("CHANGES", "Read the whole diff. Route missing."))
+        self.assertIsNone(parse_review(line + "\n" + line, cid, sha))
+        self.assertIsNone(parse_review(line + "\nStop hook reported a problem", cid, sha))
+        self.assertIsNone(parse_review(line, cid, "0" * 40))
+        self.assertIsNone(parse_review(line, "PM-abc", sha))
+        self.assertIsNone(parse_review(f"PM_RESULT {cid} {sha} APPROVE", cid, sha))
+
+    def test_model_uses_skills_and_cannot_directly_prompt_a_tab(self):
+        self.pen()
+        calls = []
+        def reply(**kwargs):
+            if not calls:
+                calls.append(kwargs["messages"][0]["content"])
+                return {"choices": [{"message": {"content": '<tool_call>{"tool":"red_phone","args":{"target":"codex","message":"Check calendar"}}</tool_call>'}}]}
+            return {"choices": [{"message": {"content": "No call made."}}]}
+        self.svc.coordinator._post_chat_completion = reply
+        row = self.svc.coordinator.run_executive_turn("Check calendar scheduling availability",
+            persist_to_stream=False, enable_sandbox_tools=True)
+        self.assertIn("communication_scheduling", calls[0])
+        self.assertFalse(row["tool_calls"][0]["ok"])
+        self.assertFalse(self.terminal.wires)
+        with patch.object(self.terminal, "call_red_phone", return_value={"ok": True}) as send:
+            self.harness.execute_tool("red_phone", dict(message="Read the calendar", skill="scheduling",
+                                                       target="codex", wait_for_reply=False))
+            self.assertEqual(send.call_args.kwargs["target"], "skill:scheduling")

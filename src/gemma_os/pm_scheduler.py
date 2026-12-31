@@ -12,6 +12,28 @@ from .pm_evidence import digest, repository_head
 from .vault import scrub_potential_secrets
 
 
+def parse_review(answer, call_id, revision):
+    """Read exactly one correlated verdict, preserving wrapped explanations."""
+    answer = re.split(r"(?m)^[ \t]*(?:[›❯>] |\[RED PHONE )", answer, maxsplit=1)[0]
+    answer = answer.replace(chr(96), "").replace("**", "")
+    if answer.count("PM_RESULT") != 1 or "Stop hook reported a problem" in answer:
+        return None
+    start = re.search(r"(?m)^[ \t]*(?:[●•][ \t]*)?PM_RESULT\s+", answer)
+    if not start:
+        return None
+    # Claude's UI inserts a newline and indentation on long lines. Unwrap only
+    # the response paragraph, stopping at terminal chrome and later prompts.
+    body = re.split(r"\n(?:[ \t]*\n|[ \t]*[●•✻❯›⎿⏸])", answer[start.end():], maxsplit=1)[0]
+    def literal(value):
+        return r"(?:\n[ \t]*)?".join(map(re.escape, value))
+    match = re.fullmatch(literal(call_id) + r"\s+" + literal(revision) +
+                         r"\s+(APPROVE|CHANGES|HOLD)[ \t\n]+(\S.*)", body.strip(), re.S)
+    if not match:
+        return None
+    reply = scrub_potential_secrets(" ".join(match[2].split()))[:1200]
+    return match[1], reply
+
+
 class ProjectScheduler:
     def __init__(self, pulse):
         self.pulse = pulse
@@ -180,6 +202,9 @@ class ProjectScheduler:
                 or info.get("agent_status") not in ("idle", "done")):
             return "WAIT", ""
         terminal_id = info.get("terminal_id") or ""
+        session = info.get("agent_session") or {}
+        if session.get("value"):
+            terminal_id = digest(agent + "|" + session["value"])
         if state != "QUEUED" and (pane != call["pane"] or label != (call["tab_label"] or call["target"])
                                   or (call["terminal_id"] or "") != terminal_id):
             raise GateViolationError("Agent changed after delivery. Check the original request before retrying")
@@ -191,7 +216,7 @@ class ProjectScheduler:
                     return "WAIT", ""
                 if stage == "DRIFT" and self.db.execute(
                         "SELECT 1 FROM pm_calls WHERE task_id=? AND generation=? AND stage='CLAUDE' "
-                        "AND (pane=? OR tab_label=? OR (?!='' AND terminal_id=?))",
+                        "AND (pane=? OR tab_label=? OR (? !='' AND terminal_id=?))",
                         (task["task_id"], task["generation"], pane, label, terminal_id, terminal_id)).fetchone():
                     raise GateViolationError("Drift review needs a different reviewer tab")
                 reserved = self.db.execute(
@@ -222,19 +247,17 @@ class ProjectScheduler:
             return "WAIT", ""
         # No redelivery after send, even if the prior process died before recording the receipt.
         snap = self.bridge.read_output(pane, lines=1200, source="recent-unwrapped", for_review=True)
-        if snap.get("ok") is False:
+        if (snap.get("ok") is False or snap.get("pane_id", pane) != pane
+                or snap.get("agent", agent) != agent or snap.get("agent_status", "idle") not in ("idle", "done")):
             return "WAIT", ""
         raw = snap.get("output", "")
         answer = self.bridge.extract_clean_agent_reply_after_call_id(raw, cid, call["prompt"], for_review=True)
-        # Only the answer to this request counts. A subsequent terminal prompt ends the response.
-        answer = re.split(r"(?m)^\s*(?:[›❯>] |\[RED PHONE )", answer, maxsplit=1)[0]
-        answer = answer.replace(chr(96), "").replace("**", "")
-        matches = re.findall(r"(?m)^\s*(?:[●•]\s*)?PM_RESULT\s+" + re.escape(cid) + r"\s+"
-                             + re.escape(revision) + r"\s+(APPROVE|CHANGES|HOLD)[ \t]+([^\n]+)$", answer)
-        if len(matches) != 1 or not matches[0][1].strip():
+        parsed = parse_review(answer, cid, revision)
+        if not parsed:
             return "WAIT", ""
-        verdict, reply = matches[0]
-        reply = scrub_potential_secrets(reply.strip())[:1200]
+        verdict, reply = parsed
+        if not self._enabled(abort, target) or agent_pen.route(self.pulse.get_controls(), skill) != (label, agent):
+            return "WAIT", ""
         with self.spine._immediate_tx():
             self._current(task)
             updated = self.db.execute("UPDATE pm_calls SET state=?,reply=?,updated=? WHERE call_id=? "
@@ -272,7 +295,7 @@ class ProjectScheduler:
         if task["state"] == "VERIFYING":
             if order.get("status") != "SUBMITTED" or head != order["commit_sha"]:
                 raise GateViolationError("Submission needs reconciliation with main")
-            stages = self.spine.review_stages(order["attempt_id"])
+            stages = agent_pen.REVIEW_STAGES
         else:
             if not order:
                 with self.spine.graph._lock:
@@ -294,7 +317,7 @@ class ProjectScheduler:
             result, notes = self._advance_call(task, order, stage, repo, head, abort)
             if result == "APPROVE":
                 continue
-            if result == "CHANGES" and stage in ("CODEX", "CLAUDE", "DRIFT"):
+            if result == "CHANGES" and stage in agent_pen.REVIEW_STAGES:
                 self.spine.review_work_order(order["work_order_id"], decision="REQUEST_CHANGES",
                                              notes=f"{stage} requested changes. {notes}")
                 return "CHANGES_REQUESTED"
@@ -307,7 +330,7 @@ class ProjectScheduler:
             self.spine.assign_work_order(task_id=tid)
             return "DECISION_APPLIED"
         reviewed = self.spine.review_work_order(order["work_order_id"], decision="APPROVE",
-                                                notes="Codex and Claude reviewed the submitted revision")
+                                                notes="Verification, code review and scope checks passed on the submitted revision")
         return "VERIFIED" if reviewed["approved"] else "CHANGES_REQUESTED"
 
     def tick(self, abort=None):

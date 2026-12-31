@@ -226,7 +226,6 @@ class AutonomousPulseEngine:
         self.gate = StorageBoundaryGate(cfg)
         self._ctrl_lock = threading.RLock()
         self.scheduler = ProjectScheduler(self)
-        self.scheduler.spine.drift_review_required = lambda: "drift_review" in agent_pen.assignments(self.get_controls())
 
         self.intake_root = os.path.join(cfg.data_dir, "intake")
         self.inbox_dir = os.path.join(self.intake_root, "inbox")
@@ -1065,7 +1064,7 @@ class AutonomousPulseEngine:
                     "loop_id": str(r["loop_id"]),
                     "title": str(r["title"]),
                     "kind": str(r["kind"]),
-                    "target_agent": str(r["target_agent"]),
+                    "target_agent": "skill:communication" if r["kind"] == "MAIL_SYNC" else str(r["target_agent"]),
                     "directive": str(r["directive"]),
                     "interval_sec": int(r["interval_sec"]),
                     "enabled": bool(r["enabled"]),

@@ -72,10 +72,6 @@ def cards(ctrl, tabs, roster, hooks):
             card["hooks"] = hooks
             # Type-level information reported by the local Claude session.
             card["capabilities"] = [{"name": "code-review", "source": "agent_reported"}]
-        elif kind == "agy":
-            card["capabilities"] = [{"name": s, "source": "operator"} for s in ("code_planning", "implementation")]
-        elif kind == "codex":
-            card["capabilities"] = [{"name": s, "source": "operator"} for s in
-                                    ("communication", "scheduling", "decision", "verification")]
+        card["capabilities"].extend({"name": s, "source": "operator"} for s in assigned)
         result.append(card)
     return result

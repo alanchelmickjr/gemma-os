@@ -2702,7 +2702,7 @@
       const card = penCards.find(c => c.pane_id === ht.pane_id);
       const skills = (card?.routable_skills || []).map(key =>
         `<span class="badge cyan">${escHtml(skillTitle(key))}</span>`).join("");
-      const caps = (card?.capabilities || []).map(c => skillTitle(c.name)).join(", ");
+      const caps = (card?.capabilities || []).filter(c => c.source === "agent_reported").map(c => skillTitle(c.name)).join(", ");
       const hooks = (card?.hooks || []).map(h =>
         `<span class="${h.source_status === 'reviewed' ? '' : 'pen-warning'}">${escHtml(h.name)} · ${escHtml(h.source_status)}</span>`).join(" &nbsp; ");
       const stLow = String(ht.status || "unknown").toLowerCase();
@@ -2728,7 +2728,7 @@
             </span>
           </div>
           <div class="pen-skills">${skills || '<span class="pen-note">No active assignment</span>'}</div>
-          ${caps ? `<div class="pen-note">Type capabilities · ${escHtml(caps)}</div>` : ""}
+          ${caps ? `<div class="pen-note">Agent-reported · ${escHtml(caps)}</div>` : ""}
           ${hooks ? `<div class="pen-note">Hook sources · ${hooks}</div>` : ""}
         </div>
       `;

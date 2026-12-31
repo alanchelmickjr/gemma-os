@@ -240,7 +240,6 @@ class ProjectJobSpine:
     ) -> None:
         self.cfg = cfg
         self.steward = EvidenceSteward(graph)
-        self.drift_review_required = lambda: False
         self.graph = graph
         self.auto_scan_dirs = (
             list(auto_scan_dirs)
@@ -1448,9 +1447,7 @@ class ProjectJobSpine:
             }
             if isinstance(extra_context, dict):
                 ctx_snap.update(extra_context)
-            # Snapshot review requirements after merging untrusted context. A later
-            # change of assignment cannot silently remove a check from an attempt.
-            ctx_snap["drift_review"] = self.drift_review_required()
+            ctx_snap["review_stages"] = agent_pen.REVIEW_STAGES
             ctx_json = json.dumps(ctx_snap, sort_keys=True)
 
             self.graph._conn.execute(
@@ -1786,17 +1783,6 @@ class ProjectJobSpine:
         )
         return {"ok": True, "work_order": updated_wo, "task": task_dict}
 
-    def review_stages(self, attempt_id):
-        with self.graph._lock:
-            row = self.graph._conn.execute("SELECT context_snapshot_json FROM task_attempts WHERE attempt_id=?",
-                                           (attempt_id,)).fetchone()
-        if not row:
-            raise GateViolationError("Missing review attempt")
-        stages = ["CODEX", "CLAUDE"]
-        if json.loads(row[0] or "{}").get("drift_review"):
-            stages.append("DRIFT")
-        return stages
-
     def review_work_order(
         self,
         work_order_or_task_id: str,
@@ -1806,7 +1792,7 @@ class ProjectJobSpine:
         reviewer: str = "GEMMA-PRIME",
         run_acceptance_check: bool = False,
     ) -> Dict[str, Any]:
-        """Accept only the submitted tree, two matching verdicts and a fresh passing test."""
+        """Accept only the submitted tree, all matching verdicts and a fresh passing test."""
         verdict = (decision or "").strip().upper()
         if verdict not in ("APPROVE", "REQUEST_CHANGES"):
             raise ValueError("decision must be APPROVE or REQUEST_CHANGES")
@@ -1832,7 +1818,7 @@ class ProjectJobSpine:
                     "AND revision=? AND generation=? AND state='APPROVE'",
                     (wo["task_id"], wo["work_order_id"], reviewed_attempt_id, wo["commit_sha"],
                      t_cur["generation"])).fetchall()
-                required = self.review_stages(reviewed_attempt_id)
+                required = agent_pen.REVIEW_STAGES
                 identities = set()
                 for stage in required:
                     expected = agent_pen.REQUIRED_AGENT[agent_pen.PM_SKILLS[stage]]

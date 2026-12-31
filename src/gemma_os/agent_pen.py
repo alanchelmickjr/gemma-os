@@ -12,6 +12,9 @@ REQUIRED_AGENT = {"implementation": "agy", "code_planning": "agy", "decision": "
 BUILTINS = ("code_planning", "implementation", "decision", "verification",
             "code_review", "communication", "scheduling", "drift_review")
 AGENTS = ("agy", "codex", "claude")
+REVIEW_STAGES = ("CODEX", "CLAUDE", "DRIFT")
+DEFAULT_LABELS = {"code_review": "claude_code_reviewer", "communication": "communication_scheduling",
+                  "scheduling": "communication_scheduling"}
 
 
 def normalize_label(value):
@@ -27,9 +30,9 @@ def skill_name(value):
 
 def assignments(ctrl):
     if "skill_routes" not in ctrl:
-        # Preserve existing installations until an operator changes their assignments.
-        return {s: {"label": REQUIRED_AGENT.get(s, "codex"), "agent": REQUIRED_AGENT.get(s, "codex")}
-                for s in BUILTINS if s != "drift_review"}
+        # A missing or private specialist must never fall back to the general tab.
+        return {s: {"label": DEFAULT_LABELS.get(s, REQUIRED_AGENT.get(s)), "agent": REQUIRED_AGENT.get(s, "codex")}
+                for s in BUILTINS}
     raw = ctrl["skill_routes"]
     return dict(raw) if isinstance(raw, dict) else {}
 
