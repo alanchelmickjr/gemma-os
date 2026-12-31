@@ -427,7 +427,8 @@ class GemmaBubblewrapSandbox:
 
         if acceptance:
             # These paths are private writable SSD binds, unlike the read-only storage root.
-            argv.extend(["--setenv", "GEMMA_OS_TMP_DIR", sb_tmp_real,
+            argv.extend(["--setenv", "GEMMA_OS_STORAGE_ROOT", storage_real,
+                         "--setenv", "GEMMA_OS_TMP_DIR", sb_tmp_real,
                          "--setenv", "TMPDIR", sb_tmp_real,
                          "--setenv", "GEMMA_OS_DATA_DIR", os.path.join(sb_tmp_real, "data"),
                          "--setenv", "GEMMA_OS_LOG_DIR", os.path.join(sb_tmp_real, "logs"),
@@ -913,7 +914,7 @@ class HerdrOrchestrationBridge:
     _call_seq = 0
 
     @staticmethod
-    def extract_clean_agent_reply_after_call_id(raw_pane_text: str, call_id: str, clean_msg: str) -> str:
+    def extract_clean_agent_reply_after_call_id(raw_pane_text: str, call_id: str, clean_msg: str, *, for_review=False) -> str:
         """Extracts only the newly rendered agent response after `[RED PHONE <call_id> FROM ...]`."""
         if not raw_pane_text or not call_id:
             return ""
@@ -994,7 +995,8 @@ class HerdrOrchestrationBridge:
                 continue
             saw_divider_after_reply = False
             cleaned_lines.append(s)
-        return "\n".join(cleaned_lines).strip()[:2800]
+        cleaned = "\n".join(cleaned_lines).strip()
+        return cleaned if for_review else cleaned[:2800]
 
     def __init__(self, cfg: GemmaOSConfig, host_home_dir: Optional[str] = None) -> None:
         self.cfg = cfg
@@ -1705,10 +1707,10 @@ class HerdrOrchestrationBridge:
             )
         return {"ok": True, "panes": out_panes}
 
-    def read_output(self, target: str, *, lines: int = 80, source: str = "recent-unwrapped") -> Dict[str, Any]:
+    def read_output(self, target: str, *, lines: int = 80, source: str = "recent-unwrapped", for_review=False) -> Dict[str, Any]:
         """Reads recent unwrapped terminal output from an agent or pane in Herdr (auto-falls back to visible while working)."""
         pane_id, ag_info = self.resolve_target(target)
-        n_lines = max(10, min(300, int(lines)))
+        n_lines = max(10, min(1200 if for_review else 300, int(lines)))
         src = source if source in ("visible", "recent", "recent-unwrapped", "detection") else "recent-unwrapped"
         if ag_info is not None:
             rc, out, err = self._run_herdr(
@@ -1747,7 +1749,8 @@ class HerdrOrchestrationBridge:
             "pane_id": pane_id,
             "agent": ag_info.get("agent") if ag_info else None,
             "agent_status": ag_info.get("agent_status") if ag_info else None,
-            "output": _truncate_and_scrub(text_out, self.cfg.sandbox_max_output_chars),
+            "output": (scrub_potential_secrets(text_out[-96000:]) if for_review else
+                       _truncate_and_scrub(text_out, self.cfg.sandbox_max_output_chars)),
             "error": _truncate_and_scrub(err, 800) if rc != 0 else "",
         }
 

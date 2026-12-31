@@ -220,12 +220,13 @@ class SteampunkDashboardAndTelemetryTest(unittest.TestCase):
         from gemma_os.mcp_server import GemmaOSMcpServer
         from gemma_os.socket_bridge import BridgeClient, GemmaOSService, UnixSocketDaemon
 
-        # 1. Verify MCP gemma_store_memory inputSchema includes priority enum
+        # 1. Verify MCP requires a source and cannot set memory priority
         mcp = GemmaOSMcpServer(self.cfg)
         tools_resp = mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         assert tools_resp is not None
         store_tool = [t for t in tools_resp["result"]["tools"] if t["name"] == "gemma_store_memory"][0]
-        self.assertIn("priority", store_tool["inputSchema"]["properties"])
+        self.assertIn("source_ref", store_tool["inputSchema"]["required"])
+        self.assertNotIn("priority", store_tool["inputSchema"]["properties"])
 
         # 2. Verify UnixSocketDaemon serves graph_telemetry non-blockingly while consult_architect is active
         svc = GemmaOSService(self.cfg)

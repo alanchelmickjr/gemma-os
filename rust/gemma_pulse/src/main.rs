@@ -18,6 +18,8 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -327,6 +329,21 @@ pub enum RpcOutcome {
     TransportErr(String),
 }
 
+// Linux sun_path is limited to 108 bytes. Mirror the Python bridge's dir-fd indirection.
+fn connect_socket(path: &Path) -> std::io::Result<UnixStream> {
+    if path.as_os_str().as_bytes().len() < 108 {
+        return UnixStream::connect(path);
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let dir = fs::File::open(parent)?;
+            let short = Path::new("/proc/self/fd").join(dir.as_raw_fd().to_string()).join(name);
+            UnixStream::connect(short)
+        }
+        _ => UnixStream::connect(path),
+    }
+}
+
 /// Executes a single JSON-RPC call over `gos.sock` while monitoring P0 preemption every 20 ms.
 /// If P0 fires or the operator disarms `gemma_pulse`, shuts down the socket in <25 ms!
 pub fn call_socket_preemptible<F>(
@@ -343,7 +360,7 @@ where
         return RpcOutcome::Preempted(reason);
     }
 
-    let mut stream = match UnixStream::connect(socket_path) {
+    let mut stream = match connect_socket(socket_path) {
         Ok(s) => s,
         Err(e) => return RpcOutcome::TransportErr(format!("connect {}: {}", socket_path.display(), e)),
     };
@@ -753,6 +770,19 @@ mod tests {
         assert_eq!(extract_json_str(&st_raw, "phase").as_deref(), Some("DISARMED"));
         assert_eq!(counters.inbox_ingested, 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_deep_ssd_socket_path() {
+        let root = temp_ssd_dir("long");
+        let parent = root.join("x".repeat(110));
+        fs::create_dir(&parent).unwrap();
+        let dir = fs::File::open(&parent).unwrap();
+        let short = format!("/proc/self/fd/{}/s.sock", dir.as_raw_fd());
+        let listener = UnixListener::bind(short).unwrap();
+        let _client = connect_socket(&parent.join("s.sock")).unwrap();
+        listener.accept().unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
