@@ -941,6 +941,13 @@
     display: flex;
   }
 
+  #agentPen { font-size: 11px; margin: 0 0 5px; flex-shrink: 0; }
+  #agentPen summary { cursor: pointer; color: var(--plasma-cyan); padding: 4px 0; }
+  #agentPen .brass-field { flex: 1 1 120px; }
+  .pen-skills { display:flex; gap:4px; flex-wrap:wrap; margin-top:4px; }
+  .pen-skills .badge { white-space:normal; overflow-wrap:anywhere; }
+  .pen-note { font-size:10px; color:var(--muted); overflow-wrap:anywhere; margin-top:3px; }
+  .pen-warning { color:var(--nixie-amber); }
   .mini-stats-strip {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
@@ -1657,7 +1664,7 @@
     </div>
 
     <div class="bridge-controls">
-      <button class="brass-btn ghost" id="btnPulseArm" onclick="triggerPulseAction('toggle_arm')" title="Master Operator Arm/Disarm Switch for Rust gemma-pulse 24/7 Autonomous Loops (Boots DISARMED)">&#9889; PULSE: DISARMED</button>
+      <button class="brass-btn ghost" id="btnPulseArm" onclick="triggerPulseAction('toggle_arm')" title="Full Pulse includes mail and recurring jobs. Click again to disarm.">&#9889; PULSE: DISARMED</button>
       <button class="brass-btn ghost active" id="btnSandbox" onclick="toggleSandboxTools()" title="Enable or disable Gemma's Bubblewrap (bwrap) Sandbox + LAN &amp; Internet Tools">BWRAP: ON</button>
       <button class="brass-btn ghost" id="btnThinking" onclick="toggleThinking()">THINK: OFF</button>
       <button class="brass-btn ghost" onclick="triggerOrchestrator('consolidate')">CONSOLIDATE</button>
@@ -1849,9 +1856,10 @@
         <div class="tab-pane" id="panePulse">
           <div class="probe-bar" style="flex-wrap:wrap;">
             <button class="brass-btn ghost" id="btnDeckPulseArm" onclick="triggerPulseAction('toggle_arm')">&#9889; PULSE: DISARMED</button>
-            <button class="brass-btn ghost active" id="btnPulseAgy" onclick="triggerPulseAction('toggle_agy')" title="Permit or block Gemma/Pulse access to Herdr 'agy' tab">AGY: ON</button>
-            <button class="brass-btn ghost active" id="btnPulseCodex" onclick="triggerPulseAction('toggle_codex')" title="Permit or block Gemma/Pulse access to Herdr 'codex' tab (code review &amp; hourly Gmail/Drive loops)">CODEX: ON</button>
-            <button class="brass-btn ghost active" id="btnPulseClaude" onclick="triggerPulseAction('toggle_claude')" title="Permit or block Gemma/Pulse access to Herdr 'claude' tab">CLAUDE: ON</button>
+            <button class="brass-btn ghost" id="btnPulseCoding" type="button" onclick="triggerPulseAction('arm_coding')" title="Schedule coding work only. Skip mail, intake and recurring jobs.">CODING ONLY</button>
+            <button class="brass-btn ghost active" id="btnPulseAgy" onclick="triggerPulseAction('toggle_agy')" title="Permit or block Gemma/Pulse access to all AGY agents">AGY: ON</button>
+            <button class="brass-btn ghost active" id="btnPulseCodex" onclick="triggerPulseAction('toggle_codex')" title="Permit or block Gemma/Pulse access to all Codex agents">CODEX: ON</button>
+            <button class="brass-btn ghost active" id="btnPulseClaude" onclick="triggerPulseAction('toggle_claude')" title="Permit or block Gemma/Pulse access to all Claude agents">CLAUDE: ON</button>
           </div>
           <div class="mini-stats-strip">
             <div class="mini-stat"><div class="v cyan" id="pulseStatPhase">DISARMED</div><div class="l">Rust Core</div></div>
@@ -1864,6 +1872,17 @@
             <input class="brass-field" id="inPulseResumeText" placeholder="Drop resume/email snippet or put PDF/DOCX in data/intake/inbox/..." onkeydown="if(event.key==='Enter'){submitPulseIntake();}" />
             <button class="brass-btn" onclick="submitPulseIntake()">+ QUEUE</button>
           </div>
+          <details id="agentPen">
+            <summary>AGENT PEN &nbsp; <span id="penCount"></span> &nbsp; · &nbsp; Assign skills</summary>
+            <div class="probe-bar" style="flex-wrap:wrap;">
+              <select class="brass-field" id="penSkill" aria-label="Skill" onchange="renderPenTargets()"></select>
+              <input class="brass-field" id="penNew" aria-label="New skill name" placeholder="New skill name" maxlength="40" hidden />
+              <select class="brass-field" id="penTarget" aria-label="Permitted agent"></select>
+              <button class="brass-btn" type="button" onclick="savePenSkill(false)">ASSIGN</button>
+              <button class="brass-btn ghost" type="button" onclick="savePenSkill(true)">REMOVE</button>
+            </div>
+            <div class="pen-note">Enable a tab below to assign it. Removing a skill leaves the tab open.</div>
+          </details>
           <div class="scroll-pane" id="pulseBoardList">
             <div style="color:var(--muted);padding:6px;">Rust <code>gemma-pulse</code> boots <strong>DISARMED</strong> so you control when autonomous loops run. Drop PDFs/DOCX/emails into <code>data/intake/inbox/</code> or toggle <strong>ARM</strong> above.</div>
           </div>
@@ -1902,7 +1921,7 @@
               <input class="brass-field" id="pmQuestion" placeholder="Decision for Codex before coding (optional)">
               <input class="brass-field" id="pmParent" placeholder="Parent epic ID">
               <input class="brass-field" id="pmDeps" placeholder="Prerequisite IDs separated by commas">
-              <small>Saving confirms these requirements. Coding tasks and epics need a project, description and check. Pulse must be armed for automatic dispatch.</small>
+              <small>Saving confirms these requirements. Coding tasks and epics need a project, description and check. Choose Coding Only in Pulse to skip mail and recurring jobs.</small>
               <button class="brass-btn" onclick="createSpineTask()" id="pmSave">Save task</button>
               <button class="fold-btn" onclick="editBrief()">Clear</button>
             </div>
@@ -2573,22 +2592,78 @@
     if (tab === "pipe") renderSelectedPipelineTurn();
   }
 
+  let penSkills = [], penCards = [], penSig = "";
+  const skillTitle = key => String(key || "").replace(/_/g, " ");
+
+  function renderPenTargets() {
+    const skill = document.getElementById("penSkill").value;
+    const role = penSkills.find(r => r.skill === skill);
+    document.getElementById("penNew").hidden = Boolean(skill);
+    const select = document.getElementById("penTarget");
+    const eligible = penCards.filter(c => c.enabled && c.permitted &&
+      (!role?.required_agent || role.required_agent === c.type));
+    select.replaceChildren(new Option(eligible.length ? "Select tab" : "No eligible agent", ""));
+    for (const c of eligible) {
+      const opt = new Option(c.label + " · " + c.type, c.label);
+      opt.selected = role?.label === c.label.toLowerCase();
+      select.add(opt);
+    }
+  }
+
+  function updateAgentPen(pulse) {
+    if (!Array.isArray(pulse.agent_pen) || !Array.isArray(pulse.agent_cards)) return;
+    penSkills = pulse.agent_pen;
+    penCards = pulse.agent_cards;
+    document.getElementById("penCount").textContent =
+      penCards.length + " agents · " + penSkills.filter(r => r.pane_id).length + " skills";
+    const sig = JSON.stringify([penSkills.map(s => [s.skill,s.label]),
+      penCards.map(c => [c.pane_id,c.label,c.type,c.permitted,c.enabled])]);
+    if (sig === penSig) return;
+    penSig = sig;
+    const select = document.getElementById("penSkill");
+    const old = select.value, hadOptions = select.options.length > 0;
+    select.replaceChildren(...penSkills.map(r =>
+      new Option(skillTitle(r.skill) + " · " + (r.label || "unassigned"), r.skill)));
+    select.add(new Option("+ New skill", ""));
+    if (hadOptions && (!old || penSkills.some(r => r.skill === old))) select.value = old;
+    renderPenTargets();
+  }
+
+  async function savePenSkill(remove) {
+    const selected = document.getElementById("penSkill").value;
+    const name = document.getElementById("penNew");
+    const skill = selected || name.value.trim();
+    const tab_label = remove ? "" : document.getElementById("penTarget").value;
+    if (!skill || (remove && !selected)) return alert("Choose a skill.");
+    if (!remove && !tab_label) return alert("Choose a permitted tab.");
+    if (await triggerPulseAction("assign_skill", {skill, tab_label})) name.value = "";
+  }
+
   function renderPulseControlsAndBoard(pulse) {
     if (!pulse) return;
     const ctrl = pulse.controls || {};
     const rd = pulse.rust_daemon || {};
     const cnt = pulse.counts || {};
+    updateAgentPen(pulse);
+    const coding = Boolean(ctrl.coding_only);
     const armed = Boolean(ctrl.armed);
+    const running = coding || armed;
+    const codingButton = document.getElementById("btnPulseCoding");
+    codingButton.textContent = coding ? "STOP CODING" : "CODING ONLY";
+    codingButton.className = coding ? "brass-btn voice-on" : "brass-btn ghost";
+    codingButton.onclick = () => triggerPulseAction(coding ? "disarm" : "arm_coding");
     const agyOn = ctrl.agy_enabled !== false;
     const codexOn = (ctrl.codex_enabled !== undefined) ? (ctrl.codex_enabled !== false) : (ctrl.app_o_matic_enabled !== false);
     const claudeOn = ctrl.claude_enabled !== false;
-    const phase = String(rd.phase || (armed ? "IDLE_WATCHING" : "DISARMED"));
+    const phase = String(rd.phase || (running ? "IDLE_WATCHING" : "DISARMED"));
 
     ["btnPulseArm", "btnDeckPulseArm"].forEach(id => {
       const el = document.getElementById(id);
       if (!el) return;
-      el.textContent = armed ? "\u26A1 PULSE: ARMED" : "\u26A1 PULSE: DISARMED";
-      el.className = armed ? "brass-btn voice-on" : "brass-btn ghost";
+      el.textContent = coding ? "⚡ PM ONLY" : (armed ? "⚡ PULSE: FULL" : "⚡ PULSE: DISARMED");
+      el.className = running ? "brass-btn voice-on" : "brass-btn ghost";
+      el.title = running ? "Disarm all automatic work" : "Arm all work including hourly mail and recurring jobs";
+      el.onclick = () => triggerPulseAction(running ? "disarm" : "arm");
     });
     const bAgy = document.getElementById("btnPulseAgy");
     if (bAgy) {
@@ -2618,9 +2693,19 @@
     const box = document.getElementById("pulseBoardList");
     if (!box || !Array.isArray(pulse.items)) return;
     let html = "";
-    const hTabs = Array.isArray(pulse.herdr_tabs) && pulse.herdr_tabs.length ? pulse.herdr_tabs : lastLiveHerdrTabs;
+    const hTabs = Array.isArray(pulse.herdr_tabs) ? pulse.herdr_tabs : lastLiveHerdrTabs;
+    if (rd.last_event && running) html += `<div class="pen-note">${escHtml(rd.last_event)}</div>`;
+    for (const role of penSkills.filter(r => r.reason)) {
+      html += `<div class="pen-note pen-warning">${escHtml(skillTitle(role.skill))} · ${escHtml(role.reason)}</div>`;
+    }
     for (const ht of hTabs) {
-      const stLow = String(ht.status || "idle").toLowerCase();
+      const card = penCards.find(c => c.pane_id === ht.pane_id);
+      const skills = (card?.routable_skills || []).map(key =>
+        `<span class="badge cyan">${escHtml(skillTitle(key))}</span>`).join("");
+      const caps = (card?.capabilities || []).map(c => skillTitle(c.name)).join(", ");
+      const hooks = (card?.hooks || []).map(h =>
+        `<span class="${h.source_status === 'reviewed' ? '' : 'pen-warning'}">${escHtml(h.name)} · ${escHtml(h.source_status)}</span>`).join(" &nbsp; ");
+      const stLow = String(ht.status || "unknown").toLowerCase();
       const isPerm = Boolean(ht.gemma_permitted);
       const isBlk = stLow === "blocked";
       const isWrk = stLow === "working";
@@ -2642,6 +2727,9 @@
               <button class="fold-btn" type="button" data-toggle-tab="${escHtml(String(ht.label || '').toLowerCase())}" title="Toggle whether Gemma-Prime &amp; Pulse may access this tab">${isPerm ? "GEMMA: ON" : "\uD83D\uDD12 PRIVATE"}</button>
             </span>
           </div>
+          <div class="pen-skills">${skills || '<span class="pen-note">No active assignment</span>'}</div>
+          ${caps ? `<div class="pen-note">Type capabilities · ${escHtml(caps)}</div>` : ""}
+          ${hooks ? `<div class="pen-note">Hook sources · ${hooks}</div>` : ""}
         </div>
       `;
     }
@@ -2651,7 +2739,7 @@
       const ivMin = Math.max(1, Math.round(Number(lp.interval_sec || 3600) / 60));
       const ivLabel = ivMin >= 60 && (ivMin % 60 === 0) ? `every ${ivMin / 60}h` : `every ${ivMin}m`;
       const dueStr = (!armed)
-        ? "awaiting ARM"
+        ? (coding ? "off in coding mode" : "awaiting ARM")
         : (en ? (lp.due_in_sec > 0 ? `due in ${Math.ceil(lp.due_in_sec / 60)}m` : "due next tick") : "paused");
       html += `
         <div class="mem-item ${en ? 'locked' : ''}">
@@ -2723,11 +2811,16 @@
       const data = await resp.json();
       if (data.ok && data.result && data.result.pulse) {
         renderPulseControlsAndBoard(data.result.pulse);
-      } else {
-        refreshPulseBoard();
+        refreshTelemetry();
+        return true;
       }
-      refreshTelemetry();
-    } catch (_e) {}
+      if (!data.ok) alert(data.error || "Pulse could not apply the change");
+      refreshPulseBoard();
+      return Boolean(data.ok);
+    } catch (e) {
+      alert("Pulse unavailable. " + e.message);
+      return false;
+    }
   }
 
   function triggerPulseLoop(action, loop_id) {
@@ -2849,7 +2942,7 @@
           actionBtns += st === "BLOCKED" ? cmd("RESUME", move("READY")) : cmd("HOLD", move("BLOCKED"));
       }
       const evidence = t.evidence ? t.evidence.origin : (t.assignee === "OPERATOR" ? "" : "Needs evidence");
-      const findings = (t.pm_calls || []).map(c => [c.stage, c.state, c.reply].filter(Boolean).join(" · "));
+      const findings = (t.pm_calls || []).map(c => [c.stage, c.tab_label, c.state, c.reply].filter(Boolean).join(" · "));
       const pmLine = [evidence, t.decision_question, ...findings].filter(Boolean).map(escHtml).join("<br>");
 
       let runLine = "";

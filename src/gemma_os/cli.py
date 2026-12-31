@@ -147,7 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
         "pulse_action",
         nargs="?",
         default="status",
-        choices=["status", "arm", "disarm", "poll-mail", "ingest"],
+        choices=["status", "arm", "coding", "disarm", "poll-mail", "ingest"],
     )
     p_pulse.add_argument("--triage", action="store_true", help="Immediately run Steward E4B + 26B triage on ingested items")
     p_pulse.add_argument("--no-evaluate", action="store_true", help="Skip immediate 26B evaluation when --triage is set")
@@ -462,6 +462,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             _print_json(client.call("pulse_status"))
         elif args.pulse_action == "arm":
             _print_json(client.call("pulse_set_controls", {"armed": True, "paused": False}))
+        elif args.pulse_action == "coding":
+            _print_json(client.call("pulse_set_controls", {"coding_only": True, "paused": False}))
         elif args.pulse_action == "disarm":
             _print_json(client.call("pulse_set_controls", {"armed": False}))
         elif args.pulse_action == "poll-mail":

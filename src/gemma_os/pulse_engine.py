@@ -22,6 +22,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import agent_pen
 from .config import GemmaOSConfig
 from .coordinator import CooperativeCoordinator, StreamAbortedByClientError, _extract_first_json_object
 from .gates import GateViolationError, StorageBoundaryGate
@@ -143,7 +144,8 @@ _EXECUTIVE_EVAL_SYSTEM_PROMPT = (
 
 _DEFAULT_PULSE_CONTROLS: Dict[str, Any] = {
     "schema_version": 2,
-    "armed": False,  # ALWAYS boots DISARMED until Alan flips ARM!
+    "armed": False,
+    "coding_only": False,
     "paused": False,
     "agy_enabled": True,
     "codex_enabled": True,
@@ -224,6 +226,7 @@ class AutonomousPulseEngine:
         self.gate = StorageBoundaryGate(cfg)
         self._ctrl_lock = threading.RLock()
         self.scheduler = ProjectScheduler(self)
+        self.scheduler.spine.drift_review_required = lambda: "drift_review" in agent_pen.assignments(self.get_controls())
 
         self.intake_root = os.path.join(cfg.data_dir, "intake")
         self.inbox_dir = os.path.join(self.intake_root, "inbox")
@@ -330,7 +333,16 @@ class AutonomousPulseEngine:
             if "app_o_matic_enabled" in updates and "codex_enabled" not in updates:
                 updates = dict(updates)
                 updates["codex_enabled"] = bool(updates["app_o_matic_enabled"])
-            for b_key in ("armed", "paused", "agy_enabled", "codex_enabled", "claude_enabled"):
+            for key in ("armed", "coding_only", "paused"):
+                if key in updates and type(updates[key]) is not bool:
+                    raise ValueError(f"{key} must be a boolean")
+            if updates.get("armed") and updates.get("coding_only"):
+                raise ValueError("Choose full Pulse or coding only")
+            if "armed" in updates:
+                ctrl["coding_only"] = False
+            if updates.get("coding_only"):
+                ctrl["armed"] = False
+            for b_key in ("armed", "coding_only", "paused", "agy_enabled", "codex_enabled", "claude_enabled"):
                 if b_key in updates and updates[b_key] is not None:
                     ctrl[b_key] = bool(updates[b_key])
             ctrl["app_o_matic_enabled"] = bool(ctrl.get("codex_enabled", True))
@@ -346,6 +358,18 @@ class AutonomousPulseEngine:
                 ctrl["poll_mail_requested_seq"] = int(ctrl.get("poll_mail_requested_seq", 0)) + 1
             if "allowed_tab_labels" in updates and isinstance(updates["allowed_tab_labels"], list):
                 ctrl["allowed_tab_labels"] = [str(x).strip().lower() for x in updates["allowed_tab_labels"] if str(x).strip()]
+            if "skill_assignment" in updates:
+                binding = updates["skill_assignment"]
+                if not isinstance(binding, dict) or not isinstance(binding.get("label"), str):
+                    raise ValueError("Choose a skill and a tab, or an empty tab to unassign")
+                label = binding["label"]
+                agents = []
+                if label.strip():
+                    live = self.coordinator.tool_harness.herdr_bridge.get_status()
+                    if not live.get("tab_discovery_ok"):
+                        raise GateViolationError("Refresh live Herdr tabs before assigning a skill")
+                    agents = live["agents"]
+                ctrl["skill_routes"] = agent_pen.reassign(ctrl, binding.get("skill"), label, agents)
             saved = self._write_controls_locked(ctrl)
         if "mail_poll_interval_sec" in updates and updates["mail_poll_interval_sec"] is not None:
             with self.graph._lock:
@@ -973,9 +997,9 @@ class AutonomousPulseEngine:
             pass
 
     def poll_mail_via_codex(self, *, force: bool = False) -> Dict[str, Any]:
-        """Polls unread resume & priority Gmail items strictly through the operator-approved `codex` tab."""
+        """Poll unread items through the operator-assigned communication agent."""
         ctrl = self.get_controls()
-        if (not force and not ctrl.get("armed")) or not ctrl.get("codex_enabled", True):
+        if not force and (not ctrl["armed"] or ctrl["paused"] or ctrl["coding_only"]):
             return {"ok": True, "polled": False, "reason": "disarmed_or_codex_disabled"}
         if self._is_unmocked_nonprod_herdr():
             return {"ok": True, "polled": False, "reason": "isolated_test_env"}
@@ -1007,7 +1031,7 @@ class AutonomousPulseEngine:
 
         rp_res = hb.call_red_phone(
             prompt,
-            target="codex",
+            target="skill:communication",
             caller_label="GEMMA-PULSE",
             wait_for_reply=False,
             on_delivered_cb=self.write_dispatch_cursor,
@@ -1083,8 +1107,10 @@ class AutonomousPulseEngine:
 
         iv_sec = max(60, min(86400 * 7, int(interval_sec)))
         tgt = (target_agent or "codex").strip().lower()
-        if tgt not in ("codex", "agy", "claude"):
-            raise ValueError(f"Invalid target_agent '{target_agent}'; expected 'codex', 'agy', or 'claude'.")
+        if tgt.startswith("skill:"):
+            agent_pen.route(self.get_controls(), tgt[6:])
+        elif tgt not in agent_pen.AGENTS:
+            raise ValueError("Choose an assigned skill or a supported agent")
         now_ts = time.time()
         next_ep = now_ts + float(iv_sec)
 
@@ -1316,7 +1342,7 @@ class AutonomousPulseEngine:
         if should_abort is not None and should_abort():
             return {"ok": True, "fired": False, "aborted": True}
         ctrl = self.get_controls()
-        if not force_mail and (not ctrl.get("armed") or ctrl.get("paused")):
+        if not force_mail and (not ctrl["armed"] or ctrl["coding_only"] or ctrl["paused"]):
             return {"ok": True, "fired": False, "reason": "disarmed_or_paused"}
         if force_mail:
             return self.fire_recurring_loop("LOOP-MAIL-HOURLY", force=True, should_abort=should_abort)
@@ -1367,13 +1393,13 @@ class AutonomousPulseEngine:
 
         # If operator explicitly APPROVED and codex is enabled, stage a Gmail Draft via codex!
         ctrl = self.get_controls()
-        if verdict == "APPROVED" and ctrl.get("codex_enabled", True) and self.coordinator.tool_harness.herdr_bridge.is_available():
+        if verdict == "APPROVED" and self.coordinator.tool_harness.herdr_bridge.is_available():
             try:
                 hb = self.coordinator.tool_harness.herdr_bridge
                 hb.call_red_phone(
                     f"[OPERATOR APPROVED GMAIL DRAFT {draft_id}] Create a Gmail DRAFT (do not send yet unless operator clicks send) "
                     f"to `{row['recipient']}` with subject `{row['subject']}` and body:\n{row['body']}",
-                    target="codex",
+                    target="skill:communication",
                     wait_for_reply=False,
                 )
             except GateViolationError:
@@ -1386,7 +1412,7 @@ class AutonomousPulseEngine:
 
     def get_status(self) -> Dict[str, Any]:
         ctrl = self.get_controls()
-        rust_state: Dict[str, Any] = {"phase": "DISARMED" if not ctrl.get("armed") else "STARTING", "pid": None}
+        rust_state: Dict[str, Any] = {"phase": "STARTING" if ctrl["armed"] or ctrl["coding_only"] else "DISARMED", "pid": None}
         if os.path.isfile(self.state_path):
             try:
                 with open(self.state_path, "r", encoding="utf-8") as sfh:

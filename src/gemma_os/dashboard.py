@@ -630,8 +630,14 @@ class DashboardStateController:
         if act == "disarm":
             self._append_dash_log("Operator DISARMED Rust gemma-pulse autonomous core")
             return self.client.call("pulse_set_controls", {"armed": False})
+        if act == "arm_coding":
+            self._append_dash_log("Operator selected coding only in Pulse")
+            return self.client.call("pulse_set_controls", {"coding_only": True, "paused": False})
+        if act == "assign_skill":
+            binding = {"skill": payload.get("skill"), "label": payload.get("tab_label")}
+            return self.client.call("pulse_set_controls", {"skill_assignment": binding})
         if act == "toggle_arm":
-            want = not bool(cur.get("armed", False))
+            want = not (cur.get("armed") or cur.get("coding_only"))
             self._append_dash_log(f"Operator toggled gemma-pulse -> {'ARMED' if want else 'DISARMED'}")
             return self.client.call("pulse_set_controls", {"armed": want, "paused": False})
         if act == "toggle_agy":

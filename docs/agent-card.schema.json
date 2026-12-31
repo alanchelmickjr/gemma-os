@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GemmaOS Pulse agent card",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "type", "label", "pane_id", "tab_id", "status", "permitted", "enabled", "assigned_skills", "routable_skills", "capabilities", "hooks"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "type": {"type": "string"},
+    "label": {"type": "string"},
+    "pane_id": {"type": "string"},
+    "tab_id": {"type": "string"},
+    "status": {"type": "string"},
+    "permitted": {"type": "boolean"},
+    "enabled": {"type": "boolean"},
+    "assigned_skills": {"$ref": "#/$defs/skills"},
+    "routable_skills": {"$ref": "#/$defs/skills"},
+    "capabilities": {
+      "type": "array",
+      "items": {"type": "object", "additionalProperties": false, "required": ["name", "source"],
+                "properties": {"name": {"type": "string"}, "source": {"enum": ["operator", "agent_reported"]}}}
+    },
+    "hooks": {
+      "type": "array",
+      "items": {"type": "object", "additionalProperties": false, "required": ["event", "name", "source_status"],
+                "properties": {"event": {"type": "string"}, "name": {"type": "string"},
+                "source_status": {"enum": ["unknown", "reviewed", "changed", "unavailable", "unregistered"]}}}
+    }
+  },
+  "$defs": {"skills": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"}}}
+}

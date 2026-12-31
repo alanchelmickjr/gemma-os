@@ -19,6 +19,7 @@ import time
 import uuid
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+from . import agent_pen
 from .config import GemmaOSConfig
 from .gates import GateViolationError, StorageBoundaryGate, SubagentWorkOrder, SubagentWorkOrderGate, WriteLease
 from .memory_graph import SalienceMemoryGraph
@@ -239,6 +240,7 @@ class ProjectJobSpine:
     ) -> None:
         self.cfg = cfg
         self.steward = EvidenceSteward(graph)
+        self.drift_review_required = lambda: False
         self.graph = graph
         self.auto_scan_dirs = (
             list(auto_scan_dirs)
@@ -247,8 +249,10 @@ class ProjectJobSpine:
         )
         with self.graph._lock:
             self.graph._conn.executescript(_SPINE_DDL)
-            if "claim_hash" not in {r["name"] for r in self.graph._conn.execute("PRAGMA table_info(pm_calls)")}:
-                self.graph._conn.execute("ALTER TABLE pm_calls ADD COLUMN claim_hash TEXT")
+            call_cols = {r["name"] for r in self.graph._conn.execute("PRAGMA table_info(pm_calls)")}
+            for column in ("claim_hash", "tab_label", "terminal_id"):
+                if column not in call_cols:
+                    self.graph._conn.execute(f"ALTER TABLE pm_calls ADD COLUMN {column} TEXT")
             jt_cols = {
                 str(r["name"])
                 for r in self.graph._conn.execute("PRAGMA table_info(job_tasks)").fetchall()
@@ -1084,7 +1088,7 @@ class ProjectJobSpine:
             (tid,),
         ).fetchall()
         task["pm_calls"] = [dict(r) for r in self.graph._conn.execute(
-            "SELECT call_id,stage,target,state,reply,revision,updated FROM pm_calls "
+            "SELECT call_id,stage,target,tab_label,state,reply,revision,updated FROM pm_calls "
             "WHERE task_id=? AND generation=? ORDER BY updated DESC", (tid, row["generation"]))]
         task["subtask_ids"] = [str(sr["task_id"]) for sr in sub_rows]
         return task
@@ -1165,7 +1169,7 @@ class ProjectJobSpine:
             "     The dashboard can issue a manual brief. Do not publish the key or lease token.",
             "  2. **Execute & Commit Atomically** inside `allowed_paths` on `git_branch_required` (commit liberally for each independent logic change; strictly use SSD `TMPDIR`).",
             "  3. Test on SSD and commit on local main. Never push. Submit the SHA, summary and claim lease_token.",
-            "  4. Gemma coordinates Codex review followed by Claude and independent acceptance. Reclaim to revise.",
+            "  4. Gemma coordinates Codex verification, Claude code review and independent acceptance. Reclaim to revise.",
             "",
         ]
         active_orders = [o for o in orders if o["status"] not in ("APPROVED", "CANCELLED")]
@@ -1444,6 +1448,9 @@ class ProjectJobSpine:
             }
             if isinstance(extra_context, dict):
                 ctx_snap.update(extra_context)
+            # Snapshot review requirements after merging untrusted context. A later
+            # change of assignment cannot silently remove a check from an attempt.
+            ctx_snap["drift_review"] = self.drift_review_required()
             ctx_json = json.dumps(ctx_snap, sort_keys=True)
 
             self.graph._conn.execute(
@@ -1779,6 +1786,17 @@ class ProjectJobSpine:
         )
         return {"ok": True, "work_order": updated_wo, "task": task_dict}
 
+    def review_stages(self, attempt_id):
+        with self.graph._lock:
+            row = self.graph._conn.execute("SELECT context_snapshot_json FROM task_attempts WHERE attempt_id=?",
+                                           (attempt_id,)).fetchone()
+        if not row:
+            raise GateViolationError("Missing review attempt")
+        stages = ["CODEX", "CLAUDE"]
+        if json.loads(row[0] or "{}").get("drift_review"):
+            stages.append("DRIFT")
+        return stages
+
     def review_work_order(
         self,
         work_order_or_task_id: str,
@@ -1810,12 +1828,20 @@ class ProjectJobSpine:
             if want_approve:
                 self._assert_done_gate_locked(t_cur, reviewed=True)
                 approvals = db.execute(
-                    "SELECT stage,target FROM pm_calls WHERE task_id=? AND work_order_id=? AND attempt_id=? "
+                    "SELECT stage,target,pane,terminal_id FROM pm_calls WHERE task_id=? AND work_order_id=? AND attempt_id=? "
                     "AND revision=? AND generation=? AND state='APPROVE'",
                     (wo["task_id"], wo["work_order_id"], reviewed_attempt_id, wo["commit_sha"],
                      t_cur["generation"])).fetchall()
-                if not {("CODEX", "codex"), ("CLAUDE", "claude")} <= set(map(tuple, approvals)):
-                    raise GateViolationError("Pending independent Codex and Claude reviews of this commit")
+                required = self.review_stages(reviewed_attempt_id)
+                identities = set()
+                for stage in required:
+                    expected = agent_pen.REQUIRED_AGENT[agent_pen.PM_SKILLS[stage]]
+                    matching = [a for a in approvals if a["stage"] == stage and a["target"] == expected]
+                    if len(matching) != 1 or not matching[0]["pane"]:
+                        raise GateViolationError(f"Pending independent {stage} review of this commit")
+                    identities.add(matching[0]["terminal_id"] or matching[0]["pane"])
+                if len(identities) != len(required):
+                    raise GateViolationError("Each review requires a distinct agent session")
         gate_ok = True
         gate_err = ""
         verif_rc = None
@@ -2031,7 +2057,7 @@ class ProjectJobSpine:
             dependencies = json.loads(row["depends_on_json"])
             parent = db.execute("SELECT task_id,title FROM job_tasks WHERE task_id=?",
                                 (row["parent_task_id"],)).fetchone()
-            calls = db.execute("SELECT stage,target,state,reply FROM pm_calls WHERE task_id=? AND generation=? "
+            calls = db.execute("SELECT stage,target,tab_label,state,reply FROM pm_calls WHERE task_id=? AND generation=? "
                                "ORDER BY updated DESC LIMIT 3", (row["task_id"], row["generation"])).fetchall()
             return {"task_id": row["task_id"], "project_id": row["project_id"],
                     "epic": dict(parent) if parent else None, "state": row["state"], "title": row["title"][:180],

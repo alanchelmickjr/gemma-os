@@ -20,6 +20,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, List, Optional
 
+from . import agent_cards, agent_pen
 from .config import GemmaOSConfig
 from .unix_paths import _short_unix_socket_addr
 from .coordinator import CooperativeCoordinator, SingleBusGpuArbiter, StreamAbortedByClientError
@@ -88,7 +89,15 @@ class GemmaOSService:
         if caller != "GEMMA-PULSE":
             return True
         ctrl = self.pulse.get_controls()
-        return ctrl["armed"] and not ctrl["paused"] and ctrl.get(target + "_enabled", False)
+        if not ctrl["armed"] or ctrl["paused"] or ctrl["coding_only"]:
+            return False
+        if target.startswith("skill:"):
+            try:
+                agent_pen.route(ctrl, target[6:])
+                return True
+            except (ValueError, PermissionError):
+                return False
+        return ctrl.get(target + "_enabled", False)
 
     def _restore_delivery(self, row, pane, cid):
         if row["caller"] == "GEMMA-PULSE":
@@ -105,13 +114,16 @@ class GemmaOSService:
     def _refresh_herdr_cache_once(self) -> None:
         hb_tel = self.coordinator.tool_harness.herdr_bridge
         try:
-            if hb_tel._allow_regular_file_socket_for_tests or not hb_tel.is_available():
+            if not hb_tel.is_available():
+                with self._lock:
+                    self._herdr_tabs_cache = []
+                    self._herdr_live_cache = []
                 return
             hst = hb_tel.get_status()
             busy_ag: List[str] = []
             live_tabs: List[Dict[str, Any]] = []
             for ag in (hst.get("agents") or []):
-                st_a = str(ag.get("agent_status") or "idle").lower()
+                st_a = str(ag.get("agent_status") or "unknown").lower()
                 raw_lbl = str(ag.get("tab_label") or ag.get("agent") or "agent").strip()
                 slug = re.sub(r"[^a-z0-9_-]+", "_", raw_lbl.lower()).strip("_-")
                 is_perm = bool(ag.get("permitted_for_gemma"))
@@ -132,18 +144,31 @@ class GemmaOSService:
             with self._lock:
                 self._herdr_live_cache = busy_ag
                 self._herdr_tabs_cache = live_tabs
-        except Exception:
-            pass
+        except (OSError, ValueError, RuntimeError):
+            with self._lock:
+                self._herdr_live_cache = []
+                self._herdr_tabs_cache = []
         finally:
             with self._lock:
                 self._herdr_refresh_inflight = False
+
+    def _pulse_status(self):
+        pst = self.pulse.get_status()
+        with self._lock:
+            tabs = list(self._herdr_tabs_cache)
+        pst["herdr_tabs"] = tabs
+        agents = [dict(tab_label=t["label"], agent=t["agent"], pane_id=t["pane_id"],
+                       agent_status=t["status"], permitted_for_gemma=t["gemma_permitted"]) for t in tabs]
+        pst["agent_pen"] = agent_pen.roster(pst["controls"], agents)
+        home = self.coordinator.tool_harness.herdr_bridge.host_home_dir
+        checks = agent_cards.inspect_claude_hooks(home) if any(t["agent"] == "claude" for t in tabs) else []
+        pst["agent_cards"] = agent_cards.cards(pst["controls"], tabs, pst["agent_pen"], checks)
+        return pst
 
     def _trigger_herdr_cache_refresh(self, *, sync: bool = False) -> None:
         if self._closed.is_set():
             return
         hb_tel = self.coordinator.tool_harness.herdr_bridge
-        if hb_tel._allow_regular_file_socket_for_tests:
-            return
         if sync:
             with self._lock:
                 self._herdr_live_cache_ts = time.monotonic()
@@ -274,7 +299,7 @@ class GemmaOSService:
                             except OSError:
                                 pass
 
-                        if str(target).strip().lower() == "codex":
+                        if str(target).strip().lower() == "skill:communication":
                             try:
                                 self.pulse.ingest_inbox_directory()
                             except Exception:
@@ -395,9 +420,9 @@ class GemmaOSService:
             return self.coordinator.audit_attention_fidelity(query=p.get("query"))
 
         if method == "pulse_status":
-            pst = self.pulse.get_status()
-            pst["herdr_tabs"] = list(self._herdr_tabs_cache)
-            return pst
+            if time.monotonic() - self._herdr_live_cache_ts > 2.0:
+                self._trigger_herdr_cache_refresh()
+            return self._pulse_status()
 
         if method == "operator_herdr_preview":
             hb_op = self.coordinator.tool_harness.herdr_bridge
@@ -406,10 +431,7 @@ class GemmaOSService:
         if method == "pulse_set_controls":
             ctrl_updated = self.pulse.update_controls(p)
             self._trigger_herdr_cache_refresh(sync=True)
-            pst = self.pulse.get_status()
-            with self._lock:
-                pst["herdr_tabs"] = list(self._herdr_tabs_cache)
-            return {"ok": True, "controls": ctrl_updated, "pulse": pst}
+            return {"ok": True, "controls": ctrl_updated, "pulse": self._pulse_status()}
 
         if method == "pulse_touch_operator":
             self.pulse.touch_operator_activity(hold_seconds=float(p.get("hold_seconds", 8.0)))

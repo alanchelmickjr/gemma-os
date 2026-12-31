@@ -18,8 +18,11 @@ class Terminal(HerdrOrchestrationBridge):
         self.status = "idle"
         self.code = 0
 
-    def resolve_target(self, target):
-        return target, dict(agent=target, tab_label=target, agent_status=self.status)
+    def get_status(self):
+        return dict(available=True, tab_discovery_ok=True, agents=[
+            dict(agent=name, pane_id=name, tab_label=name, permitted_for_gemma=True,
+                 agent_status=self.status) for name in ("agy", "codex", "claude")
+        ] + getattr(self, "extra_agents", []))
 
     def _run_herdr(self, command, **kwargs):
         self.wires.append(command)

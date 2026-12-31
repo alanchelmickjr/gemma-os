@@ -32,6 +32,7 @@ import urllib.request
 from html.parser import HTMLParser
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import agent_pen
 from .config import GemmaOSConfig
 from .hotline import DeliveryJournal
 from .unix_paths import _short_unix_socket_addr
@@ -1495,7 +1496,8 @@ class HerdrOrchestrationBridge:
         for ag in agents:
             t_lbl = tab_labels_by_id.get(str(ag.get("tab_id") or ""), str(ag.get("tab_label") or ""))
             ag["tab_label"] = t_lbl
-            ag["permitted_for_gemma"] = bool(tab_discovery_ok and self._is_tab_label_permitted(t_lbl, allowed_labels))
+            ag["permitted_for_gemma"] = bool(tab_discovery_ok and str(ag.get("tab_id")) in tab_labels_by_id
+                                             and self._is_tab_label_permitted(t_lbl, allowed_labels))
         for pn in panes:
             t_lbl = tab_labels_by_id.get(str(pn.get("tab_id") or ""), str(pn.get("tab_label") or ""))
             pn["tab_label"] = t_lbl
@@ -1574,6 +1576,12 @@ class HerdrOrchestrationBridge:
         allowed_labels = self._allowed_label_set(perms)
         wanted_low = wanted.lower()
 
+        if wanted_low.startswith("skill:"):
+            chosen = agent_pen.resolve(perms, wanted_low[6:], agents)
+            self._assert_pane_permitted(chosen["pane_id"], chosen,
+                                        tab_discovery_ok=tab_discovery_ok, perms=perms)
+            return chosen["pane_id"], chosen
+
         # 1. Dynamic exact tab_label match for ANY operator-permitted tab name (zero hardcoded names required!)
         exact_tab_matches = [
             ag
@@ -1581,6 +1589,8 @@ class HerdrOrchestrationBridge:
             if str(ag.get("tab_label") or "").strip().lower() == wanted_low
             and self._is_tab_label_permitted(wanted_low, allowed_labels)
         ]
+        if len(exact_tab_matches) > 1:
+            raise GateViolationError("Multiple agents share this label. Give each tab a unique label")
         if exact_tab_matches:
             chosen_exact = exact_tab_matches[0]
             self._assert_pane_permitted(
@@ -2408,7 +2418,8 @@ class GemmaToolHarness:
             if name == "red_phone":
                 msg = str(a.get("message") or a.get("prompt") or "").strip()
                 wait_flag = True if "wait_for_reply" not in a else bool(a.get("wait_for_reply"))
-                tgt = str(a.get("target") or "agy")
+                tgt = ("skill:" + agent_pen.skill_name(a["skill"]) if a.get("skill")
+                       else str(a.get("target") or "agy"))
                 dispatch_ep = time.time()
                 hook = self.async_completion_hook
                 ready = threading.Event()
@@ -2596,7 +2607,8 @@ class GemmaToolHarness:
                     )
                 return rd_res
             if name == "herdr_prompt":
-                tgt_hp = str(a.get("target") or "agy")
+                tgt_hp = ("skill:" + agent_pen.skill_name(a["skill"]) if a.get("skill")
+                          else str(a.get("target") or "agy"))
                 p_hp = str(a.get("prompt") or "")
                 hp_res = self.herdr_bridge.prompt_agent(
                     tgt_hp,

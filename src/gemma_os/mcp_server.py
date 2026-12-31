@@ -539,7 +539,7 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
                 "loop_id": {"type": "string", "description": "Loop identifier (e.g. LOOP-MAIL-HOURLY)."},
                 "title": {"type": "string", "description": "Human-readable loop title (for upsert)."},
                 "kind": {"type": "string", "enum": ["MAIL_SYNC", "AGENT_RED_PHONE", "GEMMA_SELF_TASK"]},
-                "target_agent": {"type": "string", "description": "Herdr AI tab target ('codex', 'agy', 'claude')."},
+                "target_agent": {"type": "string", "description": "Use an assigned skill such as skill:scheduling or skill:communication."},
                 "directive": {"type": "string", "description": "Prompt/directive executed on each cycle."},
                 "interval_sec": {"type": "integer", "description": "Recurrence interval in seconds (default: 3600 = 1 hour)."},
                 "enabled": {"type": "boolean"},
