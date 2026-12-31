@@ -164,8 +164,8 @@ class RustPulseAndHerdrTabIsolationTest(unittest.TestCase):
             hb.resolve_target("agy")
 
     def test_no_recursive_descent_herdr_env_and_host_side_herdr_heal_recovery(self) -> None:
-        # Short SSD path so fake_home + '/.config/herdr/herdr.sock' stays <= 92 bytes (<107 AF_UNIX limit)
-        fake_home = os.path.join(self.real_storage_root, f"gh_{os.getpid()}")
+        from gemma_os.unix_paths import _short_unix_socket_addr
+        fake_home = os.path.join(self.test_root, "mock-home")
         if os.path.exists(fake_home):
             shutil.rmtree(fake_home, ignore_errors=True)
         os.makedirs(os.path.join(fake_home, ".local", "bin"), exist_ok=True)
@@ -178,7 +178,8 @@ class RustPulseAndHerdrTabIsolationTest(unittest.TestCase):
         # Create a real dead stale UNIX domain socket (simulating crashed herdr server -> ECONNREFUSED)
         dead_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            dead_srv.bind(sock_p)
+            with _short_unix_socket_addr(sock_p) as addr:
+                dead_srv.bind(addr)
         finally:
             dead_srv.close()
         self.assertTrue(os.path.exists(sock_p))
@@ -193,7 +194,9 @@ if os.environ.get("HERDR_ENV"):
     sys.exit(1)
 if sys.argv[1:2] == ["server"]:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.bind({sock_p!r})
+    fd = os.open({cfg_dir!r}, os.O_RDONLY | os.O_DIRECTORY)
+    s.bind("/proc/self/fd/" + str(fd) + "/herdr.sock")
+    os.close(fd)
     s.listen(4)
     deadline = time.time() + 3.0
     s.settimeout(0.3)

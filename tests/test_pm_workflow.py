@@ -117,6 +117,8 @@ class ProjectWorkflowTest(SpineFixture):
         dep = self.new("Dependent", depends_on=[tid])
         with self.assertRaises((ValueError, GateViolationError)):
             self.spine.update_task(parent, parent_task_id=tid, operator=True)
+        with self.assertRaises(GateViolationError):
+            self.spine.update_task(tid, depends_on=[parent], operator=True)
         with self.assertRaises(ValueError):
             self.spine.update_task(tid, depends_on=[dep], operator=True)
         with self.assertRaises(GateViolationError):
@@ -156,8 +158,11 @@ class ProjectWorkflowTest(SpineFixture):
         self.assertEqual(brief["prior_findings"][0]["reply"], "fixture evidence")
         self.assertEqual(brief["epic"], parent)
         self.assertIn(brief["work_order"]["work_order_id"], Path(self.spine.agy_inbox_path).read_text())
-        claim = self.spine.claim_work_order(tid)
+        with self.assertRaises(GateViolationError):
+            self.svc.handle("work_order_claim", {"work_order_id": tid, "claimed_by": "AGY@HERDR"})
+        claim = self.svc.handle("work_order_claim", {"work_order_id": tid, "claim_key": brief["claim_key"]})
         self.assertNotIn("lease_token", self.task(tid)["work_order"])
+        self.assertNotIn(brief["claim_key"], json.dumps(self.task(tid)))
         with self.assertRaises(GateViolationError):
             self.spine.claim_work_order(tid)
         with self.assertRaises(GateViolationError):
@@ -178,6 +183,8 @@ class ProjectWorkflowTest(SpineFixture):
         self.tick("CODEX_SENT")
         self.terminal.respond()
         self.tick("CLAUDE_SENT")
+        self.assertFalse(self.terminal.packet()["prior_findings"])
+        self.assertNotIn("supervisor_notes", self.terminal.packet()["work_order"])
         self.terminal.respond()
         self.tick("VERIFIED")
         self.assertEqual(self.task(tid)["state"], "DONE")
@@ -189,6 +196,70 @@ class ProjectWorkflowTest(SpineFixture):
         self.assertFalse(self.db.execute("SELECT 1 FROM job_runs WHERE status='RUNNING'").fetchone())
         for status in ("CLAIMED", "SUBMITTED", "APPROVED"):
             self.assertIn(status, (Path(self.cfg.log_dir) / "work_orders.log").read_text())
+
+    def test_handoff_recovery_cancel_and_no_replay(self):
+        tid = self.new()
+        next_task = self.new("Next")
+        wo = self.spine.assign_work_order(task_id=tid)["work_order"]["work_order_id"]
+        reply = self.svc.handle("dashboard_reconcile", dict(action="manual_brief", task_id=tid, work_order_id=wo))
+        self.assertIn("Claim and implement", reply["prompt"])
+        self.tick("IDLE")
+        self.assertFalse(self.terminal.wires)
+        old = self.task(tid)["pm_calls"][0]
+        self.spine.reconcile_dispatch(tid, "retry_call", call_id=old["call_id"])
+        self.tick("BUILD_SENT")
+        self.assertNotEqual(old["call_id"], self.terminal.packet()["call_id"])
+        key = self.terminal.packet()["claim_key"]
+        claim = self.svc.handle("work_order_claim", dict(work_order_id=wo, claim_key=key))
+        self.spine.reconcile_dispatch(tid, "cancel_order", work_order_id=wo)
+        self.assertEqual(self.task(tid)["work_order"]["status"], "CANCELLED")
+        self.assertFalse(self.spine.list_work_orders()["work_orders"])
+        with self.assertRaises(GateViolationError):
+            self.submit(tid, claim, self.git("rev-parse", "HEAD"))
+        with self.assertRaises(GateViolationError):
+            self.svc.handle("work_order_claim", dict(work_order_id=wo, claim_key=key))
+        self.tick("QUEUED")
+        self.assertIsNotNone(self.task(next_task)["work_order"])
+
+    def test_decision_refresh_hold_and_pane_reservation(self):
+        tid = self.new(decision_question="Choose a path")
+        self.new("Second", decision_question="Another decision")
+        self.tick("DECIDE_SENT")
+        self.tick("IDLE")
+        self.assertEqual(len(self.terminal.wires), 1)
+        self.commit("src/other.py")
+        self.tick("REFRESH_DECISION")
+        self.tick("DECIDE_SENT")
+        self.terminal.respond("HOLD")
+        # The second task also needs a fresh decision for the new HEAD.
+        self.tick("REFRESH_DECISION")
+        call = self.task(tid)["pm_calls"][0]
+        self.assertEqual(call["state"], "HOLD")
+        self.spine.reconcile_dispatch(tid, "retry_call", call_id=call["call_id"])
+        self.tick("DECIDE_SENT")
+        self.assertNotEqual(call["call_id"], self.terminal.packet()["call_id"])
+        self.terminal.respond()
+        self.terminal.answer = "checked\n" * 500 + self.terminal.answer
+        self.tick("DECISION_APPLIED")
+
+    def test_steward_looks_up_and_applies_literal_evidence(self):
+        lookup = self.svc.handle("steward_research", dict(project_id=self.pid, quote="Implement the fixture"))
+        self.assertEqual(lookup["sources"][0]["ref"], "repo:README.md")
+        tid = self.new(operator=False)
+        self.assertEqual(self.task(tid)["evidence"]["ref"], "repo:README.md")
+        self.assertEqual(self.task(self.new(operator=False, acceptance_check="test"))["state"], "BACKLOG")
+        doc = self.spine.steward.record_document(dict(ok=True, url="https://example.invalid/spec",
+                                                      status_code=200, content="Fixture evidence"))
+        self.assertEqual(self.svc.handle("steward_research", dict(source_ref=doc, quote="Fabrication"))["status"],
+                         "UNVERIFIED")
+        self.assertTrue(self.svc.handle("memory_store", dict(kind="CONCEPT", summary="Fixture evidence",
+                                                              project_id=self.pid, source_ref=doc))["ok"])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM project_memory_links").fetchone()[0], 1)
+        self.assertEqual(self.task(self.new(operator=False, source_ref=doc))["state"], "BACKLOG")
+        self.commit("README.md", "Replacement")
+        self.assertEqual(self.spine.focus(tid)["evidence_status"], "UNVERIFIED")
+        with self.assertRaises(ValueError):
+            self.spine.update_task(tid, depends_on=[tid], operator=True)
 
     def test_failing_approval_does_not_release_dependency(self):
         tid = self.new(acceptance_check="exit 7")

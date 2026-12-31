@@ -34,6 +34,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import GemmaOSConfig
 from .hotline import DeliveryJournal
+from .unix_paths import _short_unix_socket_addr
 from .gates import ArchitectReadOnlyGate, GateViolationError, StorageBoundaryGate, WriteLease
 from .vault import scrub_potential_secrets
 from .wakeword import make_background_yield_preexec
@@ -1119,7 +1120,8 @@ class HerdrOrchestrationBridge:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(0.4)
             try:
-                s.connect(sock_p)
+                with _short_unix_socket_addr(sock_p) as addr:
+                    s.connect(addr)
                 return True, None, st
             except OSError as err:
                 if err.errno in (errno.EAGAIN, errno.EWOULDBLOCK) and attempt == 0:
@@ -1280,6 +1282,7 @@ class HerdrOrchestrationBridge:
         finally:
             log_fh.close()
 
+        threading.Thread(target=proc.wait, name="herdr-child-reaper", daemon=True).start()
         deadline = time.monotonic() + max(1.0, min(15.0, float(timeout_sec)))
         recovered = False
         while time.monotonic() < deadline:
