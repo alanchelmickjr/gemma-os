@@ -154,8 +154,8 @@ TMPDIR=/path/to/mounted/ssd/gemma-os/tmp PYTHONPATH=src python3 -B -m unittest d
 * **`Executive-26B-A4B` (`127.0.0.1:8090`):** Runs `Gemma-4-26B-A4B-it` (`UD-Q4_K_M`) with `--swa-full` KV cache, zero-stall execution rules, and a 33-tool harness spanning Red Phone, recurring loops, Bubblewrap, Project Spine, outbound MCP, and LAN/web search.
 
 ### 2. Native Rust `gemma-pulse` 24/7 Preemptive Core & Recurring Loops
-* **Zero-Crate Native Rust Reactor (`rust/gemma_pulse/src/main.rs`):** Compiles in `< 45 s` with 100% Rust stdlib (`~430 KB` binary, `< 3 MB` RSS). Always boots **`DISARMED`** until explicitly armed in the Command Deck (`⚡ PULSE`).
-* **Standing Recurring Loops (`autonomous_recurring_loops`):** Seeded with **`LOOP-MAIL-HOURLY`** (`3600 s` interval via `codex` read-only Gmail sync) and extensible by Gemma-Prime herself (`recurring_loop_list` / `upsert` / `toggle` / `run`) with atomic SQLite lease claiming and 5-minute failure/timeout backoff.
+* **Zero-Crate Native Rust Reactor (`rust/gemma_pulse/src/main.rs`):** Compiles in `< 45 s` with 100% Rust stdlib (`~430 KB` binary, `< 3 MB` RSS). Defaults to **disarmed**. Choose **Coding Only** in Pulse to schedule work without intake, mail or recurring loops. Saved controls persist across restarts.
+* **Standing Recurring Loops (`autonomous_recurring_loops`):** Seeded with **`LOOP-MAIL-HOURLY`** (`3600 s` interval via the communication skill for read-only Gmail sync) and extensible by Gemma-Prime herself (`recurring_loop_list` / `upsert` / `toggle` / `run`) with atomic SQLite lease claiming and 5-minute failure/timeout backoff.
 * **Untrusted-Document Firewall (`tools=OFF`):** Resumes and emails dropped in `data/intake/inbox/` (`.pdf`, `.docx`, `.eml`, `.json`, `.txt`, `.html`) are wrapped inside `<untrusted_external_document>` and evaluated strictly with tool execution disabled, staging shortlisted candidate dossiers and `DRAFT_OUTBOX` replies for 1-tap operator approval.
 
 ### 3. Salience-Weighted Graph Memory, Attention Audit & Free-RAM Scene
@@ -183,7 +183,7 @@ TMPDIR=/path/to/mounted/ssd/gemma-os/tmp PYTHONPATH=src python3 -B -m unittest d
 
 ## 🔁 Progressive Multi-Agent Engineering Workflow
 
-[Run coding tasks and epics from Spine & PM](docs/HERDR_MANUAL_WORK_ORDER_SUPERVISION.md). The steward checks cited requirements. Pulse queues a single bounded action on each eligible tick. Gemma asks Codex about uncertain work, assigns AGY, gathers separate Codex and Claude reviews, and runs acceptance on the exact commit before releasing dependent work. All commits stay local unless the operator separately requests a push.
+[Run coding tasks and epics from Spine & PM](docs/HERDR_MANUAL_WORK_ORDER_SUPERVISION.md). The steward checks cited requirements. Pulse queues a single bounded action on each eligible tick. Gemma asks Codex about uncertain work, assigns AGY, gathers separate verification, code review and drift verdicts, and runs acceptance on the exact commit before releasing dependent work. All commits stay local unless the operator separately requests a push.
 
 Pulse also controls recurring mail. Verify the switchboard before arming it. Older tasks require source confirmation before dispatch.
 

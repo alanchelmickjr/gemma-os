@@ -1,11 +1,29 @@
 # Coding work and epics in GemmaOS
 
+## Choose the agents in Pulse
+
+Open **Pulse** and expand **Agent Pen**. The cards show live Herdr sessions, assigned skills, permissions and the current status of each agent. Select a skill and an enabled tab, then tap **Assign**. Choose **New skill** to add a named specialty. **Remove** unassigns the skill. To revoke Gemma's access to a whole tab, use its **Gemma** switch. Private tabs must be enabled separately. No keyboard shortcut is required.
+
+| Gemma's request | Default tab | Responsibility |
+| --- | --- | --- |
+| `code_planning`, `implementation` | `agy` | Plan changes and tests. Claim the order before editing. |
+| `decision`, `verification` | `codex` | Resolve the question and independently check requirements and tests. |
+| `communication`, `scheduling` | `communication_scheduling` | Handle correspondence, résumés and calendar requests. |
+| `code_review` | `claude_code_reviewer` | Check the submitted change for defects and regressions. |
+| `drift_review` | `claude` | Check the same change for missing or extra work against the source. |
+
+Pulse uses the live label and agent type. It waits on unavailable, private or ambiguous assignments. Renaming a tab requires reassignment. Future unsent calls use the new route. An already delivered PM request stays bound to the dispatching pane and session. Use **Retry** only after checking the old request. The operator's explicit slash messages still address a particular tab.
+
+The [agent card schema](agent-card.schema.json) describes `agent_cards` in `gemma_pulse_status`. The `agent_pen` entries include the routing status and any reason for a hold. A capability describes an agent. Only an assigned skill on a permitted, enabled and available tab can receive a new automatic request. A reviewer that requests changes or holds a revision stops completion. No other agent can override that verdict on the same attempt.
+
+The Claude cards compare registrations and local source fingerprints for the drift judge, response limit and Herdr session hooks. **Reviewed** means the registered source matches an inspected version. It does not certify that a hook ran or passed. Changed or missing sources need inspection. Claude's built-in review capability and the independent scope verdict are separate from hook status.
+
 ## Start from the board
 
 1. Open **Spine & PM**, select an active project and open **Task details and acceptance**.
 2. Choose **Epic for Gemma** for the parent. Give it a description and an acceptance command. Add **Coding task for AGY** children with the parent ID, any prerequisite IDs, and a command that checks each change. A plain manual task belongs to the operator.
 3. Enter a decision for Codex when the requirements need judgment. Agent-created coding tasks and critical coding tasks request a decision by default. Codex also reviews each submitted revision.
-4. Check the Pulse switchboard before arming it. The same switch controls mail and other recurring jobs. While disarmed, the board and explicit manual actions remain available. Check the project, branch, scope and workloads before enabling dispatch.
+4. Choose **Coding Only** in Pulse or run `gemma-os pulse coding` for the project scheduler. Automatic mail, resume intake and recurring loops stay off. Full Pulse also enables the intake and recurring jobs. The controls persist across restarts. Use the lit Pulse button or `gemma-os pulse disarm` to stop automatic work. Explicit manual controls remain available.
 
 The steward checks the title and requirements against operator text or tracked repository content. Commands must be backed by the source or the registered project test command. Saving the complete brief in the dashboard is an explicit operator confirmation. Unsupported proposals stay in backlog. Older rows without evidence remain visible and ineligible for automatic dispatch. Check for existing work before confirming any legacy brief.
 
@@ -17,8 +35,8 @@ Pulse handles one eligible action per idle tick, preferring submitted work. A pe
 
 * AGY reads its private JSON brief, claims with `gemma_work_order_claim` using `work_order_id` and `claim_key`, and keeps the returned lease token private. For manual delivery choose **Queue**, then **Brief** and give the instruction to AGY. The local CLI equivalent is `gemma-os claim WO-001 --brief /path/to/brief.json`. Use the real order ID and path.
 * AGY works within the listed paths on local `main`, tests on the SSD and commits locally. It can renew using `gemma_task_renew_lease`. Use `gemma_work_order_submit` with the order ID, claim token as `lease_token`, attempt ID, summary and commit SHA. Gemma derives the changed paths from Git and checks the repository is clean. The scheduler never pushes.
-* Codex and Claude each receive a separate read-only request. Each verdict must refer to the current call and full commit SHA. A reviewer can request changes or hold for evidence. On revision, both reviewers must evaluate the new commit. Findings about a prior revision are advice for the builder.
-* **Verify** runs the same gate as Pulse. It requires two approvals for the submitted attempt and a passing command in a private, network-isolated Bubblewrap checkout of that commit. The sandbox uses system Python and SSD scratch. Run hardware-specific tests separately in the installed runtime. No worker or dashboard shortcut can mark a coding order done.
+* Codex verification, Claude code review and the separate scope check each receive a read-only brief without the other verdicts. Each verdict must refer to the current call and full commit SHA. A reviewer can request changes or hold for evidence. On revision, all three reviewers must evaluate the new commit. Findings about a prior revision are advice for the builder.
+* **Verify** runs the same gate as Pulse. It requires three independent approvals for the submitted attempt and a passing command in a private, network-isolated Bubblewrap checkout of that commit. The sandbox uses system Python and SSD scratch. Run hardware-specific tests separately in the installed runtime. No worker or dashboard shortcut can mark a coding order done.
 * A passing check releases dependents waiting on that prerequisite. Manual holds remain. Gemma verifies an epic after every child has a verified attempt and the parent check passes. Historical done labels alone cannot certify an epic.
 
 ## Recovery
