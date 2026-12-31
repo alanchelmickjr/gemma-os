@@ -51,10 +51,20 @@ class ProjectScheduler:
                 self.spine._finish_runs(tid, False, now)
             if expired:
                 self.spine._sync_inbox_files_locked()
-            self.db.execute("UPDATE job_runs SET status='FAILED',finished_at_epoch=?,"
-                            "summary=COALESCE(summary,'') || ' [orphaned run closed without verification]' "
-                            "WHERE status='RUNNING' AND task_id IN (SELECT task_id FROM job_tasks WHERE state='DONE')",
-                            (now,))
+            # Legacy runs can have a finish time while still labelled RUNNING. A matching
+            # recorded approval proves the claim/submission was accepted, never a test pass.
+            self.db.execute(
+                "UPDATE job_runs SET status='SUCCEEDED',finished_at_epoch=COALESCE(finished_at_epoch,?),"
+                "summary=COALESCE(summary,'') || ' [matched historical order approval]' "
+                "WHERE status='RUNNING' AND EXISTS (SELECT 1 FROM work_orders w JOIN job_tasks t USING(task_id) "
+                "WHERE w.task_id=job_runs.task_id AND t.state='DONE' AND w.status='APPROVED' "
+                "AND w.commit_sha IS NOT NULL AND job_runs.artifact_or_commit IN (w.work_order_id,w.commit_sha))",
+                (now,))
+            self.db.execute(
+                "UPDATE job_runs SET status='FAILED',finished_at_epoch=COALESCE(finished_at_epoch,?),"
+                "summary=COALESCE(summary,'') || ' [orphaned run closed without verification]' "
+                "WHERE status='RUNNING' AND task_id IN (SELECT task_id FROM job_tasks WHERE state='DONE')",
+                (now,))
 
     def _current(self, task):
         row = self.db.execute("SELECT * FROM job_tasks WHERE task_id=?", (task["task_id"],)).fetchone()

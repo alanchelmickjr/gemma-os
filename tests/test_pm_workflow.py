@@ -347,6 +347,25 @@ class ProjectWorkflowTest(SpineFixture):
         with self.assertRaises(GateViolationError):
             self.submit(tid, new, sha)
 
+    def test_recovery_preserves_finished_submission_and_cannot_mint_verification(self):
+        tid = self.new()
+        order = self.spine.assign_work_order(task_id=tid)["work_order"]
+        self.db.execute("UPDATE job_tasks SET state='DONE' WHERE task_id=?", (tid,))
+        self.db.execute("UPDATE work_orders SET status='APPROVED',commit_sha='abc1234'")
+        for key, artifact, end in (("claim", order["work_order_id"], None), ("submit", "abc1234", 10),
+                                   ("missing", None, None)):
+            self.db.execute("INSERT INTO job_runs(run_id,task_id,actor,status,started_at_epoch,finished_at_epoch,"
+                            "artifact_or_commit) VALUES(?,?,'historical','RUNNING',1,?,?)", (key,tid,end,artifact))
+        self.db.commit()
+        self.svc.pulse.scheduler.recover()
+        self.svc.pulse.scheduler.recover()
+        rows = {r["run_id"]: r for r in self.db.execute("SELECT * FROM job_runs")}
+        self.assertEqual(rows["submit"]["finished_at_epoch"], 10)
+        self.assertEqual(rows["submit"]["status"], "SUCCEEDED")
+        self.assertEqual(rows["claim"]["status"], "SUCCEEDED")
+        self.assertIn("without verification", rows["missing"]["summary"])
+        self.assertFalse(self.db.execute("SELECT * FROM task_attempts").fetchall())
+
     def test_sandbox_isolation_and_reopen(self):
         marker = Path(self.cfg.data_dir) / "secret"
         marker.write_text("fixture")
