@@ -145,6 +145,7 @@ class SubagentWorkOrder:
     enforced_rules: List[str] = field(default_factory=list)
     required_commands: List[str] = field(default_factory=list)
     reject_unsolicited_files: bool = True
+    local_review_only: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -170,7 +171,7 @@ class SubagentWorkOrderGate:
             raise GateViolationError("SubagentWorkOrder must link work_order_id and issued_by_frame_id.")
         if not order.objective.strip():
             raise GateViolationError("SubagentWorkOrder objective cannot be empty.")
-        if self.cfg.block_main_branch_push and order.git_branch_required.strip() in self._PROTECTED_BRANCHES:
+        if self.cfg.block_main_branch_push and not order.local_review_only and order.git_branch_required.strip() in self._PROTECTED_BRANCHES:
             raise GateViolationError(
                 f"SubagentWorkOrderGate blocked protected target branch '{order.git_branch_required}'. "
                 "Subagents must work on a bounded feature branch."

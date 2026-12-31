@@ -254,6 +254,9 @@ class ConversationalSession:
         t_plast0 = _time.monotonic()
         if is_conversational_correction(cleaned):
             mutable_old: Optional[str] = None
+            candidates = []
+            words = set(re.findall(r"[a-z0-9_]{4,}", cleaned.lower())) - {
+                "never", "always", "instead", "that", "this", "with", "from", "have", "should", "wrong"}
             for item in self.last_recalled_nodes:
                 cand_id = str(item.get("node_id") or "")
                 cand_kind = str(item.get("kind") or "").upper()
@@ -264,12 +267,11 @@ class ConversationalSession:
                     and cand_kind not in ("RULE", "PROCEDURAL", "OPEN_LOOP")
                     and cand_prio != "CRITICAL_LOCKED"
                 ):
-                    mutable_old = cand_id
-                    break
-            if mutable_old is None and self.last_recalled_node_ids and not self.last_recalled_nodes:
-                first_id = self.last_recalled_node_ids[0]
-                if not first_id.startswith("VAULT_REF:") and not first_id.startswith("R-"):
-                    mutable_old = first_id
+                    topic = set(re.findall(r"[a-z0-9_]{4,}", str(item.get("summary", "")).lower()))
+                    if cand_id in cleaned or len(words & topic) >= 2:
+                        candidates.append(cand_id)
+            if len(candidates) == 1:
+                mutable_old = candidates[0]
 
             if mutable_old is not None:
                 try:

@@ -277,6 +277,9 @@ class SalienceMemoryGraph:
         emb_blob = pack_f32(self.embed_fn(safe_summary))
         merged_detail = dict(detail or {})
         merged_detail["priority"] = prio
+        if kind in ("CORRECTION", "PROCEDURAL"):
+            merged_detail["operator_correction"] = (kind == "CORRECTION" and signals.user_correction >= 0.9
+                                                   and merged_detail.get("origin", "operator") == "operator")
         detail_json = json.dumps(merged_detail, sort_keys=True)
 
         with self._conn:
@@ -511,7 +514,8 @@ class SalienceMemoryGraph:
                     status,
                     safe_new,
                     json.dumps(
-                        {"priority": new_prio, "supersedes": old_node_id, "rationale": safe_why},
+                        {"priority": new_prio, "supersedes": old_node_id, "rationale": safe_why,
+                         "operator_correction": target_kind == "CORRECTION" and kind == "CORRECTION"},
                         sort_keys=True,
                     ),
                     salience_init,
@@ -574,9 +578,11 @@ class SalienceMemoryGraph:
         ts = now_epoch if now_epoch is not None else time.time()
         with self._conn:
             self._conn.execute(
-                "UPDATE memory_nodes SET status = 'CLOSED_LOOP', updated_at_epoch = ? WHERE node_id = ?",
+                "UPDATE memory_nodes SET status = 'CLOSED_LOOP', updated_at_epoch = ? WHERE node_id = ? AND status='OPEN_LOOP'",
                 (ts, loop_node_id),
             )
+            if not self._conn.execute("SELECT changes()").fetchone()[0]:
+                raise GateViolationError("No matching open commitment")
         if resolution_summary:
             self.ingest_node(
                 kind="DECISION",
@@ -1113,7 +1119,8 @@ class SalienceMemoryGraph:
                 and ret < self.cfg.low_salience_prune_threshold
             ):
                 to_prune.append(nid)
-            elif r["kind"] in ("CORRECTION", "PROCEDURAL") and float(r["salience_init"]) >= self.cfg.high_salience_lock_threshold:
+            elif (r["kind"] == "CORRECTION" and float(r["salience_init"]) >= self.cfg.high_salience_lock_threshold
+                  and json.loads(r["detail_json"] or "{}").get("operator_correction") is True):
                 nid = str(r["node_id"])
                 exists = self._conn.execute(
                     "SELECT 1 FROM consolidation_candidates WHERE source_node_ids = ? LIMIT 1",

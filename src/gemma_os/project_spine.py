@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from .config import GemmaOSConfig
 from .gates import GateViolationError, StorageBoundaryGate, SubagentWorkOrder, SubagentWorkOrderGate, WriteLease
 from .memory_graph import SalienceMemoryGraph
+from .pm_evidence import EvidenceSteward, repository_head, submitted_diff, run_check
 from .vault import scrub_potential_secrets
 
 TASK_STATES = ("BACKLOG", "READY", "IN_PROGRESS", "VERIFYING", "BLOCKED", "DONE")
@@ -69,6 +70,27 @@ def append_work_order_log(cfg: GemmaOSConfig, msg: str) -> None:
         pass
 
 _SPINE_DDL = """
+CREATE TABLE IF NOT EXISTS pm_documents (
+    ref TEXT PRIMARY KEY, url TEXT NOT NULL, body TEXT NOT NULL, retrieved_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pm_calls (
+    call_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES job_tasks(task_id),
+    work_order_id TEXT,
+    attempt_id TEXT,
+    stage TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    pane TEXT,
+    revision TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reply TEXT,
+    updated REAL NOT NULL,
+    UNIQUE (task_id, generation, stage)
+);
+
 CREATE TABLE IF NOT EXISTS projects (
     project_id       TEXT PRIMARY KEY,
     name             TEXT NOT NULL,
@@ -215,6 +237,7 @@ class ProjectJobSpine:
         auto_scan_dirs: Optional[List[str]] = None,
     ) -> None:
         self.cfg = cfg
+        self.steward = EvidenceSteward(graph)
         self.graph = graph
         self.auto_scan_dirs = (
             list(auto_scan_dirs)
@@ -228,6 +251,10 @@ class ProjectJobSpine:
                 for r in self.graph._conn.execute("PRAGMA table_info(job_tasks)").fetchall()
             }
             for col_name, col_ddl in (
+                ("evidence_json", "TEXT"),
+                ("decision_question", "TEXT"),
+                ("generation", "INTEGER NOT NULL DEFAULT 0"),
+                ("dependency_hold", "INTEGER NOT NULL DEFAULT 0"),
                 ("depends_on_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("lease_owner", "TEXT"),
                 ("lease_token", "TEXT"),
@@ -241,6 +268,7 @@ class ProjectJobSpine:
                 for r in self.graph._conn.execute("PRAGMA table_info(work_orders)").fetchall()
             }
             for col_name, col_ddl in (
+                ("base_sha", "TEXT"),
                 ("attempt_id", "TEXT"),
                 ("lease_token", "TEXT"),
                 ("context_snapshot_json", "TEXT"),
@@ -310,106 +338,79 @@ class ProjectJobSpine:
         """Promotes BLOCKED tasks whose depends_on prerequisites are all DONE -> READY (never touches BACKLOG)."""
         unblocked: List[str] = []
         rows = self.graph._conn.execute(
-            "SELECT task_id, depends_on_json FROM job_tasks WHERE state = 'BLOCKED'"
+            "SELECT task_id, depends_on_json FROM job_tasks WHERE state = 'BLOCKED' AND dependency_hold=1"
         ).fetchall()
         for r in rows:
             deps = json.loads(r["depends_on_json"] or "[]")
             if completed_tid in deps and not self._unfinished_prerequisites_locked(deps):
                 cand_id = str(r["task_id"])
                 self.graph._conn.execute(
-                    "UPDATE job_tasks SET state = 'READY', updated_at_epoch = ? WHERE task_id = ?",
+                    "UPDATE job_tasks SET state = 'READY', dependency_hold=0, updated_at_epoch = ? WHERE task_id = ?",
                     (now_ts, cand_id),
                 )
                 unblocked.append(cand_id)
         return unblocked
 
-    def _assert_done_gate_locked(
-        self,
-        cur_row: Any,
-        *,
-        actor: str,
-        depends_on_ids: List[str],
-        artifact_or_commit: Optional[str],
-        acceptance_check_override: Optional[str] = None,
-        via_work_order_review: bool = False,
-        now_ts: float,
-    ) -> None:
-        tid = str(cur_row["task_id"])
-        actor_up = (actor or "").strip().upper()
-        is_operator = actor_up in ("ALAN", "OPERATOR")
+    def _check_parent(self, tid, parent, project_id):
+        seen = {tid}
+        while parent:
+            if parent in seen:
+                raise ValueError("Epic parent cycle")
+            seen.add(parent)
+            row = self.graph._conn.execute(
+                "SELECT * FROM job_tasks WHERE task_id=?", (parent,)).fetchone()
+            if not row or row["project_id"] != project_id or row["state"] == "DONE":
+                raise GateViolationError("Parent must be an open task in the same project")
+            parent = row["parent_task_id"]
 
-        unmet = self._unfinished_prerequisites_locked(depends_on_ids)
-        if unmet:
-            raise GateViolationError(
-                f"Unified Terminal DONE Gate blocked {tid}: unfinished prerequisite task(s) {unmet}"
-            )
+    def _assert_eligible(self, task):
+        self._check_parent(task["task_id"], task["parent_task_id"], task["project_id"])
+        parent = task["parent_task_id"]
+        while parent:
+            row = self.graph._conn.execute("SELECT * FROM job_tasks WHERE task_id=?", (parent,)).fetchone()
+            if row["state"] not in ("READY", "IN_PROGRESS"):
+                raise GateViolationError(f"Parent {parent} is on hold")
+            parent = row["parent_task_id"]
+        project = self.graph._conn.execute(
+            "SELECT * FROM projects WHERE project_id=?", (task["project_id"],)).fetchone()
+        if not project or project["status"] != "ACTIVE":
+            raise GateViolationError("An active registered project is required")
+        if self._unfinished_prerequisites_locked(json.loads(task["depends_on_json"])):
+            raise GateViolationError("Unfinished prerequisites")
+        if not self.steward.current(task):
+            raise GateViolationError("Missing or stale task evidence. Recheck the source before dispatch")
+        return self._assert_safe_repo_path(project["repo_path"])
 
-        open_kids = [
-            str(r["task_id"])
-            for r in self.graph._conn.execute(
-                "SELECT task_id FROM job_tasks WHERE parent_task_id = ? AND state != 'DONE'",
-                (tid,),
-            ).fetchall()
-        ]
-        if open_kids and not is_operator:
-            raise GateViolationError(
-                f"Unified Terminal DONE Gate blocked parent task {tid}: subordinate task(s) still open {open_kids}"
-            )
+    def _assert_done_gate_locked(self, row, *, reviewed=False, operator=False, rollup=False):
+        tid = row["task_id"]
+        if self._unfinished_prerequisites_locked(json.loads(row["depends_on_json"])):
+            raise GateViolationError(f"{tid} has unfinished prerequisites")
+        db = self.graph._conn
+        if db.execute("SELECT 1 FROM job_tasks WHERE parent_task_id=? AND state!='DONE'", (tid,)).fetchone():
+            raise GateViolationError(f"{tid} has open children")
+        if reviewed or rollup:
+            self._assert_eligible(row)
+            return
+        if (not operator or row["assignee"] != "OPERATOR" or row["acceptance_check"] or
+                db.execute("SELECT 1 FROM work_orders WHERE task_id=?", (tid,)).fetchone()):
+            raise GateViolationError("Coding tasks require independent review and a verified attempt")
 
-        if not via_work_order_review and not is_operator:
-            open_wos = [
-                f"{r['work_order_id']}:{r['status']}"
-                for r in self.graph._conn.execute(
-                    "SELECT work_order_id, status FROM work_orders WHERE task_id = ? AND status != 'APPROVED'",
-                    (tid,),
-                ).fetchall()
-            ]
-            if open_wos:
-                raise GateViolationError(
-                    f"Unified Terminal DONE Gate blocked direct DONE bypass on {tid}: active Work Order(s) {open_wos} "
-                    "must pass work_order_submit + work_order_review."
-                )
-            cur_owner = str(cur_row["lease_owner"] or "").strip()
-            cur_exp = float(cur_row["lease_expires_epoch"] or 0.0)
-            if cur_owner and cur_exp > now_ts and cur_owner.upper() != actor_up and actor_up not in ("GEMMA_26B", "GEMMA-PRIME"):
-                raise GateViolationError(
-                    f"Unified Terminal DONE Gate blocked {tid}: active lease held by '{cur_owner}'"
-                )
-            eff_art = (artifact_or_commit or cur_row["last_artifact"] or "").strip()
-            if not eff_art:
-                raise GateViolationError(
-                    f"Unified Terminal DONE Gate blocked {tid}: non-operator DONE transition requires artifact_or_commit evidence"
-                )
-            eff_chk = (acceptance_check_override or cur_row["acceptance_check"] or "").strip()
-            if eff_chk:
-                active_att = str(cur_row["active_attempt_id"] or "").strip()
-                if active_att:
-                    ver_row = self.graph._conn.execute(
-                        """
-                        SELECT artifact_sha FROM task_attempts
-                         WHERE task_id = ? AND attempt_id = ? AND status = 'VERIFIED' AND verification_exit_code = 0
-                         LIMIT 1
-                        """,
-                        (tid, active_att),
-                    ).fetchone()
-                else:
-                    ver_row = self.graph._conn.execute(
-                        """
-                        SELECT artifact_sha FROM task_attempts
-                         WHERE task_id = ? AND status = 'VERIFIED' AND verification_exit_code = 0
-                         ORDER BY updated_at_epoch DESC LIMIT 1
-                        """,
-                        (tid,),
-                    ).fetchone()
-                if ver_row is None:
-                    raise GateViolationError(
-                        f"Unified Terminal DONE Gate blocked {tid}: task has acceptance_check configured without a current VERIFIED exit-0 attempt"
-                    )
-                ver_sha = str(ver_row["artifact_sha"] or "").strip()
-                if ver_sha and artifact_or_commit and artifact_or_commit.strip() != ver_sha:
-                    raise GateViolationError(
-                        f"Unified Terminal DONE Gate blocked {tid}: artifact '{artifact_or_commit.strip()}' does not match verified attempt '{ver_sha}'"
-                    )
+    def _finish_runs(self, tid, ok, now):
+        self.graph._conn.execute(
+            "UPDATE job_runs SET status=?,finished_at_epoch=COALESCE(finished_at_epoch,?) "
+            "WHERE task_id=? AND status='RUNNING'",
+            ("SUCCEEDED" if ok else "FAILED", now, tid))
+
+    def _reblock(self, tid, now):
+        db = self.graph._conn
+        rows = db.execute("SELECT * FROM job_tasks WHERE state IN ('READY','VERIFYING','IN_PROGRESS','DONE')").fetchall()
+        for row in rows:
+            if tid not in json.loads(row["depends_on_json"]):
+                continue
+            if row["state"] != "READY":
+                raise GateViolationError(f"Pause or reopen dependent {row['task_id']} first")
+            db.execute("UPDATE job_tasks SET state='BLOCKED',dependency_hold=1,updated_at_epoch=?,"
+                       "generation=generation+1 WHERE task_id=?", (now, row["task_id"]))
 
     def _assert_safe_repo_path(self, repo_path: str) -> str:
         raw = (repo_path or "").strip()
@@ -556,10 +557,18 @@ class ProjectJobSpine:
                         os.path.join(real_c, "pyproject.toml")
                     ):
                         test_cmd = "python3 -B -m unittest discover -s tests -v"
+                    with self.graph._lock:
+                        existing = self.graph._conn.execute(
+                            "SELECT * FROM projects WHERE repo_path=? OR project_id=? ORDER BY repo_path=? DESC LIMIT 1",
+                            (real_c, _slugify_project_id(base), real_c)).fetchone()
+                        if existing and existing["repo_path"] != real_c:
+                            continue
                     proj = self.upsert_project(
-                        name=base,
+                        name=existing["name"] if existing else base,
+                        project_id=existing["project_id"] if existing else None,
+                        status=existing["status"] if existing else "ACTIVE",
                         repo_path=real_c,
-                        test_command=test_cmd,
+                        test_command=existing["test_command"] if existing else test_cmd,
                     )
                     discovered.append(proj)
         return discovered
@@ -598,6 +607,9 @@ class ProjectJobSpine:
         last_artifact: Optional[str] = None,
         task_id: Optional[str] = None,
         actor: str = "GEMMA_26B",
+        source_ref: Optional[str] = None,
+        decision_question: Optional[str] = None,
+        operator: bool = False,
     ) -> Dict[str, Any]:
         clean_title = scrub_potential_secrets((title or "").strip())
         if not clean_title:
@@ -617,49 +629,35 @@ class ProjectJobSpine:
         with self._immediate_tx():
             tid = (task_id or self._next_task_id_locked()).strip().upper()
             eff_parent = parent_task_id.strip().upper() if (parent_task_id and parent_task_id.strip()) else None
-            if eff_parent:
-                p_exists = self.graph._conn.execute(
-                    "SELECT 1 FROM job_tasks WHERE task_id = ?", (eff_parent,)
-                ).fetchone()
-                if not p_exists:
-                    raise KeyError(f"Parent task '{eff_parent}' not found in Job Spine")
+            eff_proj = (project_id or "").strip() or None
+            self._check_parent(tid, eff_parent, eff_proj)
             deps_clean = self._normalize_depends_on_locked(tid, depends_on)
             unmet_deps = self._unfinished_prerequisites_locked(deps_clean)
-            actor_up = (actor or "").strip().upper()
-            if st == "DONE":
-                if unmet_deps:
-                    raise GateViolationError(
-                        f"Unified Terminal DONE Gate blocked create_task({tid}, state='DONE'): unfinished prerequisites {unmet_deps}"
-                    )
-                if actor_up not in ("ALAN", "OPERATOR") and (acceptance_check or not last_artifact):
-                    raise GateViolationError(
-                        f"Unified Terminal DONE Gate blocked create_task({tid}, state='DONE'): non-operator DONE requires verified execution"
-                    )
-            elif unmet_deps and st in ("IN_PROGRESS", "VERIFYING"):
-                raise GateViolationError(
-                    f"Task {tid} cannot start in '{st}' while prerequisites remain unfinished: {unmet_deps}"
-                )
-            elif unmet_deps and st == "READY":
+            description = scrub_potential_secrets((description or "").strip()) or None
+            acceptance_check = scrub_potential_secrets((acceptance_check or "").strip()) or None
+            evidence = self.steward.task_evidence(
+                eff_proj, clean_title, description, acceptance_check, source_ref, confirmed=operator)
+            if st in ("DONE", "VERIFYING", "IN_PROGRESS"):
+                raise GateViolationError("Start with a proposal or a ready task, then claim it")
+            if st == "READY" and not evidence and not (operator and who == "OPERATOR"):
+                st = "BACKLOG"
+            dep_hold = st == "READY" and bool(unmet_deps)
+            if dep_hold:
                 st = "BLOCKED"
-
-            comp_ts = now_ts if st == "DONE" else None
-            eff_proj = project_id.strip() if (project_id and project_id.strip()) else None
-            if eff_proj is not None:
-                exists = self.graph._conn.execute(
-                    "SELECT 1 FROM projects WHERE project_id = ?", (eff_proj,)
-                ).fetchone()
-                if not exists:
-                    eff_proj = None
 
             self.graph._conn.execute(
                 """
                 INSERT INTO job_tasks (
+                    evidence_json, decision_question, dependency_hold,
                     task_id, project_id, parent_task_id, depends_on_json, title, description,
                     state, priority, assignee, linked_node_id, acceptance_check, last_artifact,
                     created_at_epoch, updated_at_epoch, completed_at_epoch
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    json.dumps(evidence) if evidence else None,
+                    scrub_potential_secrets((decision_question or "").strip())[:600] or None,
+                    int(dep_hold),
                     tid,
                     eff_proj,
                     eff_parent,
@@ -674,10 +672,9 @@ class ProjectJobSpine:
                     scrub_potential_secrets(last_artifact) if last_artifact else None,
                     now_ts,
                     now_ts,
-                    comp_ts,
+                    None,
                 ),
             )
-            self.graph._conn.commit()
             append_work_order_log(
                 self.cfg,
                 f"Created task {tid} [{st} | {prio} | {_ASSIGNEE_DISPLAY.get(who, who)}]: {clean_title}",
@@ -701,6 +698,9 @@ class ProjectJobSpine:
         artifact_or_commit: Optional[str] = None,
         lease_token: Optional[str] = None,
         actor: str = "GEMMA_26B",
+        source_ref: Optional[str] = None,
+        decision_question: Optional[str] = None,
+        operator: bool = False,
     ) -> Dict[str, Any]:
         tid = (task_id or "").strip().upper()
         if not tid:
@@ -742,8 +742,8 @@ class ProjectJobSpine:
                 if parent_task_id is not None
                 else cur["parent_task_id"]
             )
-            if new_parent == tid:
-                raise ValueError(f"Task '{tid}' cannot be its own parent")
+            if new_parent != cur["parent_task_id"] or new_proj != cur["project_id"] or new_state != "DONE":
+                self._check_parent(tid, new_parent, new_proj)
             deps_clean = (
                 self._normalize_depends_on_locked(tid, depends_on)
                 if depends_on is not None
@@ -771,38 +771,51 @@ class ProjectJobSpine:
                     (now_ts, tid),
                 )
 
+            new_desc = scrub_potential_secrets(description.strip()) if description is not None else cur["description"]
+            db = self.graph._conn
+            new_question = (scrub_potential_secrets(decision_question.strip())[:600]
+                            if decision_question is not None else cur["decision_question"])
+            spec_changed = (check_changed or new_desc != cur["description"] or new_title != cur["title"]
+                            or new_proj != cur["project_id"] or new_parent != cur["parent_task_id"]
+                            or deps_clean != json.loads(cur["depends_on_json"]) or new_question != cur["decision_question"]
+                            or new_who != cur["assignee"] or source_ref is not None)
+            has_order = db.execute("SELECT 1 FROM work_orders WHERE task_id=? AND status!='APPROVED'", (tid,)).fetchone()
+            if spec_changed and (has_order or (was_done and not reopening_from_done)):
+                raise GateViolationError("Cannot edit an open contract or a completed specification")
+            if transitioning_to_done:
+                if spec_changed:
+                    raise GateViolationError("Do not edit the task during completion")
+                self._assert_done_gate_locked(cur, operator=operator)
+            if reopening_from_done:
+                self._reblock(tid, now_ts)
+            if new_state in ("IN_PROGRESS", "VERIFYING") and new_state != cur["state"]:
+                if not (operator and new_who == "OPERATOR" and new_state == "IN_PROGRESS"):
+                    raise GateViolationError("Claim work through its lease")
+            if cur["state"] in ("IN_PROGRESS", "VERIFYING") and (spec_changed or new_state != cur["state"]) and not operator:
+                raise GateViolationError("A model cannot reset active work")
+            if cur["state"] == "VERIFYING" and new_state != cur["state"]:
+                raise GateViolationError("Review the submitted work order")
+            if cur["state"] == "BLOCKED" and not cur["dependency_hold"] and not operator and new_state != "BLOCKED":
+                raise GateViolationError("Operator hold")
+            evidence = json.loads(cur["evidence_json"] or "null")
+            if spec_changed or (operator and new_state == "READY" and not evidence):
+                evidence = self.steward.task_evidence(new_proj, new_title, new_desc, new_check,
+                                                     source_ref, confirmed=operator)
+            if new_state == "READY" and not evidence and not (operator and new_who == "OPERATOR"):
+                raise GateViolationError("READY requires a sourced description and an executable check")
             unmet_deps = self._unfinished_prerequisites_locked(deps_clean)
-            if transitioning_to_done or (new_state == "DONE" and (check_changed or depends_on is not None)):
-                self._assert_done_gate_locked(
-                    cur,
-                    actor=actor,
-                    depends_on_ids=deps_clean,
-                    artifact_or_commit=artifact_or_commit,
-                    acceptance_check_override=acceptance_check,
-                    via_work_order_review=False,
-                    now_ts=now_ts,
-                )
-            elif new_state in ("IN_PROGRESS", "VERIFYING") and unmet_deps:
-                raise GateViolationError(
-                    f"Task {tid} blocked from '{new_state}' by unfinished prerequisite(s): {unmet_deps}"
-                )
-            elif new_state == "READY" and unmet_deps and state is not None:
-                new_state = "BLOCKED"
-
-            if new_state == "DONE":
-                comp_ts = (cur["completed_at_epoch"] or now_ts) if was_done else now_ts
-            else:
-                comp_ts = None
-
-            base_desc = scrub_potential_secrets(description.strip()) if (description is not None and description.strip()) else cur["description"]
-            new_desc = base_desc
-            if note and note.strip():
-                safe_note = scrub_potential_secrets(note.strip())
-                stamp = time.strftime("%H:%M:%S", time.localtime(now_ts))
-                new_desc = f"{new_desc}\n[{stamp}] {safe_note}".strip() if new_desc else f"[{stamp}] {safe_note}"
-
-            revoke_lease = new_state in ("BACKLOG", "READY")
-            clear_lease = new_state in ("DONE", "BACKLOG", "READY")
+            dep_hold = cur["dependency_hold"] if state is None else 0
+            if new_state == "READY" and unmet_deps:
+                new_state, dep_hold = "BLOCKED", 1
+            if new_state in ("IN_PROGRESS", "VERIFYING") and unmet_deps:
+                raise GateViolationError("Unfinished prerequisite")
+            comp_ts = (cur["completed_at_epoch"] or now_ts) if new_state == "DONE" else None
+            bump = int(spec_changed or reopening_from_done or new_state != cur["state"])
+            db.execute("UPDATE job_tasks SET evidence_json=?,decision_question=?,dependency_hold=?,"
+                       "generation=generation+? WHERE task_id=?",
+                       (json.dumps(evidence) if evidence else None, new_question, dep_hold, bump, tid))
+            revoke_lease = new_state in ("BACKLOG", "READY", "BLOCKED")
+            clear_lease = revoke_lease or new_state == "DONE"
             clear_active_att = revoke_lease or reopening_from_done
             revoked_wos: List[str] = []
             if revoke_lease:
@@ -879,7 +892,9 @@ class ProjectJobSpine:
                 if r_wo_row is not None:
                     self._sync_inbox_files_locked(self._row_to_work_order(r_wo_row))
 
-            run_status = "SUCCEEDED" if new_state == "DONE" else ("FAILED" if new_state == "BLOCKED" else "RUNNING")
+            if new_state != "IN_PROGRESS":
+                self._finish_runs(tid, new_state == "DONE", now_ts)
+            run_status = "RUNNING" if new_state == "IN_PROGRESS" else "SUCCEEDED"
             run_id = f"run_{uuid.uuid4().hex[:10]}"
             self.graph._conn.execute(
                 """
@@ -898,7 +913,6 @@ class ProjectJobSpine:
                     now_ts if run_status in ("SUCCEEDED", "FAILED") else None,
                 ),
             )
-            self.graph._conn.commit()
 
             append_work_order_log(
                 self.cfg,
@@ -1027,6 +1041,9 @@ class ProjectJobSpine:
             "SELECT task_id FROM job_tasks WHERE parent_task_id = ? ORDER BY task_id ASC",
             (tid,),
         ).fetchall()
+        task["pm_calls"] = [dict(r) for r in self.graph._conn.execute(
+            "SELECT call_id,stage,target,state,reply,revision FROM pm_calls "
+            "WHERE task_id=? AND generation=? ORDER BY updated DESC", (tid, row["generation"]))]
         task["subtask_ids"] = [str(sr["task_id"]) for sr in sub_rows]
         return task
 
@@ -1059,7 +1076,7 @@ class ProjectJobSpine:
             "assigned_by": str(row["assigned_by"]),
             "claimed_by": row["claimed_by"],
             "attempt_id": row["attempt_id"] if "attempt_id" in keys else None,
-            "lease_token": row["lease_token"] if "lease_token" in keys else None,
+            "base_sha": row["base_sha"],
             "context_snapshot": json.loads(row["context_snapshot_json"]) if ("context_snapshot_json" in keys and row["context_snapshot_json"]) else None,
             "submission_summary": row["submission_summary"],
             "commit_sha": row["commit_sha"],
@@ -1104,8 +1121,8 @@ class ProjectJobSpine:
             "- **Protocol:** Manual-read cooperative queue (zero hidden background subprocesses).",
             "  1. **Claim** before editing (`gemma_work_order_claim` or `ProjectJobSpine.claim_work_order`) so `SPINE & PM` shows `IN_PROGRESS` under `AGY@HERDR`.",
             "  2. **Execute & Commit Atomically** inside `allowed_paths` on `git_branch_required` (commit liberally for each independent logic change; strictly use SSD `TMPDIR`).",
-            "  3. **Progressive Outside Review (`codex` -> fix/commit -> `claude /review` -> fix/commit):** Test every reviewer assumption empirically with a grain of salt; commit Codex fixes BEFORE dispatching Claude so reviews stay progressive, never repetitive.",
-            "  4. **Test Green, Push & Submit:** Run the full SSD test suite (and build if applicable), push only tested green iterations, and submit commit SHA + test summary (`gemma_work_order_submit`) -> `VERIFYING` for **Gemma-Prime** supervision.",
+            "  3. Test on SSD and commit on local main. Never push. Submit the SHA, summary and claim lease_token.",
+            "  4. Gemma coordinates Codex review followed by Claude and independent acceptance. Reclaim to revise.",
             "",
         ]
         active_orders = [o for o in orders if o["status"] != "APPROVED"]
@@ -1170,94 +1187,62 @@ class ProjectJobSpine:
         priority: str = "P1_HIGH",
         assigned_by: str = "GEMMA-PRIME",
     ) -> Dict[str, Any]:
-        """Queues a bounded Work Order for manual read by AGY@HERDR (stays READY until claimed)."""
+        """Queue exactly one work order from an approved, immutable brief."""
         now_ts = time.time()
-        with self.graph._lock:
-            t_row = None
-            if task_id and task_id.strip():
-                t_row = self.graph._conn.execute(
-                    "SELECT * FROM job_tasks WHERE task_id = ?", (task_id.strip().upper(),)
-                ).fetchone()
-                if t_row is None:
-                    raise KeyError(f"Task '{task_id}' not found")
-
-            eff_obj = scrub_potential_secrets(
-                (objective or (t_row["description"] if t_row and t_row["description"] else "") or (title or (t_row["title"] if t_row else ""))).strip()
-            )
-            if not eff_obj:
-                raise ValueError("Work Order 'objective' (or 'title') cannot be empty")
-
-            eff_proj_id = (project_id or (t_row["project_id"] if t_row else None) or "proj_gemma_os").strip()
-            p_row = self.graph._conn.execute(
-                "SELECT * FROM projects WHERE project_id = ?", (eff_proj_id,)
-            ).fetchone()
-            repo_path = (
-                str(p_row["repo_path"])
-                if p_row is not None
-                else os.path.join(self.cfg.storage_root, "gemma-os")
-            )
-            cur_branch, _ = _probe_git_branch_and_sha(repo_path) if os.path.isdir(repo_path) else (None, None)
-            req_branch = (git_branch_required or "").strip()
-            if not req_branch:
-                if not self.cfg.block_main_branch_push:
-                    req_branch = cur_branch if (cur_branch and cur_branch != "HEAD") else "main"
-                elif cur_branch and cur_branch not in ("main", "master", "HEAD"):
-                    req_branch = cur_branch
-                else:
-                    req_branch = "feat/agy-work-order"
-            if self.cfg.block_main_branch_push and req_branch in ("main", "master"):
-                raise GateViolationError("Work Orders cannot target protected branch 'main'/'master'")
-
-            eff_check = scrub_potential_secrets(
-                (
-                    acceptance_check
-                    or (t_row["acceptance_check"] if t_row and t_row["acceptance_check"] else None)
-                    or (p_row["test_command"] if p_row and p_row["test_command"] else None)
-                    or "python3 -B -m unittest discover -s tests"
-                ).strip()
-            )
-            clean_allowed = [str(p).strip() for p in (allowed_paths or ["src/", "tests/", "docs/", "scripts/"]) if str(p).strip()]
-            forbidden = [".env", "/tmp", "data/vault.aes256gcm", "data/.vault.key"]
-
-            if t_row is None:
-                eff_title = scrub_potential_secrets((title or eff_obj[:110]).strip())
-                created_task = self.create_task(
-                    title=eff_title,
-                    project_id=eff_proj_id if p_row is not None else None,
-                    description=eff_obj,
-                    state="READY",
-                    priority=priority,
-                    assignee="FRONTIER_SUBAGENT",
-                    acceptance_check=eff_check,
-                )
-                tid = created_task["task_id"]
-            else:
-                tid = str(t_row["task_id"])
-                self.graph._conn.execute(
-                    """
-                    UPDATE job_tasks
-                       SET assignee = 'FRONTIER_SUBAGENT',
-                           state = CASE WHEN state = 'IN_PROGRESS' THEN 'READY' ELSE state END,
-                           acceptance_check = COALESCE(?, acceptance_check),
-                           updated_at_epoch = ?
-                     WHERE task_id = ?
-                    """,
-                    (eff_check, now_ts, tid),
-                )
+        db = self.graph._conn
+        with self._immediate_tx():
+            if not task_id:
+                raise GateViolationError("Create and source a task before assignment")
+            tid = task_id.strip().upper()
+            task = db.execute("SELECT * FROM job_tasks WHERE task_id=?", (tid,)).fetchone()
+            if not task or task["state"] != "READY" or task["assignee"] != "FRONTIER_SUBAGENT":
+                raise GateViolationError("Only ready coding tasks can be assigned")
+            if db.execute("SELECT 1 FROM job_tasks WHERE parent_task_id=?", (tid,)).fetchone():
+                raise GateViolationError("Assign an epic's child, not the parent")
+            repo_path = self._assert_eligible(task)
+            eff_proj_id = task["project_id"]
+            eff_obj = task["description"]
+            eff_check = task["acceptance_check"]
+            req_branch = "main"
+            if ((objective and objective.strip() != eff_obj) or (project_id and project_id != eff_proj_id)
+                    or (git_branch_required and git_branch_required != req_branch)
+                    or (acceptance_check and acceptance_check != eff_check)):
+                raise GateViolationError("Assignment cannot override the verified task contract or main")
+            base = repository_head(repo_path)
+            if task["decision_question"]:
+                decision = db.execute(
+                    "SELECT reply FROM pm_calls WHERE task_id=? AND generation=? AND stage='DECIDE' "
+                    "AND target='codex' AND state='APPROVE' AND revision=?",
+                    (tid, task["generation"], base)).fetchone()
+                if not decision:
+                    raise GateViolationError("Pending Codex decision for this revision")
+            if db.execute("SELECT 1 FROM work_orders WHERE repo_path=? AND status!='APPROVED'", (repo_path,)).fetchone():
+                raise GateViolationError("This repository already has an open work order")
+            clean_allowed = [str(p).strip() for p in (allowed_paths if allowed_paths is not None
+                                                      else ["src/", "tests/", "docs/", "scripts/"])]
+            forbidden = [".env", "/tmp", "data", "logs", ".git"]
+            for path in clean_allowed:
+                parts = path.rstrip("/").split("/")
+                if (any(not x or x.startswith(".") for x in parts) or parts[0] in forbidden or
+                        os.path.commonpath([repo_path, os.path.realpath(os.path.join(repo_path, path))]) != repo_path):
+                    raise GateViolationError(f"Invalid work scope {path}")
+            if not clean_allowed:
+                raise GateViolationError("Provide a bounded work scope")
 
             wo_id = self._next_work_order_id_locked()
             self.graph._conn.execute(
                 """
                 INSERT INTO work_orders (
-                    work_order_id, task_id, project_id, repo_path, git_branch_required,
+                    base_sha, work_order_id, task_id, project_id, repo_path, git_branch_required,
                     objective, allowed_paths_json, forbidden_paths_json, acceptance_check,
                     status, assigned_by, claimed_by, created_at_epoch, updated_at_epoch
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, NULL, ?, ?)
                 """,
                 (
+                    base,
                     wo_id,
                     tid,
-                    eff_proj_id if p_row is not None else None,
+                    eff_proj_id,
                     repo_path,
                     req_branch,
                     eff_obj,
@@ -1286,7 +1271,6 @@ class ProjectJobSpine:
                     now_ts,
                 ),
             )
-            self.graph._conn.commit()
 
             wo_row = self.graph._conn.execute(
                 "SELECT * FROM work_orders WHERE work_order_id = ?", (wo_id,)
@@ -1359,7 +1343,11 @@ class ProjectJobSpine:
             if cur is None:
                 raise KeyError(f"Task '{tid}' not found in Job Spine")
             cur_state = str(cur["state"] or "").strip().upper()
-            if cur_state in ("DONE", "BACKLOG", "VERIFYING"):
+            self._assert_eligible(cur)
+            if work_order_id is None and self.graph._conn.execute(
+                    "SELECT 1 FROM work_orders WHERE task_id=? AND status!='APPROVED'", (tid,)).fetchone():
+                raise GateViolationError("Claim the work order directly")
+            if cur_state not in ("READY", "IN_PROGRESS"):
                 raise GateViolationError(
                     f"Cannot claim lease on {tid} in state '{cur_state}' (must be READY or expired/owned IN_PROGRESS)"
                 )
@@ -1372,7 +1360,9 @@ class ProjectJobSpine:
             cur_owner = str(cur["lease_owner"] or "").strip()
             cur_tok = str(cur["lease_token"] or "").strip()
             cur_exp = float(cur["lease_expires_epoch"] or 0.0)
-            if cur_tok and cur_exp > now_ts and cur_owner and cur_owner.upper() != who.upper():
+            if cur_state == "IN_PROGRESS" and not cur_tok:
+                raise GateViolationError("Existing work has no recoverable lease")
+            if cur_tok and cur_exp > now_ts:
                 raise GateViolationError(
                     f"Atomic lease conflict on {tid}: already leased by '{cur_owner}' until {cur_exp:.0f}"
                 )
@@ -1399,6 +1389,8 @@ class ProjectJobSpine:
                 "description": cur["description"],
                 "acceptance_check": cur["acceptance_check"],
                 "work_order_id": work_order_id,
+                "evidence": json.loads(cur["evidence_json"]),
+                "generation": cur["generation"],
                 "snapshot_epoch": round(now_ts, 3),
             }
             if isinstance(extra_context, dict):
@@ -1468,7 +1460,6 @@ class ProjectJobSpine:
                     "UPDATE task_attempts SET lease_expires_epoch = ?, updated_at_epoch = ? WHERE attempt_id = ?",
                     (new_exp, now_ts, cur["active_attempt_id"]),
                 )
-            self.graph._conn.commit()
             return {"ok": True, "task_id": tid, "lease_token": tok, "lease_expires_epoch": new_exp}
 
     def claim_work_order(
@@ -1488,8 +1479,8 @@ class ProjectJobSpine:
             tid = str(wo_row["task_id"])
             cur_wo_status = str(wo_row["status"])
             cur_claimed_by = str(wo_row["claimed_by"] or "").strip()
-            if cur_wo_status == "APPROVED":
-                raise GateViolationError(f"Work Order {wo_id} is already APPROVED/closed")
+            if cur_wo_status not in ("QUEUED", "CHANGES_REQUESTED", "CLAIMED"):
+                raise GateViolationError(f"Cannot claim {wo_id} in {cur_wo_status}")
             if cur_wo_status == "CLAIMED" and cur_claimed_by and cur_claimed_by.upper() != who_claim.upper():
                 t_chk = self.graph._conn.execute("SELECT lease_expires_epoch FROM job_tasks WHERE task_id = ?", (tid,)).fetchone()
                 if t_chk and float(t_chk["lease_expires_epoch"] or 0.0) > now_ts:
@@ -1502,6 +1493,7 @@ class ProjectJobSpine:
                 lease_ttl_sec=lease_ttl_sec,
                 work_order_id=wo_id,
                 extra_context={
+                    "base_sha": wo_row["base_sha"],
                     "objective": wo_row["objective"],
                     "repo_path": wo_row["repo_path"],
                     "git_branch_required": wo_row["git_branch_required"],
@@ -1510,6 +1502,7 @@ class ProjectJobSpine:
                     "acceptance_check": wo_row["acceptance_check"],
                 },
             )
+            self._finish_runs(tid, False, now_ts)
             att_id = lease_res["attempt_id"]
             l_tok = lease_res["lease_token"]
             ctx_json = json.dumps(lease_res["context_snapshot"], sort_keys=True)
@@ -1545,7 +1538,6 @@ class ProjectJobSpine:
                 """,
                 (f"run_{uuid.uuid4().hex[:10]}", tid, who_claim, summary[:240], wo_id, now_ts),
             )
-            self.graph._conn.commit()
             updated_wo = self._row_to_work_order(
                 self.graph._conn.execute("SELECT * FROM work_orders WHERE work_order_id = ?", (wo_id,)).fetchone()
             )
@@ -1581,50 +1573,18 @@ class ProjectJobSpine:
         who = explicit_actor or "AGY@HERDR"
 
         def _validate_submit_ownership_locked(t_row: Any, wo_r: Any) -> Tuple[Optional[str], str]:
-            wo_status_up = str(wo_r["status"] or "").strip().upper()
-            if wo_status_up == "APPROVED":
-                raise GateViolationError(f"Work Order {wo_r['work_order_id']} is already APPROVED/closed")
-            if wo_status_up == "QUEUED":
-                raise GateViolationError(
-                    f"Work Order {wo_r['work_order_id']} is QUEUED (unclaimed or lease revoked); claim before submitting"
-                )
-            eff_who = explicit_actor or str(wo_r["claimed_by"] or "AGY@HERDR").strip()[:48] or "AGY@HERDR"
-            if t_row is None:
-                return None, eff_who
-            active_tok = str(t_row["lease_token"] or "").strip()
-            active_att = str(t_row["active_attempt_id"] or "").strip()
-            active_owner = str(t_row["lease_owner"] or "").strip()
-            active_exp = float(t_row["lease_expires_epoch"] or 0.0)
-            att_cnt_row = self.graph._conn.execute(
-                "SELECT COUNT(*) AS c FROM task_attempts WHERE task_id = ?", (str(t_row["task_id"]),)
-            ).fetchone()
-            att_cnt = int(att_cnt_row["c"]) if att_cnt_row else 0
-            sup_cnt_row = self.graph._conn.execute(
-                "SELECT COUNT(*) AS c FROM task_attempts WHERE task_id = ? AND status IN ('SUPERSEDED', 'EXPIRED')",
-                (str(t_row["task_id"]),),
-            ).fetchone()
-            sup_cnt = int(sup_cnt_row["c"]) if sup_cnt_row else 0
-            if sup_cnt > 0 and not active_tok:
-                raise GateViolationError(
-                    f"Lease on {wo_r['work_order_id']} ({t_row['task_id']}) was revoked or expired; re-claim before submitting"
-                )
-            if att_cnt > 1 and not lease_token and not attempt_id:
-                raise GateViolationError(
-                    f"Explicit lease_token or attempt_id is required on {wo_r['work_order_id']} after task reassignment/re-lease"
-                )
-            if lease_token is not None and (not active_tok or lease_token != active_tok):
-                raise GateViolationError(f"Stale worker lease_token rejected on {wo_r['work_order_id']} ({t_row['task_id']})")
-            if attempt_id is not None and (not active_att or attempt_id != active_att):
-                raise GateViolationError(
-                    f"Stale attempt_id '{attempt_id}' rejected on {wo_r['work_order_id']} (active='{active_att}')"
-                )
-            if active_tok and active_exp > now_ts and active_owner:
-                if explicit_actor is not None and active_owner.upper() != explicit_actor.upper():
-                    raise GateViolationError(
-                        f"Foreign worker '{explicit_actor}' fenced from submitting {wo_r['work_order_id']} leased by '{active_owner}'"
-                    )
-                eff_who = active_owner
-            return (active_att or None), eff_who
+            if wo_r["status"] != "CLAIMED" or not t_row or t_row["state"] != "IN_PROGRESS":
+                raise GateViolationError("Claim or reclaim the work order before submitting")
+            if not lease_token or lease_token != t_row["lease_token"] or lease_token != wo_r["lease_token"]:
+                raise GateViolationError("Missing or stale claim token")
+            if (t_row["lease_expires_epoch"] <= time.time() or not t_row["active_attempt_id"]
+                    or t_row["active_attempt_id"] != wo_r["attempt_id"]
+                    or (attempt_id and attempt_id != t_row["active_attempt_id"])
+                    or (explicit_actor and explicit_actor != t_row["lease_owner"])):
+                raise GateViolationError("Expired or mismatched submission")
+            if self._assert_eligible(t_row) != wo_r["repo_path"]:
+                raise GateViolationError("Project location changed")
+            return t_row["active_attempt_id"], t_row["lease_owner"]
 
         with self._immediate_tx():
             wo_row = self._resolve_work_order_row_locked(work_order_or_task_id)
@@ -1634,21 +1594,10 @@ class ProjectJobSpine:
             t_cur = self.graph._conn.execute("SELECT * FROM job_tasks WHERE task_id = ?", (tid,)).fetchone()
             expected_att, who = _validate_submit_ownership_locked(t_cur, wo_row)
 
-        eff_sha = (commit_sha or "").strip() or None
-        eff_paths: List[str] = [str(p).strip() for p in (changed_paths or []) if str(p).strip()]
-        if os.path.isdir(repo_path):
-            if not eff_sha:
-                _, eff_sha = _probe_git_branch_and_sha(repo_path)
-            if not eff_paths and eff_sha:
-                try:
-                    out = subprocess.check_output(
-                        ["git", "-C", repo_path, "show", "--name-only", "--pretty=format:", eff_sha],
-                        stderr=subprocess.DEVNULL,
-                        timeout=2.5,
-                    ).decode("utf-8", errors="replace")
-                    eff_paths = [ln.strip() for ln in out.splitlines() if ln.strip()]
-                except (OSError, subprocess.SubprocessError):
-                    pass
+        # Never trust worker-supplied changed_paths or a branch name.
+        eff_sha, eff_paths = submitted_diff(repo_path, wo_row["base_sha"], (commit_sha or "").strip())
+        if eff_sha == wo_row["commit_sha"]:
+            raise GateViolationError("Changes requested. Submit a new commit")
 
         with self._immediate_tx():
             wo_row_now = self._resolve_work_order_row_locked(wo_id)
@@ -1682,6 +1631,7 @@ class ProjectJobSpine:
                 """,
                 (eff_sha, wo_id, now_ts, tid),
             )
+            self._finish_runs(tid, True, now_ts)
             if target_att:
                 self.graph._conn.execute(
                     """
@@ -1697,7 +1647,7 @@ class ProjectJobSpine:
                 """
                 INSERT INTO job_runs (
                     run_id, task_id, actor, status, summary, artifact_or_commit, started_at_epoch, finished_at_epoch
-                ) VALUES (?, ?, ?, 'RUNNING', ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, 'SUCCEEDED', ?, ?, ?, ?)
                 """,
                 (
                     f"run_{uuid.uuid4().hex[:10]}",
@@ -1709,7 +1659,6 @@ class ProjectJobSpine:
                     now_ts,
                 ),
             )
-            self.graph._conn.commit()
             updated_wo = self._row_to_work_order(
                 self.graph._conn.execute("SELECT * FROM work_orders WHERE work_order_id = ?", (wo_id,)).fetchone()
             )
@@ -1732,109 +1681,59 @@ class ProjectJobSpine:
         reviewer: str = "GEMMA-PRIME",
         run_acceptance_check: bool = False,
     ) -> Dict[str, Any]:
-        """Gemma-Prime supervisor review: checks SubagentWorkOrderGate diff/branch rules, optional acceptance test execution, and terminal DONE gate."""
+        """Accept only the submitted tree, two matching verdicts and a fresh passing test."""
         verdict = (decision or "").strip().upper()
-        if verdict in ("APPROVE", "APPROVED", "DONE", "PASS"):
-            want_approve = True
-        elif verdict in ("REQUEST_CHANGES", "CHANGES_REQUESTED", "REJECT", "REVISE"):
-            want_approve = False
-        else:
-            raise ValueError("decision must be 'APPROVE' or 'REQUEST_CHANGES'")
-
-        now_ts = time.time()
-        clean_notes = scrub_potential_secrets((notes or "").strip())
-        who_rev = scrub_potential_secrets((reviewer or "GEMMA-PRIME").strip())[:48]
-
+        if verdict not in ("APPROVE", "REQUEST_CHANGES"):
+            raise ValueError("decision must be APPROVE or REQUEST_CHANGES")
+        want_approve = verdict == "APPROVE"
+        clean_notes = scrub_potential_secrets(notes.strip())[:1200]
+        who_rev = "GEMMA-PRIME"
+        db = self.graph._conn
         with self._immediate_tx():
             wo_row = self._resolve_work_order_row_locked(work_order_or_task_id)
             wo = self._row_to_work_order(wo_row)
-            t_cur = self.graph._conn.execute("SELECT * FROM job_tasks WHERE task_id = ?", (wo["task_id"],)).fetchone()
-            reviewed_attempt_id = wo.get("attempt_id") or (t_cur["active_attempt_id"] if t_cur is not None else None)
-            reviewed_wo_status = str(wo["status"])
-            reviewed_wo_updated = float(wo["updated_at_epoch"])
-            if want_approve and t_cur is not None:
-                deps = json.loads(t_cur["depends_on_json"] or "[]")
-                self._assert_done_gate_locked(
-                    t_cur,
-                    actor=who_rev,
-                    depends_on_ids=deps,
-                    artifact_or_commit=wo.get("commit_sha"),
-                    via_work_order_review=True,
-                    now_ts=now_ts,
-                )
-
-        repo_path = wo["repo_path"]
-        active_branch, _ = _probe_git_branch_and_sha(repo_path) if os.path.isdir(repo_path) else (wo["git_branch_required"], None)
+            reviewed_attempt_id = wo["attempt_id"]
+            reviewed_wo_status = wo["status"]
+            reviewed_wo_updated = wo["updated_at_epoch"]
+            if reviewed_wo_status != "SUBMITTED":
+                raise GateViolationError("Only SUBMITTED work can be reviewed")
+            t_cur = db.execute("SELECT * FROM job_tasks WHERE task_id=?", (wo["task_id"],)).fetchone()
+            if not reviewed_attempt_id or t_cur["active_attempt_id"] != reviewed_attempt_id or t_cur["state"] != "VERIFYING":
+                raise GateViolationError("No matching submitted attempt")
+            if want_approve:
+                self._assert_done_gate_locked(t_cur, reviewed=True)
+                approvals = db.execute(
+                    "SELECT stage,target FROM pm_calls WHERE task_id=? AND work_order_id=? AND attempt_id=? "
+                    "AND revision=? AND generation=? AND state='APPROVE'",
+                    (wo["task_id"], wo["work_order_id"], reviewed_attempt_id, wo["commit_sha"],
+                     t_cur["generation"])).fetchall()
+                if not {("CODEX", "codex"), ("CLAUDE", "claude")} <= set(map(tuple, approvals)):
+                    raise GateViolationError("Pending independent Codex and Claude reviews of this commit")
         gate_ok = True
         gate_err = ""
-        verif_rc: Optional[int] = None
+        verif_rc = None
         verif_out = ""
         if want_approve:
-            if wo["status"] != "SUBMITTED":
+            repo_path = self._assert_safe_repo_path(wo["repo_path"])
+            try:
+                sha, paths = submitted_diff(repo_path, wo["base_sha"], wo["commit_sha"])
+                if paths != wo["changed_paths"] or not wo["acceptance_check"]:
+                    raise GateViolationError("Submitted paths or acceptance check missing or changed")
+                order = SubagentWorkOrder(
+                    work_order_id=wo["work_order_id"], issued_by_frame_id="spine_supervision",
+                    objective=wo["objective"], git_branch_required="main", repo_root=repo_path,
+                    local_review_only=True, write_lease=WriteLease(
+                        lease_id=reviewed_attempt_id, repo_root=repo_path,
+                        allowed_paths=wo["allowed_paths"], forbidden_paths=wo["forbidden_paths"]))
+                SubagentWorkOrderGate(self.cfg).verify_returned_changes(order, paths, active_branch="main")
+                verif_rc, verif_out = run_check(self.cfg, repo_path, sha, wo["acceptance_check"])
+                if verif_rc != 0:
+                    raise GateViolationError(f"Acceptance exited {verif_rc}: {verif_out[-400:]}")
+                submitted_diff(repo_path, wo["base_sha"], sha)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 gate_ok = False
-                gate_err = f"Work Order {wo['work_order_id']} must be in SUBMITTED status before approval (status={wo['status']})"
-            if gate_ok:
-                gate = SubagentWorkOrderGate(self.cfg)
-                order_obj = SubagentWorkOrder(
-                    work_order_id=wo["work_order_id"],
-                    issued_by_frame_id="spine_supervision",
-                    objective=wo["objective"],
-                    git_branch_required=wo["git_branch_required"],
-                    repo_root=repo_path,
-                    write_lease=WriteLease(
-                        lease_id=str(wo.get("lease_token") or f"lease_{wo['work_order_id']}"),
-                        repo_root=repo_path,
-                        allowed_paths=list(wo["allowed_paths"]),
-                        forbidden_paths=list(wo["forbidden_paths"]),
-                        granted=True,
-                    ),
-                )
-                try:
-                    gate.verify_returned_changes(
-                        order_obj,
-                        changed_paths=list(wo["changed_paths"]),
-                        active_branch=active_branch,
-                    )
-                except GateViolationError as exc:
-                    gate_ok = False
-                    gate_err = str(exc)
-
-            if gate_ok and run_acceptance_check and wo.get("acceptance_check"):
-                from .sandbox import GemmaBubblewrapSandbox
-
-                try:
-                    safe_repo = self._assert_safe_repo_path(repo_path)
-                    StorageBoundaryGate(self.cfg).assert_allowed_storage_path(
-                        self.cfg.sandbox_tmp_dir, purpose="run work order acceptance check TMPDIR in bwrap on SSD"
-                    )
-                    sb = GemmaBubblewrapSandbox(self.cfg)
-                    sb_res = sb.exec_command(
-                        str(wo["acceptance_check"]),
-                        cwd=safe_repo if os.path.isdir(safe_repo) else None,
-                        timeout_sec=120.0,
-                        write_lease=None,
-                        share_net=False,
-                        expose_herdr=False,
-                    )
-                    verif_rc = int(sb_res["return_code"])
-                    combined_out = "\n".join(
-                        part
-                        for part in (
-                            str(sb_res.get("stdout") or "").strip(),
-                            str(sb_res.get("stderr") or "").strip(),
-                        )
-                        if part
-                    )
-                    verif_out = scrub_potential_secrets(combined_out[-1600:])
-                    if verif_rc != 0 or not sb_res.get("ok", False):
-                        gate_ok = False
-                        gate_err = f"Acceptance check exited {verif_rc} in bwrap sandbox: {verif_out[-240:].strip()}"
-                except (GateViolationError, OSError, subprocess.SubprocessError, ValueError) as exc:
-                    verif_rc = -1
-                    verif_out = scrub_potential_secrets(str(exc))
-                    gate_ok = False
-                    gate_err = f"Acceptance check sandbox gate error: {verif_out[:220]}"
-
+                gate_err = scrub_potential_secrets(str(exc))
+        now_ts = time.time()
         final_approved = bool(want_approve and gate_ok)
         new_wo_status = "APPROVED" if final_approved else "CHANGES_REQUESTED"
         new_task_state = "DONE" if final_approved else "READY"
@@ -1851,20 +1750,18 @@ class ProjectJobSpine:
                 raise GateViolationError(
                     f"Concurrent modification detected on {wo_id} during review; aborting stale review commit"
                 )
-            if t_now is not None and t_now["active_attempt_id"] and str(t_now["active_attempt_id"]) != str(reviewed_attempt_id or ""):
+            if (not t_now or t_now["state"] != "VERIFYING" or t_now["active_attempt_id"] != reviewed_attempt_id
+                    or t_now["generation"] != t_cur["generation"]):
                 raise GateViolationError(
                     f"Task {tid} was re-leased to attempt '{t_now['active_attempt_id']}' during review of '{reviewed_attempt_id}'; aborting stale review"
                 )
-            if final_approved and t_now is not None:
-                deps_now = json.loads(t_now["depends_on_json"] or "[]")
-                self._assert_done_gate_locked(
-                    t_now,
-                    actor=who_rev,
-                    depends_on_ids=deps_now,
-                    artifact_or_commit=wo.get("commit_sha"),
-                    via_work_order_review=True,
-                    now_ts=now_ts,
-                )
+            if final_approved:
+                self._assert_done_gate_locked(t_now, reviewed=True)
+                if verif_rc != 0 or repository_head(wo["repo_path"]) != wo["commit_sha"]:
+                    raise GateViolationError("No passing verification on the current revision")
+            else:
+                db.execute("UPDATE job_tasks SET generation=generation+1 WHERE task_id=?", (tid,))
+            self._finish_runs(tid, final_approved, now_ts)
             self.graph._conn.execute(
                 """
                 UPDATE work_orders
@@ -1897,8 +1794,7 @@ class ProjectJobSpine:
                 ),
             )
             if reviewed_attempt_id:
-                ran_and_passed = bool(final_approved and (verif_rc == 0 or not wo.get("acceptance_check")))
-                att_new_status = "VERIFIED" if ran_and_passed else ("SUBMITTED" if final_approved else "FAILED")
+                att_new_status = "VERIFIED" if final_approved else "FAILED"
                 self.graph._conn.execute(
                     """
                     UPDATE task_attempts
@@ -1911,9 +1807,9 @@ class ProjectJobSpine:
                     """,
                     (
                         att_new_status,
-                        wo.get("acceptance_check") if run_acceptance_check else None,
+                        wo["acceptance_check"] if verif_rc is not None else None,
                         verif_rc,
-                        verif_out or ("DIFF_GATE_ONLY (acceptance_check not executed)" if (final_approved and not ran_and_passed) else None),
+                        verif_out or gate_err or clean_notes,
                         now_ts,
                         reviewed_attempt_id,
                     ),
@@ -1937,7 +1833,6 @@ class ProjectJobSpine:
                     now_ts,
                 ),
             )
-            self.graph._conn.commit()
             updated_wo = self._row_to_work_order(
                 self.graph._conn.execute("SELECT * FROM work_orders WHERE work_order_id = ?", (wo_id,)).fetchone()
             )
@@ -1957,6 +1852,75 @@ class ProjectJobSpine:
             "work_order": updated_wo,
             "task": task_dict,
         }
+
+    def complete_epic(self, tid):
+        """Roll up only verified children, then run the epic's own acceptance check."""
+        db = self.graph._conn
+
+        def snapshot():
+            parent = db.execute("SELECT * FROM job_tasks WHERE task_id=?", (tid,)).fetchone()
+            if parent["state"] not in ("READY", "IN_PROGRESS") or parent["assignee"] != "GEMMA_26B":
+                raise GateViolationError("Inactive epic")
+            self._assert_done_gate_locked(parent, rollup=True)
+            children = db.execute(
+                "SELECT t.task_id,t.active_attempt_id,a.status,a.verification_exit_code FROM job_tasks t "
+                "LEFT JOIN task_attempts a ON a.attempt_id=t.active_attempt_id AND a.task_id=t.task_id "
+                "WHERE t.parent_task_id=? ORDER BY t.task_id", (tid,)).fetchall()
+            if not children or any(c["status"] != "VERIFIED" or c["verification_exit_code"] != 0 for c in children):
+                raise GateViolationError("Every child needs an independently verified attempt")
+            return parent, [(r[0], r[1]) for r in children]
+
+        with self._immediate_tx():
+            parent, children = snapshot()
+            repo = self._assert_eligible(parent)
+            sha = repository_head(repo)
+        code, output = run_check(self.cfg, repo, sha, parent["acceptance_check"])
+        with self._immediate_tx():
+            current, fresh_children = snapshot()
+            if current["generation"] != parent["generation"] or children != fresh_children or repository_head(repo) != sha:
+                raise GateViolationError("Epic changed during verification")
+            now = time.time()
+            aid = "att_" + uuid.uuid4().hex[:12]
+            db.execute(
+                "INSERT INTO task_attempts(attempt_id,task_id,owner,lease_token,lease_expires_epoch,status,"
+                "context_snapshot_json,artifact_sha,verification_cmd,verification_exit_code,verification_output,"
+                "created_at_epoch,updated_at_epoch) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (aid, tid, "GEMMA-PRIME", uuid.uuid4().hex, now, "VERIFIED" if code == 0 else "FAILED",
+                 json.dumps({"children": children}), sha, parent["acceptance_check"], code, output, now, now))
+            db.execute("UPDATE job_tasks SET state=?,active_attempt_id=?,last_artifact=?,updated_at_epoch=?,"
+                       "completed_at_epoch=?,dependency_hold=0 WHERE task_id=?",
+                       ("DONE" if code == 0 else "BLOCKED", aid, sha, now, now if code == 0 else None, tid))
+            self._finish_runs(tid, code == 0, now)
+            if code == 0:
+                self._auto_unblock_dependents_locked(tid, now)
+            return "EPIC_VERIFIED" if code == 0 else "EPIC_CHECK_FAILED"
+
+    def focus(self, query):
+        """Use one explicit task or the most actionable leaf in an active project."""
+        requested = re.search(r"\bTSK-\d+\b", query.upper())
+        with self.graph._lock:
+            db = self.graph._conn
+            base = "SELECT t.* FROM job_tasks t JOIN projects p USING(project_id) WHERE p.status='ACTIVE' "
+            if requested:
+                row = db.execute(base + "AND t.task_id=?", (requested.group(),)).fetchone()
+            else:
+                row = db.execute(base +
+                    "AND t.state IN ('READY','IN_PROGRESS','VERIFYING') AND t.evidence_json IS NOT NULL "
+                    "AND NOT EXISTS(SELECT 1 FROM job_tasks child WHERE child.parent_task_id=t.task_id) "
+                    "ORDER BY t.state='VERIFYING' DESC,t.state='IN_PROGRESS' DESC,t.priority,t.created_at_epoch LIMIT 1"
+                ).fetchone()
+            if not row:
+                return None
+            parent = db.execute("SELECT task_id,title FROM job_tasks WHERE task_id=?",
+                                (row["parent_task_id"],)).fetchone()
+            calls = db.execute("SELECT stage,target,state,reply FROM pm_calls WHERE task_id=? AND generation=? "
+                               "ORDER BY updated DESC LIMIT 3", (row["task_id"], row["generation"])).fetchall()
+            return {"task_id": row["task_id"], "project_id": row["project_id"],
+                    "epic": dict(parent) if parent else None, "state": row["state"], "title": row["title"][:180],
+                    "requirements": (row["description"] or "")[:520], "check": (row["acceptance_check"] or "")[:200],
+                    "evidence": json.loads(row["evidence_json"] or "null"), "question": row["decision_question"],
+                    "dependencies": json.loads(row["depends_on_json"]),
+                    "agent_results": [dict(r, reply=(r["reply"] or "")[:360]) for r in calls]}
 
     def get_board_snapshot(self, *, project_id: Optional[str] = None) -> Dict[str, Any]:
         projects = self.list_projects(rescan=False)
@@ -2025,6 +1989,10 @@ class ProjectJobSpine:
             "project_name": row["project_name"] if "project_name" in keys else None,
             "project_branch": row["project_branch"] if "project_branch" in keys else None,
             "parent_task_id": row["parent_task_id"],
+            "evidence": json.loads(row["evidence_json"] or "null"),
+            "decision_question": row["decision_question"],
+            "generation": row["generation"],
+            "dependency_hold": bool(row["dependency_hold"]),
             "depends_on": json.loads(row["depends_on_json"] or "[]") if "depends_on_json" in keys else [],
             "title": str(row["title"]),
             "description": row["description"],

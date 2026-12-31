@@ -80,6 +80,28 @@ class GemmaOSService:
         self._deferred_close_requested = False
         self.coordinator.tool_harness.async_completion_hook = self._on_gemma_async_red_phone_dispatched
 
+        self.coordinator.tool_harness.herdr_bridge.delivery_allowed = self._delivery_allowed
+
+    def _delivery_allowed(self, caller, target):
+        if self._closed.is_set():
+            return False
+        if caller != "GEMMA-PULSE":
+            return True
+        ctrl = self.pulse.get_controls()
+        return ctrl["armed"] and not ctrl["paused"] and ctrl.get(target + "_enabled", False)
+
+    def _restore_delivery(self, row, pane, cid):
+        if row["caller"] == "GEMMA-PULSE":
+            # An uncertain send is insufficient proof to move the poll watermark.
+            if row["state"] == "QUEUED":
+                self.pulse.write_dispatch_cursor(pane, cid)
+                self.coordinator.tool_harness.herdr_bridge.journal.finish(cid, "CLOSED")
+            return
+        self._spawn_agent_reply_stream_watcher(
+            pane_id=pane, target=row["target"], call_id=cid,
+            clean_msg=row["wire_message"].partition("] ")[2], dispatch_epoch=row["updated"],
+            process_with_gemma=row["caller"] == "GEMMA-PRIME")
+
     def _refresh_herdr_cache_once(self) -> None:
         hb_tel = self.coordinator.tool_harness.herdr_bridge
         try:
@@ -158,6 +180,7 @@ class GemmaOSService:
                 return
             self._deferred_close_requested = False
         self._closed.set()
+        self.coordinator.tool_harness.herdr_bridge.shutdown_spool.set()
         self.coordinator.shutdown()
         if self._owns_graph:
             self.graph.close()
@@ -217,6 +240,7 @@ class GemmaOSService:
                             for t in recent_turns
                         )
                         if already:
+                            hb.journal.finish(call_id, "CLOSED")
                             return
                         if timed_out_slice:
                             # If an agent (like `agy`) finished rendering its reply and returned to its `>` prompt
@@ -304,10 +328,11 @@ class GemmaOSService:
                             elapsed_ms=float(exec_turn_meta.get("elapsed_ms", 0.0)),
                             tokens_per_sec=float(exec_turn_meta.get("tokens_per_sec", 0.0)),
                             salience_score=0.72 if gemma_processed_reply else 0.45,
-                            pinned_high_value=bool(gemma_processed_reply),
+                            pinned_high_value=False,
                             pipeline_timings=exec_turn_meta.get("pipeline_timings") if isinstance(exec_turn_meta.get("pipeline_timings"), dict) else None,
                         )
                         self.coordinator.ram_context.record_turn(rec, append_only_async=True)
+                        hb.journal.finish(call_id, "CLOSED")
                         if gemma_processed_reply and self.cfg.steward_postturn_digest_enabled:
                             self.coordinator.digest_completed_turn_async(rec)
                         return
@@ -472,7 +497,7 @@ class GemmaOSService:
             )
 
         if method == "pulse_pace_open_loops":
-            return self.pulse.pace_open_loops()
+            return self.pulse.pace_open_loops(should_abort)
 
         if method == "pulse_review_draft":
             res_d = self.pulse.review_draft(
@@ -825,6 +850,18 @@ class GemmaOSService:
                 )
             return self.coordinator.tool_harness.execute_tool(method, p, write_lease=lease)
 
+        if method in ("dashboard_task_create", "dashboard_task_update"):
+            # Dedicated local dashboard route. Neither model tools nor MCP expose operator authority.
+            args = {k: p[k] for k in ("title", "project_id", "parent_task_id", "depends_on", "priority",
+                    "description", "state", "assignee", "acceptance_check", "decision_question") if k in p}
+            if method == "dashboard_task_create":
+                task = self.coordinator.spine.create_task(**args, operator=True, actor="OPERATOR")
+            else:
+                task = self.coordinator.spine.update_task(p["task_id"], **args, note=p.get("note"),
+                                                          artifact_or_commit=p.get("artifact_or_commit"),
+                                                          operator=True, actor="OPERATOR")
+            return {"ok": True, "task": task}
+
         if method == "spine_board":
             if bool(p.get("rescan", False)):
                 self.coordinator.spine.scan_workspace_repos()
@@ -891,7 +928,7 @@ class GemmaOSService:
                 str(p["task_id"]),
                 owner=str(p.get("owner") or "AGY@HERDR"),
                 lease_ttl_sec=float(p.get("lease_ttl_sec", 1800.0)),
-                work_order_id=p.get("work_order_id"),
+                work_order_id=None,
             )
 
         if method == "task_renew_lease":
@@ -1141,6 +1178,7 @@ class UnixSocketDaemon:
         with _short_unix_socket_addr(self.socket_path) as bind_addr:
             self._server = _ThreadedUnixStreamServer(bind_addr, Handler)
         os.chmod(self.socket_path, 0o600)
+        svc.coordinator.tool_harness.herdr_bridge.resume_spool(svc._restore_delivery)
         t = threading.Thread(target=self._server.serve_forever, daemon=True)
         t.start()
         return t

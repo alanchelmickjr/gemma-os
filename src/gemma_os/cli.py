@@ -177,7 +177,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_submit = sub.add_parser("submit", help="Submit completed AGY@HERDR Work Order (-> VERIFYING for Gemma-Prime supervision)")
     p_submit.add_argument("work_order_id", help="WO-XXX or TSK-XXX")
     p_submit.add_argument("--summary", required=True, help="Verification & implementation summary")
-    p_submit.add_argument("--commit", default=None, help="Git commit SHA (auto-probed if omitted)")
+    p_submit.add_argument("--commit", required=True, help="Git commit SHA on main")
+    p_submit.add_argument("--lease-token", required=True, help="Token returned by claim")
 
     p_dash = sub.add_parser("dashboard", help="Launch Space-Edge Steampunk Command Deck & Telemetry Dashboard HTTP server")
     p_dash.add_argument("--host", default=None, help="Bind host (default from DASHBOARD_HOST)")
@@ -437,7 +438,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         _print_json(
             client.call(
                 "work_order_submit",
-                {"work_order_id": args.work_order_id, "summary": args.summary, "commit_sha": args.commit},
+                {"work_order_id": args.work_order_id, "summary": args.summary, "commit_sha": args.commit, "lease_token": args.lease_token},
             )
         )
     elif args.cmd == "red-phone":

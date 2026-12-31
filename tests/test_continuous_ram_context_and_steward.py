@@ -31,7 +31,8 @@ def _http_post_json(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
 
 class ContinuousRamContextAndStewardTest(unittest.TestCase):
     def setUp(self) -> None:
-        base_tmp = _VERIFIED_SSD_TMP if os.path.isdir(_VERIFIED_SSD_TMP) else os.environ.get("TMPDIR", "")
+        base_tmp = os.environ.get("GEMMA_OS_TMP_DIR") or _VERIFIED_SSD_TMP
+        self.assertTrue(os.path.realpath(base_tmp).startswith(os.path.dirname(_VERIFIED_SSD_TMP) + os.sep))
         self.assertTrue(base_tmp and os.path.isdir(base_tmp), "Verified SSD TMPDIR must exist")
         self.test_root = os.path.join(base_tmp, f"gos_ramctx_test_{os.getpid()}_{id(self)}")
         if os.path.exists(self.test_root):
@@ -216,7 +217,7 @@ class ContinuousRamContextAndStewardTest(unittest.TestCase):
 
             open_loops = svc.graph.list_open_loops()
             self.assertEqual(len(open_loops), 1)
-            self.assertIn("high-speed drive tomorrow", open_loops[0]["summary"])
+            self.assertEqual(open_loops[0]["summary"], "I need to buy you a new large high speed drive, I will order one tomorrow.")
 
             # Verify turn was pinned as high-value in both SQLite stream and resident Free-RAM bank
             pinned = svc.graph.list_dialogue_turns(limit=10, pinned_only=True)

@@ -560,17 +560,10 @@ class DashboardStateController:
             title = str(payload.get("title") or "").strip()
             if not title:
                 raise ValueError("Task title is required")
-            res = self.client.call(
-                "task_create",
-                {
-                    "title": title,
-                    "project_id": payload.get("project_id") or None,
-                    "priority": str(payload.get("priority") or "P1_HIGH"),
-                    "state": str(payload.get("state") or "READY"),
-                    "assignee": str(payload.get("assignee") or "GEMMA_26B"),
-                    "description": payload.get("description"),
-                },
-            )
+            args = dict(payload, title=title, assignee=payload.get("assignee") or "OPERATOR")
+            res = self.client.call("dashboard_task_create", args)
+            if not res.get("ok"):
+                raise ValueError(res.get("error") or "Task rejected")
             task = res.get("task") or res
             self._append_dash_log(f"Created Job Spine task {task.get('task_id')}: {title[:60]}")
             return self.client.call("spine_board", {"project_id": payload.get("filter_project_id")})
@@ -578,17 +571,9 @@ class DashboardStateController:
             tid = str(payload.get("task_id") or "").strip()
             if not tid:
                 raise ValueError("task_id is required")
-            self.client.call(
-                "task_update",
-                {
-                    "task_id": tid,
-                    "state": payload.get("state"),
-                    "priority": payload.get("priority"),
-                    "assignee": payload.get("assignee"),
-                    "note": payload.get("note"),
-                    "actor": "ALAN",
-                },
-            )
+            res = self.client.call("dashboard_task_update", dict(payload, task_id=tid))
+            if not res.get("ok"):
+                raise ValueError(res.get("error") or "Task update rejected")
             self._append_dash_log(f"Updated Job Spine task {tid} -> {payload.get('state')}")
             return self.client.call("spine_board", {"project_id": payload.get("filter_project_id")})
         if act == "assign_agy":
@@ -602,6 +587,8 @@ class DashboardStateController:
                     "project_id": payload.get("project_id"),
                 },
             )
+            if not res.get("ok"):
+                raise ValueError(res.get("error") or "Assignment rejected")
             wo = res.get("work_order") or {}
             self._append_dash_log(
                 f"Queued {wo.get('work_order_id')} ({wo.get('task_id')}) -> AGY@HERDR manual-read inbox"
@@ -609,7 +596,7 @@ class DashboardStateController:
             return self.client.call("spine_board", {"project_id": payload.get("filter_project_id")})
         if act == "approve_wo":
             wo_id = str(payload.get("work_order_id") or payload.get("task_id") or "").strip()
-            self.client.call(
+            res = self.client.call(
                 "work_order_review",
                 {
                     "work_order_id": wo_id,
@@ -617,6 +604,8 @@ class DashboardStateController:
                     "notes": payload.get("notes") or "Approved from Command Deck",
                 },
             )
+            if not res.get("approved"):
+                raise ValueError(res.get("error") or "Verification failed. Check the attempt log")
             self._append_dash_log(f"Approved Work Order {wo_id}")
             return self.client.call("spine_board", {"project_id": payload.get("filter_project_id")})
         raise ValueError(f"Unknown spine action '{act}'")

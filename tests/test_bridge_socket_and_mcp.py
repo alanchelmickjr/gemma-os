@@ -132,7 +132,9 @@ class BidirectionalSocketMcpAndSubagentTest(unittest.TestCase):
         self.assertIn("gemma_consult_architect", tool_names)
 
         status_payload = json.loads(lines[3]["result"]["content"][0]["text"])
-        self.assertEqual(len(status_payload["open_loops"]), 1)
+        self.assertTrue(lines[2]["result"]["isError"])
+        self.assertNotIn("gemma_work_order_review", tool_names)
+        self.assertEqual(len(status_payload["open_loops"]), 0)
 
         # 2. Content-Length framed JSON-RPC request
         cl_body = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}).encode("utf-8")

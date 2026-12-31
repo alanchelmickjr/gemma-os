@@ -27,7 +27,8 @@ _VERIFIED_SSD_TMP = "/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/dexter-wo
 
 class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
     def setUp(self) -> None:
-        base_tmp = _VERIFIED_SSD_TMP if os.path.isdir(_VERIFIED_SSD_TMP) else os.environ.get("TMPDIR", "")
+        base_tmp = os.environ.get("GEMMA_OS_TMP_DIR") or _VERIFIED_SSD_TMP
+        self.assertTrue(os.path.realpath(base_tmp).startswith(os.path.dirname(_VERIFIED_SSD_TMP) + os.sep))
         self.assertTrue(base_tmp and os.path.isdir(base_tmp), "Verified SSD TMPDIR must exist")
         self.test_root = os.path.join(base_tmp, f"gos_rp_sec_attn_{os.getpid()}_{id(self)}")
         if os.path.exists(self.test_root):
@@ -349,6 +350,31 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
         self.assertEqual(len(attempts), 1)
         self.assertEqual(hb.list_red_phone_history()[-1]["status"], "SPOOL_DELIVERY_UNCONFIRMED")
 
+    def test_restart_restores_queued_watcher_and_never_replays_uncertain_send(self):
+        states = {"codex": "blocked"}
+        first, sent, _ = self._spool_bridge(states)
+        with mock.patch.object(first, "_ensure_spool_worker"):
+            queued = first.call_red_phone("check this decision", target="codex", on_delivered_cb=lambda *_: None)
+            cid = queued["call_id"]
+        second, delivered, _ = self._spool_bridge(states)
+        duplicate = second.call_red_phone("check this decision", target="codex")
+        self.assertEqual(duplicate["coalesced_into"], cid)
+        self.assertEqual(sent, [])
+        states["codex"] = "done"
+        resumed = []
+        second.resume_spool(lambda row, pane, call: resumed.append((pane, call)))
+        second._spool_worker.join(5)
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(resumed, [("pane-codex", cid)])
+        second.journal.finish(cid, "UNCERTAIN")
+        third, retried, _ = self._spool_bridge(states)
+        third.resume_spool(lambda row, pane, call: resumed.append((pane, call)))
+        self.assertEqual(len(resumed), 2)
+        self.assertEqual(retried, [])
+        self.assertIn(cid, third.get_spool_summary()["uncertain_call_ids"])
+        third.journal.finish(cid, "CLOSED")
+        self.assertFalse(third.journal.pending())
+
     def test_long_running_agent_keeps_queued_call_past_retry_deadline(self) -> None:
         states = {"claude": "working"}
         hb, sent, observed = self._spool_bridge(states)
@@ -515,7 +541,7 @@ class RedPhoneSecurityAndAttentionTuningTest(unittest.TestCase):
                 ]
             }
             dig = svc.coordinator.digest_completed_turn(
-                {"turn_id": 1, "user_text": "raw noisy user draft text", "reply_text": "Will do."},
+                {"turn_id": 1, "user_text": "Remember to verify Tailnet ACL isolation for coffee-shop port 8095 tomorrow.", "reply_text": "Will do."},
                 pre_ingested_node_id=pre_id,
             )
             self.assertEqual(dig["delta_action"], "REFINE_AND_REINDEX")

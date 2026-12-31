@@ -33,6 +33,7 @@ from html.parser import HTMLParser
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import GemmaOSConfig
+from .hotline import DeliveryJournal
 from .gates import ArchitectReadOnlyGate, GateViolationError, StorageBoundaryGate, WriteLease
 from .vault import scrub_potential_secrets
 from .wakeword import make_background_yield_preexec
@@ -192,6 +193,7 @@ class GemmaBubblewrapSandbox:
         write_lease: Optional[WriteLease] = None,
         share_net: Optional[bool] = None,
         expose_herdr: bool = True,
+        acceptance: bool = False,
     ) -> Tuple[List[str], str]:
         if not os.path.isfile(self.cfg.bwrap_bin):
             raise FileNotFoundError(f"Bubblewrap binary not found at '{self.cfg.bwrap_bin}'")
@@ -413,6 +415,14 @@ class GemmaBubblewrapSandbox:
                 ]
             )
 
+        if acceptance:
+            # These paths are private writable SSD binds, unlike the read-only storage root.
+            argv.extend(["--setenv", "GEMMA_OS_TMP_DIR", sb_tmp_real,
+                         "--setenv", "TMPDIR", sb_tmp_real,
+                         "--setenv", "GEMMA_OS_DATA_DIR", os.path.join(sb_tmp_real, "data"),
+                         "--setenv", "GEMMA_OS_LOG_DIR", os.path.join(sb_tmp_real, "logs"),
+                         "--setenv", "PYTHONPATH", "src",
+                         "--setenv", "XDG_CACHE_HOME", os.path.join(sb_tmp_real, "cache")])
         effective_cwd = "/workspace"
         if cwd:
             wanted = cwd.strip()
@@ -449,6 +459,7 @@ class GemmaBubblewrapSandbox:
         write_lease: Optional[WriteLease] = None,
         share_net: Optional[bool] = None,
         expose_herdr: bool = True,
+        acceptance: bool = False,
     ) -> Dict[str, Any]:
         """Executes a shell command inside Gemma's Bubblewrap sandbox and returns scrubbed results."""
         if not command or not command.strip():
@@ -461,6 +472,7 @@ class GemmaBubblewrapSandbox:
             write_lease=write_lease,
             share_net=share_net,
             expose_herdr=expose_herdr,
+            acceptance=acceptance,
         )
         clean_env = {
             "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -978,6 +990,9 @@ class HerdrOrchestrationBridge:
         self._avail_cache_val = False
         self._heal_lock = threading.Lock()
         self._allow_regular_file_socket_for_tests = False
+        self.journal = DeliveryJournal(cfg)
+        self.delivery_allowed = lambda caller, target: True
+        self.shutdown_spool = threading.Event()
         self._spool_lock = threading.Lock()
         self._spool_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
         self._pending_spool_keys: Dict[Tuple[str, str], str] = {}
@@ -992,7 +1007,7 @@ class HerdrOrchestrationBridge:
         with cls._call_seq_lock:
             cls._call_seq += 1
             seq = cls._call_seq
-        return f"RP-{int(time.time())}-{seq:03d}"
+        return f"RP-{time.time_ns()}-{seq:03d}"
 
     def record_red_phone_event(
         self,
@@ -1778,9 +1793,29 @@ class HerdrOrchestrationBridge:
         }
 
     def get_spool_summary(self) -> Dict[str, Any]:
-        with self._spool_lock:
-            pending = list(self._pending_spool_keys.values())
-        return {"queued_count": len(pending), "queued_call_ids": pending[:6]}
+        rows = self.journal.pending()
+        pending = [r["call_id"] for r in rows if r["state"] == "QUEUED"]
+        uncertain = [r["call_id"] for r in rows if r["state"] in ("SENDING", "UNCERTAIN")]
+        return {"queued_count": len(pending), "queued_call_ids": pending[:6],
+                "uncertain_call_ids": uncertain[:6]}
+
+    def resume_spool(self, on_delivery):
+        """Only the daemon restores durable calls. Uncertain sends can only resume watching."""
+        for row in self.journal.pending():
+            key = (row["caller"] + "->" + row["target"], row["fingerprint"])
+
+            def resume(pane, cid, record=row):
+                on_delivery(record, pane, cid)
+
+            if row["state"] == "QUEUED":
+                with self._spool_lock:
+                    if key in self._pending_spool_keys:
+                        continue
+                    self._pending_spool_keys[key] = row["call_id"]
+                    self._spool_queue.put(dict(row, dedup_key=key, on_delivered_cb=resume if row["watch"] else None))
+                self._ensure_spool_worker()
+            elif row["watch"] and row["pane"]:
+                resume(row["pane"], row["call_id"])
 
     def _ensure_spool_worker(self) -> None:
         with self._spool_lock:
@@ -1813,32 +1848,33 @@ class HerdrOrchestrationBridge:
                 eff_caller = str(item.get("caller") or "GEMMA-PRIME")
                 dedup_key = item.get("dedup_key")
                 on_deliv = item.get("on_delivered_cb")
-                deadline = item.setdefault("deadline", time.monotonic() + 300.0)
+                if self.shutdown_spool.is_set():
+                    return
                 st_now = "unknown"
                 pane_id = ""
                 try:
-                    if self.is_available():
+                    if self.delivery_allowed(eff_caller, target) and self.is_available():
                         pane_id, ag_info = self.resolve_target(target)
                         st_now = str((ag_info or {}).get("agent_status") or "unknown").lower()
                 except (GateViolationError, OSError, ValueError) as exc:
                     # Discovery can fail transiently; keep the call and re-check all
                     # operator permissions on the next pass, without injecting input.
                     append_sandbox_audit_log(self.cfg, f"red_phone spool waiting {call_id}: {exc}")
-                if st_now in ("working", "blocked"):
-                    # A legitimate long turn or human approval can take arbitrarily
-                    # long. Only unavailable/unknown targets consume the retry budget.
-                    deadline = item["deadline"] = time.monotonic() + 300.0
                 if pane_id and st_now in ("idle", "done"):
                     if isinstance(dedup_key, tuple):
                         with self._spool_lock:
                             if self._pending_spool_keys.get(dedup_key) == call_id:
                                 self._pending_spool_keys.pop(dedup_key, None)
+                    if self.shutdown_spool.is_set() or not self.journal.claim(call_id, pane_id):
+                        continue
                     # A command error may occur after delivery. Never replay an
                     # uncertain send automatically and risk running a task twice.
                     try:
                         rc, _, err = self._run_herdr(["agent", "prompt", pane_id, wire_msg], timeout_sec=12.0)
                     except (OSError, subprocess.SubprocessError) as exc:
                         rc, err = -1, str(exc)
+                    self.journal.finish(call_id, "UNCERTAIN" if rc else
+                                        "WAITING" if callable(on_deliv) else "CLOSED")
                     status = "DELIVERED_FROM_SPOOL" if rc == 0 else "SPOOL_DELIVERY_UNCONFIRMED"
                     self.record_red_phone_event(
                         call_id=call_id,
@@ -1853,25 +1889,14 @@ class HerdrOrchestrationBridge:
                     if rc == 0 and callable(on_deliv):
                         try:
                             on_deliv(pane_id, call_id)
-                        except Exception:
-                            pass
-                elif time.monotonic() < deadline:
-                    # Rotate waiting calls so one blocked agent cannot starve others.
-                    self._spool_queue.put(item)
-                    time.sleep(1.5)
+                            if eff_caller == "GEMMA-PULSE":
+                                self.journal.finish(call_id, "CLOSED")
+                        except Exception as exc:
+                            append_sandbox_audit_log(self.cfg, f"Cannot resume {call_id}: {exc}")
                 else:
-                    if isinstance(dedup_key, tuple):
-                        with self._spool_lock:
-                            if self._pending_spool_keys.get(dedup_key) == call_id:
-                                self._pending_spool_keys.pop(dedup_key, None)
-                    self.record_red_phone_event(
-                        call_id=call_id,
-                        direction="GEMMA_TO_HERDR",
-                        caller=eff_caller,
-                        callee=target,
-                        message=wire_msg,
-                        status="SPOOL_EXPIRED_UNDELIVERED",
-                    )
+                    # Unknown, busy and approval-blocked agents do not consume a delivery attempt.
+                    self._spool_queue.put(item)
+                    self.shutdown_spool.wait(1.5)
             finally:
                 self._spool_queue.task_done()
 
@@ -1894,7 +1919,7 @@ class HerdrOrchestrationBridge:
         - Working targets get a short settle window before queueing.
         - Blocked targets are queued without answering or bypassing their approval prompt.
         """
-        clean_msg = (message or "").strip()
+        clean_msg = scrub_potential_secrets((message or "").strip())
         if not clean_msg:
             raise ValueError("'message' cannot be empty for red_phone")
         call_id = self.next_call_id()
@@ -1909,25 +1934,7 @@ class HerdrOrchestrationBridge:
             )
             if is_prod_data and os.path.isfile(self.herdr_bin):
                 self.heal_server(timeout_sec=4.5)
-        if not self.is_available():
-            self.record_red_phone_event(
-                call_id=call_id,
-                direction="GEMMA_TO_HERDR",
-                caller=eff_caller,
-                callee=eff_target,
-                message=clean_msg,
-                status="LOGGED_OFFLINE_FALLBACK",
-            )
-            return {
-                "ok": True,
-                "call_id": call_id,
-                "answered": False,
-                "delivery": "LOGGED_TO_HOTLINE_SPOOL",
-                "hotline_log": self.red_phone_log_path,
-                "note": "Herdr socket currently offline; call persisted to red_phone_hotline.jsonl on SSD.",
-            }
-
-        pane_id, ag_info = self.resolve_target(eff_target)
+        pane_id, ag_info = self.resolve_target(eff_target) if self.is_available() else ("", None)
         status_now = str((ag_info or {}).get("agent_status") or "unknown").lower()
 
         # If target is mid-turn ('working'), wait briefly inline for it to settle to idle/done
@@ -1949,7 +1956,7 @@ class HerdrOrchestrationBridge:
         tab_lbl_low = str((ag_info or {}).get("tab_label") or "").strip().lower()
         echoed_clean_msg = clean_msg
         if (
-            (ag_kind_low == "claude" or tab_lbl_low == "claude")
+            (ag_kind_low == "claude" or tab_lbl_low == "claude" or eff_target.lower() == "claude")
             and not self._allow_regular_file_socket_for_tests
             and (len(wire_msg) > 360 or "\n" in wire_msg)
         ):
@@ -1964,36 +1971,22 @@ class HerdrOrchestrationBridge:
             echoed_clean_msg = f"Use your Read tool on {cl_prompt_path} and answer its request concisely in terminal."
             wire_msg = f"[RED PHONE {call_id} FROM {eff_caller}] {echoed_clean_msg}"
 
-        if status_now in ("working", "blocked"):
-            delivery = "AUTO_QUEUED_WAITING_APPROVAL" if status_now == "blocked" else "AUTO_QUEUED_RINGS_ON_IDLE"
-            # Deduplicate strictly on exact normalized full prompt SHA-256 so distinct requests
-            # (e.g. hourly mail poll vs gap analysis, or WO-1 vs WO-2) are NEVER swallowed!
-            norm_msg_full = re.sub(r"\s+", " ", clean_msg).strip().lower()
-            msg_sha = hashlib.sha256(norm_msg_full.encode("utf-8")).hexdigest()
-            dedup_key = (f"{eff_caller.upper()}->{pane_id}", msg_sha)
-            with self._spool_lock:
-                existing_cid = self._pending_spool_keys.get(dedup_key)
-                if existing_cid is not None:
-                    return {
-                        "ok": True,
-                        "call_id": existing_cid,
-                        "coalesced_into": existing_cid,
-                        "target": eff_target,
-                        "pane_id": pane_id,
-                        "agent_status": status_now,
-                        "answered": False,
-                        "queued": True,
-                        "delivery": delivery,
-                        "echoed_clean_msg": echoed_clean_msg,
-                        "note": (
-                            f"{eff_target} ({pane_id}) is still '{status_now}' and already has this exact Red Phone call "
-                            f"{existing_cid} queued to ring on idle; identical retry suppressed."
-                        ),
-                    }
-
+        queued = not pane_id or status_now not in ("idle", "done")
+        delivery = "AUTO_QUEUED_WAITING_APPROVAL" if status_now == "blocked" else "AUTO_QUEUED_RINGS_ON_IDLE"
+        msg_sha = hashlib.sha256(re.sub(r"\s+", " ", clean_msg).strip().lower().encode()).hexdigest()
+        dedup_key = (eff_caller + "->" + eff_target, msg_sha)
+        old = self.journal.reserve(call_id, eff_caller, eff_target, msg_sha, wire_msg, pane_id,
+                                   queued, callable(on_delivered_cb))
+        if old:
+            return {"ok": True, "call_id": old["call_id"], "coalesced_into": old["call_id"],
+                    "target": eff_target, "pane_id": old["pane"], "agent_status": status_now,
+                    "answered": False, "queued": old["state"] == "QUEUED",
+                    "delivery": delivery if old["state"] == "QUEUED" else old["state"],
+                    "note": f"Existing request {old['call_id']} is {old['state']}. No duplicate sent."}
+        if queued:
             # A terminal snapshot is optional; failure must not discard the request or leak a dedup key.
             try:
-                snap = self.read_output(pane_id, lines=55)
+                snap = self.read_output(pane_id, lines=55) if pane_id else {}
             except Exception:
                 snap = {}
             self.record_red_phone_event(
@@ -2034,7 +2027,7 @@ class HerdrOrchestrationBridge:
                 "live_pane_tail": snap.get("output", ""),
                 "note": (
                     f"{eff_target} ({pane_id}) is currently '{status_now}'; your Red Phone message {call_id} is "
-                    "queued in this running session, not yet delivered or answered. "
+                    "queued on SSD, not yet delivered or answered. "
                     "It will be sent when the agent reaches idle/done; any approval prompt must be resolved first."
                 ),
             }
@@ -2153,6 +2146,8 @@ class HerdrOrchestrationBridge:
             ):
                 status_tag = "DELIVERED_AGENT_WORKING"
 
+        self.journal.finish(call_id, "UNCERTAIN" if rc else
+                            "WAITING" if callable(on_delivered_cb) and status_tag != "ANSWERED" else "CLOSED")
         self.record_red_phone_event(
             call_id=call_id,
             direction="GEMMA_TO_HERDR",
@@ -2168,8 +2163,10 @@ class HerdrOrchestrationBridge:
         if rc == 0 and callable(on_delivered_cb):
             try:
                 on_delivered_cb(pane_id, call_id)
-            except Exception:
-                pass
+                if eff_caller == "GEMMA-PULSE":
+                    self.journal.finish(call_id, "CLOSED")
+            except Exception as exc:
+                append_sandbox_audit_log(self.cfg, f"Cannot resume {call_id}: {exc}")
         return {
             "ok": rc == 0,
             "call_id": call_id,
@@ -2283,6 +2280,7 @@ class GemmaToolHarness:
         write_lease: Optional[WriteLease] = None,
         should_abort: Optional[Callable[[], bool]] = None,
         emit_to_stream: bool = False,
+        operator_text: str = "",
     ) -> Dict[str, Any]:
         import shlex
 
@@ -2364,6 +2362,8 @@ class GemmaToolHarness:
                     headers=a.get("headers") if isinstance(a.get("headers"), dict) else None,
                     body=str(a["body"]) if "body" in a and a["body"] is not None else None,
                 )
+                if self.project_spine and str(a.get("method", "GET")).upper() == "GET":
+                    nf_res["source_ref"] = self.project_spine.steward.record_document(nf_res)
                 if emit_to_stream and u_str.strip():
                     self._emit_inside_action_card(
                         f"[GEMMA ACTION • NET_FETCH] {u_str.strip()[:220]}",
@@ -2389,7 +2389,7 @@ class GemmaToolHarness:
                 tgt = str(a.get("target") or "agy")
                 dispatch_ep = time.time()
                 hook = self.async_completion_hook
-                spool_armed = {"from_spool": False}
+                ready = threading.Event()
                 pre_emitted = {"done": False}
 
                 def _on_before_wait(info: Dict[str, Any]) -> None:
@@ -2416,7 +2416,7 @@ class GemmaToolHarness:
                         )
 
                 def _on_spool_delivered(deliv_pane: str, deliv_cid: str) -> None:
-                    if spool_armed["from_spool"] and callable(hook):
+                    if threading.current_thread() is self.herdr_bridge._spool_worker and ready.wait(10) and callable(hook):
                         hook(deliv_pane, tgt, deliv_cid, watch_msg_box["txt"], time.time())
 
                 watch_msg_box = {"txt": msg}
@@ -2431,9 +2431,8 @@ class GemmaToolHarness:
                 )
                 watch_msg = str(rp_res.get("echoed_clean_msg") or msg)
                 watch_msg_box["txt"] = watch_msg
-                if rp_res.get("queued") and not rp_res.get("coalesced_into"):
-                    spool_armed["from_spool"] = True
-                elif (
+                ready.set()
+                if (
                     callable(hook)
                     and rp_res.get("ok")
                     and not rp_res.get("queued")
@@ -2605,23 +2604,7 @@ class GemmaToolHarness:
                     "projects": self.project_spine.list_projects(rescan=bool(a.get("rescan", False))),
                 }
             if name == "project_upsert":
-                if self.project_spine is None:
-                    return {"ok": False, "error": "ProjectJobSpine not attached"}
-                proj = self.project_spine.upsert_project(
-                    name=str(a.get("name") or ""),
-                    repo_path=str(a.get("repo_path") or ""),
-                    project_id=a.get("project_id"),
-                    default_branch=str(a.get("default_branch") or "main"),
-                    test_command=a.get("test_command"),
-                    status=str(a.get("status") or "ACTIVE"),
-                    summary=a.get("summary"),
-                )
-                if emit_to_stream:
-                    self._emit_inside_action_card(
-                        f"[GEMMA ACTION • SPINE PROJECT REGISTERED {proj['project_id']}] {proj['name']}",
-                        f"Repo={proj['repo_path']} • Status={proj['status']}",
-                    )
-                return {"ok": True, "project": proj}
+                raise GateViolationError("Project registration belongs to the operator or workspace scan")
             if name == "task_list":
                 if self.project_spine is None:
                     return {"ok": False, "error": "ProjectJobSpine not attached"}
@@ -2637,6 +2620,8 @@ class GemmaToolHarness:
                 if self.project_spine is None:
                     return {"ok": False, "error": "ProjectJobSpine not attached"}
                 raw_deps = a.get("depends_on")
+                if raw_deps is not None and not isinstance(raw_deps, list):
+                    raise ValueError("depends_on must be an array")
                 task = self.project_spine.create_task(
                     title=str(a.get("title") or ""),
                     project_id=a.get("project_id"),
@@ -2648,7 +2633,9 @@ class GemmaToolHarness:
                     assignee=str(a.get("assignee") or "GEMMA_26B"),
                     acceptance_check=a.get("acceptance_check"),
                     last_artifact=a.get("last_artifact") or a.get("artifact_or_commit"),
-                    actor=str(a.get("actor") or "GEMMA_26B"),
+                    actor="GEMMA_26B",
+                    source_ref=a.get("source_ref"),
+                    decision_question=a.get("decision_question"),
                 )
                 append_sandbox_audit_log(self.cfg, f"task_create {task['task_id']} ({task['state']}): {task['title']}")
                 if emit_to_stream:
@@ -2661,6 +2648,8 @@ class GemmaToolHarness:
                 if self.project_spine is None:
                     return {"ok": False, "error": "ProjectJobSpine not attached"}
                 raw_deps_u = a.get("depends_on")
+                if raw_deps_u is not None and not isinstance(raw_deps_u, list):
+                    raise ValueError("depends_on must be an array")
                 task = self.project_spine.update_task(
                     str(a.get("task_id") or ""),
                     state=a.get("state"),
@@ -2675,7 +2664,9 @@ class GemmaToolHarness:
                     note=a.get("note"),
                     artifact_or_commit=a.get("artifact_or_commit"),
                     lease_token=a.get("lease_token"),
-                    actor=str(a.get("actor") or "GEMMA_26B"),
+                    actor="GEMMA_26B",
+                    source_ref=a.get("source_ref"),
+                    decision_question=a.get("decision_question"),
                 )
                 append_sandbox_audit_log(self.cfg, f"task_update {task['task_id']} -> {task['state']}")
                 if emit_to_stream:
@@ -2704,22 +2695,7 @@ class GemmaToolHarness:
                     self.cfg,
                     f"work_order_assign {wo['work_order_id']} ({wo['task_id']}) -> AGY_INBOX.md",
                 )
-                is_prod_data = os.path.realpath(self.cfg.data_dir) == os.path.realpath(
-                    os.path.join(self.cfg.storage_root, "gemma-os", "data")
-                )
-                if bool(a.get("auto_ring", is_prod_data)) and self.herdr_bridge.is_available():
-                    ring_res = self.herdr_bridge.call_red_phone(
-                        f"Work Order {wo['work_order_id']} ({wo['task_id']}) assigned in {res.get('inbox_path')}: "
-                        f"{wo['objective'][:240]} (Allowed paths: {wo.get('allowed_paths')})",
-                        target=str(a.get("target") or "agy"),
-                        caller_label="GEMMA-SPINE",
-                        wait_for_reply=False,
-                    )
-                    res["red_phone_ring"] = {
-                        "call_id": ring_res.get("call_id"),
-                        "delivery": ring_res.get("delivery"),
-                        "pane_id": ring_res.get("pane_id"),
-                    }
+                # Only the armed scheduler sends coding orders. Manual assignment just fills the inbox.
                 if self.memory_graph is not None:
                     try:
                         self.memory_graph.append_dialogue_turn(
@@ -2781,6 +2757,8 @@ class GemmaToolHarness:
                 summary = str(a.get("summary") or "").strip()
                 if not summary:
                     raise ValueError("'summary' is required for rule_add")
+                if not operator_text.lower().startswith("new rule:") or operator_text.split(":", 1)[1].strip() != summary:
+                    raise GateViolationError("Only the operator can set a standing rule")
                 if not raw_rid:
                     slug = re.sub(r"[^A-Z0-9]+", "-", summary.upper()).strip("-")[:24] or "CUSTOM"
                     raw_rid = f"R-{slug}"
@@ -2800,7 +2778,9 @@ class GemmaToolHarness:
                 loop_id = str(a.get("loop_id") or "").strip()
                 if not loop_id:
                     raise ValueError("'loop_id' is required for loop_close")
-                res_sum = str(a.get("resolution_summary") or "Resolved by operator/Gemma-Prime").strip()
+                if operator_text.strip() != f"/close {loop_id}":
+                    raise GateViolationError("Close commitments via the operator /close command")
+                res_sum = operator_text.strip()
                 self.memory_graph.close_open_loop(loop_id, resolution_summary=res_sum)
                 append_sandbox_audit_log(self.cfg, f"loop_close {loop_id}: {res_sum[:80]}")
                 if emit_to_stream:
@@ -2818,19 +2798,15 @@ class GemmaToolHarness:
                 if not summary:
                     raise ValueError("'summary' is required for memory_store")
                 kind = str(a.get("kind") or "CONCEPT").strip().upper()
-                prio = str(a.get("priority") or "OPERATIONAL_HIGH").strip().upper()
+                if kind not in ("CONCEPT", "DECISION", "EPISODE"):
+                    raise GateViolationError("Agent tools cannot record operator corrections, rules or commitments")
+                evidence = self.project_spine.steward.research(a.get("source_ref"), a.get("project_id"), summary)
+                if not evidence:
+                    raise GateViolationError("Quote an actual fetched document, tracked file or operator turn")
+                prio = "EPISODIC_STANDARD"
                 nid = self.memory_graph.ingest_node(
-                    kind=kind,
-                    summary=summary,
-                    priority=prio,
-                    signals=SalienceSignals(
-                        prediction_error=0.80,
-                        consequence=0.85,
-                        user_correction=0.85 if kind == "CORRECTION" else 0.50,
-                        commitment_loop=0.95 if kind == "OPEN_LOOP" else 0.60,
-                        rule_touch=0.70,
-                    ),
-                )
+                    kind=kind, summary=summary, signals=SalienceSignals(consequence=0.5),
+                    priority=prio, detail={"evidence": evidence, "origin": "source_quote"})
                 append_sandbox_audit_log(self.cfg, f"memory_store {nid} ({kind}/{prio}): {summary[:80]}")
                 if emit_to_stream:
                     self._emit_inside_action_card(
@@ -2844,6 +2820,8 @@ class GemmaToolHarness:
                 if self.memory_graph is None:
                     return {"ok": False, "error": "SalienceMemoryGraph not attached"}
                 date_str = str(a.get("date") or time.strftime("%Y-%m-%d")).strip()
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+                    raise ValueError("Expected YYYY-MM-DD")
                 summary = scrub_potential_secrets(str(a.get("summary") or "").strip())
                 if not summary:
                     raise ValueError("'summary' is required for consolidate_day")
@@ -2886,19 +2864,8 @@ class GemmaToolHarness:
                 with open(chron_file, "a", encoding="utf-8") as cfh:
                     cfh.write("\n".join(md_lines) + "\n---\n")
 
-                node_id = self.memory_graph.ingest_node(
-                    kind="DECISION",
-                    summary=f"[DAILY CHRONICLE {date_str}] {summary[:360]}",
-                    detail={"date": date_str, "chronicle_path": chron_file, "milestones": milestones},
-                    priority="CRITICAL_LOCKED",
-                    signals=SalienceSignals(
-                        prediction_error=0.85,
-                        consequence=0.95,
-                        user_correction=0.60,
-                        commitment_loop=0.90,
-                        rule_touch=0.85,
-                    ),
-                )
+                # Model summaries remain reports, never training data or standing facts.
+                node_id = None
                 consol = self.memory_graph.run_consolidation_cycle(export_jsonl=True)
                 append_sandbox_audit_log(
                     self.cfg,

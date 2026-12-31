@@ -1889,6 +1889,24 @@
             <button class="brass-btn" onclick="createSpineTask()" title="Add task to Job Spine">+ TASK</button>
             <button class="brass-btn ghost" onclick="rescanWorkspaceRepos()" title="Refresh gemma-os git branch &amp; HEAD SHA">&#8635;</button>
           </div>
+          <details id="pmBrief" style="padding:4px 8px;overflow:auto;max-height:52%">
+            <summary style="cursor:pointer">Task details and acceptance</summary>
+            <div style="display:grid;gap:4px;padding:6px 0">
+              <select class="brass-field" id="pmOwner" aria-label="Task type">
+                <option value="OPERATOR">Manual task</option>
+                <option value="FRONTIER_SUBAGENT">Coding task for AGY</option>
+                <option value="GEMMA_26B">Epic for Gemma</option>
+              </select>
+              <textarea class="brass-field" id="pmDesc" placeholder="Requirements"></textarea>
+              <input class="brass-field" id="pmCheck" placeholder="Acceptance command in a clean checkout">
+              <input class="brass-field" id="pmQuestion" placeholder="Decision for Codex before coding (optional)">
+              <input class="brass-field" id="pmParent" placeholder="Parent epic ID">
+              <input class="brass-field" id="pmDeps" placeholder="Prerequisite IDs separated by commas">
+              <small>Saving confirms these requirements. Coding tasks and epics need a project, description and check. Pulse must be armed for automatic dispatch.</small>
+              <button class="brass-btn" onclick="createSpineTask()" id="pmSave">Save task</button>
+              <button class="fold-btn" onclick="editBrief()">Clear</button>
+            </div>
+          </details>
           <div class="scroll-pane" id="spineBoardList"></div>
         </div>
 
@@ -2743,7 +2761,27 @@
     if (data.ok && data.result && data.result.pulse) renderPulseControlsAndBoard(data.result.pulse);
   }
 
+  let pmTasks = [], editingTask = null;
+  function editBrief(id) {
+    const task = pmTasks.find(t => t.task_id === id) || {};
+    editingTask = task.task_id || null;
+    document.getElementById("pmBrief").open = !!id;
+    document.getElementById("pmSave").textContent = id ? "Confirm " + id : "Save task";
+    document.getElementById("inSpineTaskTitle").value = task.title || "";
+    document.getElementById("pmOwner").value = task.assignee || "OPERATOR";
+    document.getElementById("pmDesc").value = task.description || "";
+    document.getElementById("pmCheck").value = task.acceptance_check || "";
+    document.getElementById("pmQuestion").value = task.decision_question || "";
+    document.getElementById("pmParent").value = task.parent_task_id || "";
+    document.getElementById("pmDeps").value = (task.depends_on || []).join(", ");
+    if (id) {
+      document.getElementById("selSpineProject").value = task.project_id || "";
+      document.getElementById("selSpinePrio").value = task.priority;
+    }
+  }
+
   function renderSpineBoard(board) {
+    pmTasks = board.tasks || [];
     if (!board) return;
     const sel = document.getElementById("selSpineProject");
     const curVal = sel ? sel.value : "";
@@ -2786,16 +2824,25 @@
       let actionBtns = "";
       if (isDone) {
         actionBtns = `<button class="fold-btn" onclick="setSpineTaskState('${escHtml(t.task_id)}','READY')">&#8634; REOPEN</button>`;
-      } else if (st === "VERIFYING" && wo) {
-        actionBtns = `<button class="fold-btn" onclick="approveSpineWorkOrder('${escHtml(wo.work_order_id)}')" title="Approve submitted AGY@HERDR work">&#10003; APPROVE</button>`;
       } else {
-        if (!wo || wo.status === "APPROVED") {
-          actionBtns += `<button class="fold-btn" onclick="assignTaskToAgy('${escHtml(t.task_id)}')" title="Queue Work Order into AGY_INBOX.md for manual read in herdr">&#8594; AGY</button> `;
+        const cmd = (label, fn) => '<button class="fold-btn" onclick="' + fn + '">' + label + '</button> ';
+        const ident = "'" + escHtml(t.task_id) + "'";
+        const move = state => "setSpineTaskState(" + ident + ",'" + state + "')";
+        if (st === "VERIFYING" && wo) {
+          actionBtns += cmd("VERIFY", "approveSpineWorkOrder('" + escHtml(wo.work_order_id) + "')");
+        } else if (!wo || wo.status === "APPROVED") {
+          actionBtns += cmd("EDIT", "editBrief(" + ident + ")");
+          if (t.assignee === "OPERATOR" && !t.acceptance_check) actionBtns += cmd("DONE", move("DONE"));
+          if (t.assignee === "FRONTIER_SUBAGENT" && st === "READY" && t.evidence && !t.decision_question)
+            actionBtns += cmd("QUEUE", "assignTaskToAgy(" + ident + ")");
         } else {
-          actionBtns += `<button class="fold-btn" onclick="copyHerdrInstruction('${escHtml(wo.work_order_id)}','${escHtml(t.task_id)}')" title="Copy manual-read instruction for herdr window">COPY HERDR</button> `;
+          actionBtns += cmd("COPY", "copyHerdrInstruction('" + escHtml(wo.work_order_id) + "'," + ident + ")");
         }
-        actionBtns += `<button class="fold-btn" onclick="setSpineTaskState('${escHtml(t.task_id)}','DONE')" title="Mark task DONE">&#10003;</button>`;
+        actionBtns += st === "BLOCKED" ? cmd("RESUME", move("READY")) : cmd("HOLD", move("BLOCKED"));
       }
+      const evidence = t.evidence ? t.evidence.origin : (t.assignee === "OPERATOR" ? "" : "Needs evidence");
+      const findings = (t.pm_calls || []).map(c => [c.stage, c.state, c.reply].filter(Boolean).join(" · "));
+      const pmLine = [evidence, t.decision_question, ...findings].filter(Boolean).map(escHtml).join("<br>");
 
       let runLine = "";
       if (run && run.summary) {
@@ -2831,6 +2878,7 @@
           </div>
           <div style="${isDone ? 'text-decoration:line-through;color:var(--muted);' : 'font-weight:600;'}">${escHtml(t.title)}</div>
           ${descLine}
+          <small style="overflow-wrap:anywhere">${pmLine}</small>
           ${runLine}
         </div>
       `;
@@ -2867,24 +2915,34 @@
     const selPrio = document.getElementById("selSpinePrio");
     const title = (titleEl ? titleEl.value : "").trim();
     if (!title) return;
-    titleEl.value = "";
+    const val = id => document.getElementById(id).value.trim();
     const proj = selProj ? selProj.value : "";
+    if (val("pmOwner") !== "OPERATOR" && (!proj || !val("pmDesc") || !val("pmCheck")))
+      return alert("Choose a project and enter requirements and an acceptance command.");
     const prio = selPrio ? selPrio.value : "P1_HIGH";
     const resp = await fetch("/api/spine", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        action: "create_task",
+        action: editingTask ? "update_task" : "create_task",
+        task_id: editingTask,
         title,
         project_id: proj || null,
         filter_project_id: proj || null,
         priority: prio,
         state: "READY",
-        assignee: "GEMMA_26B"
+        assignee: val("pmOwner"),
+        description: val("pmDesc"),
+        acceptance_check: val("pmCheck"),
+        decision_question: val("pmQuestion"),
+        parent_task_id: val("pmParent"),
+        depends_on: val("pmDeps").split(",").map(s => s.trim()).filter(Boolean)
       })
     });
     const data = await resp.json();
     if (data.ok && data.spine) renderSpineBoard(data.spine);
+    else return alert(data.error || "Task action failed");
+    editBrief();
     refreshLogs();
   }
 
@@ -2903,6 +2961,7 @@
     });
     const data = await resp.json();
     if (data.ok && data.spine) renderSpineBoard(data.spine);
+    else return alert(data.error || "Task action failed");
     refreshLogs();
   }
 
@@ -2920,6 +2979,7 @@
     });
     const data = await resp.json();
     if (data.ok && data.spine) renderSpineBoard(data.spine);
+    else return alert(data.error || "Task action failed");
     setLogSource("spine");
   }
 
@@ -2937,6 +2997,7 @@
     });
     const data = await resp.json();
     if (data.ok && data.spine) renderSpineBoard(data.spine);
+    else return alert(data.error || "Task action failed");
     refreshLogs();
   }
 

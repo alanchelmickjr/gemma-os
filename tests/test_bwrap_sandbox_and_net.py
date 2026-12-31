@@ -27,7 +27,8 @@ _VERIFIED_SSD_TMP = "/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/dexter-wo
 
 class BubblewrapSandboxAndNetworkTest(unittest.TestCase):
     def setUp(self) -> None:
-        base_tmp = _VERIFIED_SSD_TMP if os.path.isdir(_VERIFIED_SSD_TMP) else os.environ.get("TMPDIR", "")
+        base_tmp = os.environ.get("GEMMA_OS_TMP_DIR") or _VERIFIED_SSD_TMP
+        self.assertTrue(os.path.realpath(base_tmp).startswith(os.path.dirname(_VERIFIED_SSD_TMP) + os.sep))
         self.assertTrue(base_tmp and os.path.isdir(base_tmp), "Verified SSD TMPDIR must exist")
         self.test_root = os.path.join(base_tmp, f"gos_bwrap_test_{os.getpid()}_{id(self)}")
         if os.path.exists(self.test_root):

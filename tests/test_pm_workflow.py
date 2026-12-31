@@ -1,0 +1,265 @@
+"""Exercise the real board, scheduler, repository, sandbox and SQLite through a fake terminal."""
+import json
+from pathlib import Path
+import subprocess
+from unittest.mock import patch
+
+from gemma_os.gates import GateViolationError
+from gemma_os.sandbox import HerdrOrchestrationBridge
+from gemma_os.socket_bridge import GemmaOSService
+from test_project_spine_and_mcp_client import SpineFixture
+
+
+class Terminal(HerdrOrchestrationBridge):
+    def __init__(self, cfg):
+        super().__init__(cfg, host_home_dir=cfg.tmp_dir)
+        self.wires = []
+        self.answer = ""
+        self.status = "idle"
+        self.code = 0
+
+    def resolve_target(self, target):
+        return target, dict(agent=target, tab_label=target, agent_status=self.status)
+
+    def _run_herdr(self, command, **kwargs):
+        self.wires.append(command)
+        self.answer = ""
+        return self.code, "", ""
+
+    def read_output(self, *args, **kwargs):
+        return dict(output=self.wires[-1][-1] + "\n" + self.answer)
+
+    def packet(self):
+        return json.loads(Path(self.wires[-1][-1].split(" Read ")[1].split(" and follow")[0]).read_text())
+
+    def respond(self, verdict="APPROVE", revision=None):
+        brief = self.packet()
+        self.answer = f"PM_RESULT {brief['call_id']} {revision or brief['revision']} {verdict} fixture evidence"
+
+
+class ProjectWorkflowTest(SpineFixture):
+    def setUp(self):
+        super().setUp()
+        self.repo = Path(self.test_root) / "fixture"
+        self.repo.mkdir()
+        (self.repo / "src").mkdir()
+        self.git("init", "-q")
+        self.git("symbolic-ref", "HEAD", "refs/heads/main")
+        self.commit("README.md", "First task\nImplement the fixture\ntest -s src/result.py\n")
+        self.terminal = Terminal(self.cfg)
+        self.start()
+        self.pid = self.spine.upsert_project(name="fixture", repo_path=str(self.repo))["project_id"]
+
+    def start(self):
+        self.svc = GemmaOSService(self.cfg)
+        self.spine = self.svc.coordinator.spine
+        self.harness = self.svc.coordinator.tool_harness
+        self.harness.herdr_bridge = self.terminal
+        self.db = self.svc.graph._conn
+        self.svc.pulse.update_controls(dict(armed=True, paused=False))
+
+    def tearDown(self):
+        self.svc.close()
+        super().tearDown()
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                                        *args], cwd=self.repo, text=True).strip()
+
+    def commit(self, path="src/result.py", text="result = True\n"):
+        (self.repo / path).write_text(text)
+        self.git("add", "--", path)
+        self.git("commit", "-qm", "Fixture")
+        return self.git("rev-parse", "HEAD")
+
+    def new(self, title="First task", **kwargs):
+        args = dict(title=title, project_id=self.pid, description="Implement the fixture",
+                    acceptance_check="test -s src/result.py", assignee="FRONTIER_SUBAGENT", operator=True)
+        args.update(kwargs)
+        return self.spine.create_task(**args)["task_id"]
+
+    def task(self, tid):
+        return self.spine._fetch_enriched_task_locked(tid)
+
+    def tick(self, expected):
+        res = self.svc.handle("pulse_pace_open_loops", {})
+        self.assertEqual(res.get("action") or res.get("reason"), expected, res)
+        self.assertTrue(res["ok"], res)
+
+    def submit(self, tid, claim, sha, **kwargs):
+        return self.spine.submit_work_order(tid, summary="fixture", lease_token=claim["lease_token"],
+                                            attempt_id=claim["attempt_id"], commit_sha=sha, **kwargs)
+
+    def test_evidence_and_authority(self):
+        self.assertEqual(self.spine.create_task(title="Unsupported")["state"], "BACKLOG")
+        bad = self.new("Hallucinated task", operator=False, source_ref="repo:README.md")
+        self.assertEqual(self.task(bad)["state"], "BACKLOG")
+        with self.assertRaises(GateViolationError):
+            self.spine.claim_task_lease(bad, owner="AGY")
+        tid = self.new(operator=False, source_ref="repo:README.md")
+        self.assertEqual(self.task(tid)["state"], "READY")
+        self.assertIn("README.md", self.spine.focus(tid)["evidence"]["origin"])
+        tool = self.harness.execute_tool
+        for kind in ("CORRECTION", "DECISION", "OPEN_LOOP"):
+            self.assertFalse(tool("memory_store", dict(summary="Fake", kind=kind))["ok"])
+        self.assertFalse(tool("rule_add", dict(summary="Fake"))["ok"])
+        self.assertTrue(tool("rule_add", dict(summary="Test rule"), operator_text="new rule: Test rule")["ok"])
+        self.assertTrue(tool("memory_store", dict(summary="Implement the fixture", kind="DECISION",
+                                                 project_id=self.pid, source_ref="repo:README.md"))["ok"])
+        self.assertFalse(tool("task_update", dict(task_id=tid, actor="ALAN", state="DONE"))["ok"])
+        self.commit("README.md", "New requirements")
+        with self.assertRaises(GateViolationError):
+            self.spine.assign_work_order(task_id=tid)
+
+    def test_holds_and_cycles(self):
+        parent = self.new("Epic", assignee="GEMMA_26B")
+        tid = self.new(parent_task_id=parent)
+        dep = self.new("Dependent", depends_on=[tid])
+        with self.assertRaises((ValueError, GateViolationError)):
+            self.spine.update_task(parent, parent_task_id=tid, operator=True)
+        with self.assertRaises(ValueError):
+            self.spine.update_task(tid, depends_on=[dep], operator=True)
+        with self.assertRaises(GateViolationError):
+            self.spine.update_task(parent, state="DONE", actor="ALAN")
+        with self.assertRaises(GateViolationError):
+            self.spine.claim_task_lease(dep, owner="tester")
+        self.spine.update_task(tid, state="BLOCKED", operator=True)
+        with self.assertRaises(GateViolationError):
+            self.spine.claim_task_lease(tid, owner="AGY")
+        self.tick("IDLE")
+        self.spine.upsert_project(name="fixture", repo_path=str(self.repo), status="PAUSED")
+        self.spine.scan_workspace_repos([self.test_root])
+        self.assertEqual(self.spine.list_projects()[0]["status"], "PAUSED")
+
+    def test_late_decision_restart_changes_reviews_rollup(self):
+        parent = self.new("Epic", assignee="GEMMA_26B")
+        tid = self.new(parent_task_id=parent, decision_question="Is the brief consistent?")
+        dep = self.new("Dependent", depends_on=[tid])
+        self.svc.pulse.update_controls({"armed": False})
+        self.tick("disarmed_paused_or_busy")
+        self.svc.pulse.update_controls({"armed": True})
+        self.terminal.status = "working"
+        self.tick("IDLE")
+        self.assertEqual(self.task(tid)["pm_calls"][0]["state"], "QUEUED")
+        self.terminal.status = "idle"
+        self.tick("DECIDE_SENT")
+        self.terminal.respond(revision="wrong")
+        self.tick("IDLE")
+        self.svc.close()
+        self.start()
+        self.tick("IDLE")
+        self.assertEqual(len(self.terminal.wires), 1)
+        self.terminal.respond()
+        self.tick("DECISION_APPLIED")
+        self.tick("BUILD_SENT")
+        brief = self.terminal.packet()
+        self.assertEqual(brief["prior_findings"][0]["reply"], "fixture evidence")
+        self.assertEqual(brief["epic"], parent)
+        self.assertIn(brief["work_order"]["work_order_id"], Path(self.spine.agy_inbox_path).read_text())
+        claim = self.spine.claim_work_order(tid)
+        self.assertNotIn("lease_token", self.task(tid)["work_order"])
+        with self.assertRaises(GateViolationError):
+            self.spine.claim_work_order(tid)
+        with self.assertRaises(GateViolationError):
+            self.spine.claim_work_order(tid, claimed_by="other")
+        self.assertTrue(self.spine.renew_task_lease(tid, owner="AGY@HERDR", lease_token=claim["lease_token"])["ok"])
+        self.submit(tid, claim, self.commit())
+        with self.assertRaises(GateViolationError):
+            self.spine.review_work_order(tid, decision="APPROVE")
+        self.tick("CODEX_SENT")
+        self.terminal.respond("CHANGES")
+        self.tick("CHANGES_REQUESTED")
+        self.tick("BUILD_SENT")
+        claim = self.spine.claim_work_order(tid)
+        with self.assertRaises(GateViolationError):
+            self.spine.review_work_order(tid, decision="APPROVE")
+        self.assertEqual(self.task(tid)["work_order"]["status"], "CLAIMED")
+        self.submit(tid, claim, self.commit(text="result = 12\n"))
+        self.tick("CODEX_SENT")
+        self.terminal.respond()
+        self.tick("CLAUDE_SENT")
+        self.terminal.respond()
+        self.tick("VERIFIED")
+        self.assertEqual(self.task(tid)["state"], "DONE")
+        self.assertEqual(self.task(dep)["state"], "READY")
+        self.tick("EPIC_VERIFIED")
+        self.assertEqual(self.task(parent)["state"], "DONE")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM task_attempts WHERE status='VERIFIED' "
+                                         "AND verification_exit_code=0").fetchone()[0], 2)
+        self.assertFalse(self.db.execute("SELECT 1 FROM job_runs WHERE status='RUNNING'").fetchone())
+        for status in ("CLAIMED", "SUBMITTED", "APPROVED"):
+            self.assertIn(status, (Path(self.cfg.log_dir) / "work_orders.log").read_text())
+
+    def test_failing_approval_does_not_release_dependency(self):
+        tid = self.new(acceptance_check="exit 7")
+        dep = self.new("Dependent", depends_on=[tid])
+        self.spine.assign_work_order(task_id=tid)
+        self.submit(tid, self.spine.claim_work_order(tid), self.commit())
+        self.tick("CODEX_SENT")
+        self.terminal.respond()
+        self.tick("CLAUDE_SENT")
+        self.terminal.respond()
+        with patch.object(self.spine, "review_work_order", side_effect=GateViolationError("pause before dashboard")):
+            self.assertFalse(self.svc.pulse.scheduler.tick()["ok"])
+        result = self.svc.handle("work_order_review", {"work_order_id": tid, "decision": "APPROVE",
+                                                        "run_acceptance_check": False})
+        self.assertFalse(result["approved"])
+        self.assertEqual(self.task(dep)["state"], "BLOCKED")
+        self.assertEqual(self.db.execute("SELECT verification_exit_code FROM task_attempts").fetchone()[0], 7)
+
+    def test_expiry_scope_revocation_and_stale_tokens(self):
+        tid = self.new()
+        self.spine.assign_work_order(task_id=tid)
+        self.terminal.code = 1
+        self.tick("BUILD_UNCERTAIN")
+        self.tick("IDLE")
+        self.assertEqual(len(self.terminal.wires), 1)
+        first = self.spine.claim_work_order(tid)
+        self.db.execute("UPDATE job_tasks SET lease_expires_epoch=1")
+        self.db.commit()
+        self.terminal.code = 0
+        self.tick("BUILD_SENT")
+        self.assertEqual(self.db.execute("SELECT status FROM task_attempts").fetchone()[0], "EXPIRED")
+        claim = self.spine.claim_work_order(tid)
+        sha = self.commit(".env", "fixture")
+        with self.assertRaises(GateViolationError):
+            self.submit(tid, first, sha)
+        with self.assertRaises(GateViolationError):
+            self.spine.submit_work_order(tid, summary="missing token", commit_sha=sha)
+        with self.assertRaises(GateViolationError):
+            self.submit(tid, claim, "abc12345")
+        result = self.submit(tid, claim, sha, changed_paths=["src/result.py"])
+        self.assertEqual(result["work_order"]["changed_paths"], [".env"])
+        self.tick("CODEX_SENT")
+        self.terminal.respond()
+        self.tick("CLAUDE_SENT")
+        self.terminal.respond()
+        self.tick("CHANGES_REQUESTED")
+        self.assertIn(".env", self.task(tid)["work_order"]["supervisor_notes"])
+        new = self.spine.claim_work_order(tid)
+        self.spine.update_task(tid, state="READY", operator=True)
+        self.assertEqual(self.task(tid)["work_order"]["status"], "QUEUED")
+        with self.assertRaises(GateViolationError):
+            self.submit(tid, new, sha)
+
+    def test_sandbox_isolation_and_reopen(self):
+        marker = Path(self.cfg.data_dir) / "secret"
+        marker.write_text("fixture")
+        tid = self.new(acceptance_check=f'test ! -e {marker} && test ! -w {self.repo} && '
+                       'hostname | grep -q gemma-sandbox && test -w "$TMPDIR" && test -s src/result.py')
+        dep = self.new("Next", depends_on=[tid])
+        self.spine.assign_work_order(task_id=tid)
+        self.submit(tid, self.spine.claim_work_order(tid), self.commit())
+        self.tick("CODEX_SENT")
+        self.terminal.respond()
+        self.tick("CLAUDE_SENT")
+        self.terminal.respond()
+        self.tick("VERIFIED")
+        completed = self.task(tid)["completed_at_epoch"]
+        self.assertEqual(self.spine.update_task(tid, note="note")["completed_at_epoch"], completed)
+        with self.assertRaises(GateViolationError):
+            self.spine.claim_task_lease(tid, owner="AGY")
+        self.spine.update_task(tid, state="READY", operator=True)
+        self.assertEqual(self.task(dep)["state"], "BLOCKED")
+        with self.assertRaises(GateViolationError):
+            self.spine.update_task(tid, state="DONE", operator=True)

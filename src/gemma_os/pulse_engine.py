@@ -26,6 +26,7 @@ from .config import GemmaOSConfig
 from .coordinator import CooperativeCoordinator, StreamAbortedByClientError, _extract_first_json_object
 from .gates import GateViolationError, StorageBoundaryGate
 from .memory_graph import SalienceMemoryGraph
+from .pm_scheduler import ProjectScheduler
 from .salience import SalienceSignals
 from .sandbox import HerdrOrchestrationBridge, html_to_clean_text
 from .vault import scrub_potential_secrets
@@ -222,6 +223,7 @@ class AutonomousPulseEngine:
             self.coordinator.tool_harness.pulse_engine = self
         self.gate = StorageBoundaryGate(cfg)
         self._ctrl_lock = threading.RLock()
+        self.scheduler = ProjectScheduler(self)
 
         self.intake_root = os.path.join(cfg.data_dir, "intake")
         self.inbox_dir = os.path.join(self.intake_root, "inbox")
@@ -961,6 +963,15 @@ class AutonomousPulseEngine:
         prod_data = os.path.realpath(os.path.join(GemmaOSConfig.from_env().storage_root, "gemma-os", "data"))
         return (os.path.abspath(hb.host_home_dir) == real_home) and (os.path.realpath(self.cfg.data_dir) != prod_data)
 
+    def write_dispatch_cursor(self, _pane: str, deliv_cid: str) -> None:
+        # Record cursor at the exact moment Codex receives the Gmail query prompt (never after ingest!)
+        dispatched_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            with open(self.mail_cursor_path, "w", encoding="utf-8") as cfh:
+                json.dump({"last_checked_iso": dispatched_iso, "call_id": deliv_cid}, cfh, indent=2)
+        except OSError:
+            pass
+
     def poll_mail_via_codex(self, *, force: bool = False) -> Dict[str, Any]:
         """Polls unread resume & priority Gmail items strictly through the operator-approved `codex` tab."""
         ctrl = self.get_controls()
@@ -994,21 +1005,12 @@ class AutonomousPulseEngine:
             f"Reply concisely with the count processed."
         )
 
-        def _write_dispatch_cursor(_pane: str, deliv_cid: str) -> None:
-            # Record cursor at the exact moment Codex receives the Gmail query prompt (never after ingest!)
-            dispatched_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            try:
-                with open(self.mail_cursor_path, "w", encoding="utf-8") as cfh:
-                    json.dump({"last_checked_iso": dispatched_iso, "call_id": deliv_cid}, cfh, indent=2)
-            except OSError:
-                pass
-
         rp_res = hb.call_red_phone(
             prompt,
             target="codex",
             caller_label="GEMMA-PULSE",
             wait_for_reply=False,
-            on_delivered_cb=_write_dispatch_cursor,
+            on_delivered_cb=self.write_dispatch_cursor,
         )
         self._emit_pulse_stream_card(
             f"[RECURRING LOOP LOOP-MAIL-HOURLY -> CODEX • {rp_res.get('call_id')}] Requested read-only Gmail resume/inbox delta sync",
@@ -1334,16 +1336,14 @@ class AutonomousPulseEngine:
             return {"ok": True, "fired": False}
         return self.fire_recurring_loop(str(due["loop_id"]), force=False, should_abort=should_abort)
 
-    def pace_open_loops(self) -> Dict[str, Any]:
-        """Checks open commitment loops & Job Spine READY/VERIFYING tasks during idle intervals."""
-        board = self.coordinator.spine.get_board_snapshot()
-        verifying = board.get("pending_supervision") or []
-        return {
-            "ok": True,
-            "paced": True,
-            "active_tasks": board.get("active_count", 0),
-            "pending_supervision_count": len(verifying),
-        }
+    def pace_open_loops(self, should_abort=None) -> Dict[str, Any]:
+        result = self.scheduler.tick(should_abort)
+        with self.graph._lock:
+            result["active_tasks"] = self.graph._conn.execute(
+                "SELECT count(*) FROM job_tasks WHERE state!='DONE'").fetchone()[0]
+            result["pending_supervision_count"] = self.graph._conn.execute(
+                "SELECT count(*) FROM work_orders WHERE status='SUBMITTED'").fetchone()[0]
+        return result
 
     def review_draft(self, draft_id: str, decision: str, notes: str = "") -> Dict[str, Any]:
         verdict = "APPROVED" if str(decision).strip().upper() in ("APPROVE", "APPROVED") else "REJECTED"

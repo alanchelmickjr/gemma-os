@@ -30,9 +30,10 @@ def _http_post_json(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         return json.loads(resp.read().decode("utf-8"))
 
 
-class ProjectSpineAndMcpClientTest(unittest.TestCase):
+class SpineFixture(unittest.TestCase):
     def setUp(self) -> None:
-        base_tmp = _VERIFIED_SSD_TMP if os.path.isdir(_VERIFIED_SSD_TMP) else os.environ.get("TMPDIR", "")
+        base_tmp = os.environ.get("GEMMA_OS_TMP_DIR") or _VERIFIED_SSD_TMP
+        self.assertTrue(os.path.realpath(base_tmp).startswith(os.path.dirname(_VERIFIED_SSD_TMP) + os.sep))
         self.assertTrue(base_tmp and os.path.isdir(base_tmp), "Verified SSD TMPDIR must exist")
         self.test_root = os.path.join(base_tmp, f"gos_spine_test_{os.getpid()}_{id(self)}")
         if os.path.exists(self.test_root):
@@ -60,6 +61,8 @@ class ProjectSpineAndMcpClientTest(unittest.TestCase):
         if os.path.exists(self.test_root):
             shutil.rmtree(self.test_root, ignore_errors=True)
 
+
+class ProjectSpineAndMcpClientTest(SpineFixture):
     def test_relational_project_discovery_job_spine_runs_and_attention_frame(self) -> None:
         # 1. Create a local git repo inside SSD test workspace
         repo_dir = os.path.join(self.test_root, "dexter-mini-repo")
@@ -86,31 +89,32 @@ class ProjectSpineAndMcpClientTest(unittest.TestCase):
 
             # Create two tasks on the Job Spine tied to proj_id
             t1 = svc.handle(
-                "task_create",
+                "dashboard_task_create",
                 {
                     "title": "Audit calibrate_joint_torque precision",
                     "project_id": proj_id,
                     "priority": "P0_CRITICAL",
                     "state": "READY",
-                    "assignee": "GEMMA_26B",
+                    "assignee": "OPERATOR",
                 },
             )["task"]
             t2 = svc.handle(
-                "task_create",
+                "dashboard_task_create",
                 {
                     "title": "Order new large high-speed NVMe drive",
                     "project_id": proj_id,
                     "priority": "P1_HIGH",
-                    "state": "IN_PROGRESS",
+                    "state": "READY",
                     "assignee": "OPERATOR",
                 },
             )["task"]
+            svc.handle("dashboard_task_update", {"task_id": t2["task_id"], "state": "IN_PROGRESS"})
             self.assertEqual(t1["task_id"], "TSK-001")
             self.assertEqual(t2["task_id"], "TSK-002")
 
             # Advance TSK-001 -> DONE and verify job_runs audit record + completed_at_epoch
             done_t1 = svc.handle(
-                "task_update",
+                "dashboard_task_update",
                 {
                     "task_id": "TSK-001",
                     "state": "DONE",
@@ -243,7 +247,7 @@ class ProjectSpineAndMcpClientTest(unittest.TestCase):
             self.assertTrue(updated["ok"])
             self.assertEqual(updated["spine"]["tasks"][0]["state"], "IN_PROGRESS")
 
-            # Operator clicking ✓ DONE button on dashboard (/api/spine sends actor='ALAN') succeeds without artifact!
+            # Operator clicking ✓ DONE button on dashboard can complete a manual operator task.
             done_ui = _http_post_json(
                 f"{srv.url}/api/spine",
                 {"action": "update_task", "task_id": tid, "state": "DONE"},
@@ -253,247 +257,10 @@ class ProjectSpineAndMcpClientTest(unittest.TestCase):
         finally:
             srv.shutdown()
 
-    def test_manual_read_work_order_assign_claim_submit_and_supervise_gate(self) -> None:
-        import subprocess
-
-        repo_dir = os.path.join(self.test_root, "wo_repo")
-        os.makedirs(repo_dir, exist_ok=True)
-        subprocess.run(["git", "init", repo_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        subprocess.run(["git", "-C", repo_dir, "checkout", "-b", "feat/wo-test"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-
-        svc = GemmaOSService(self.cfg)
-        try:
-            proj = svc.handle("project_upsert", {"name": "wo-repo", "repo_path": repo_dir})
-            pid = proj["project_id"]
-
-            # 1. Gemma-Prime assigns a coding Work Order -> stays READY (never fake IN_PROGRESS!) & writes AGY_INBOX.md
-            assigned = svc.handle(
-                "work_order_assign",
-                {
-                    "title": "Implement wavelet shrinkage helper",
-                    "objective": "Add bior4.4 lifting shrinkage helper in src/wavelet.py with unit tests.",
-                    "project_id": pid,
-                    "allowed_paths": ["src/", "tests/"],
-                    "git_branch_required": "feat/wo-test",
-                },
-            )
-            self.assertTrue(assigned["ok"])
-            wo_id = assigned["work_order"]["work_order_id"]
-            tid = assigned["task"]["task_id"]
-            self.assertEqual(assigned["task"]["state"], "READY")
-            self.assertEqual(assigned["task"]["assignee_label"], "AGY@HERDR")
-            self.assertEqual(assigned["work_order"]["status"], "QUEUED")
-            self.assertTrue(os.path.isfile(assigned["inbox_path"]))
-            with open(assigned["inbox_path"], "r", encoding="utf-8") as ifh:
-                inbox_md = ifh.read()
-            self.assertIn(wo_id, inbox_md)
-            self.assertIn("UNCLAIMED (awaiting manual read)", inbox_md)
-
-            # 2. AGY@HERDR reads inbox and explicitly claims WO-001 -> flips to IN_PROGRESS with actor recorded!
-            claimed = svc.handle(
-                "work_order_claim",
-                {"work_order_id": wo_id, "claimed_by": "AGY@HERDR (session-test)", "note": "Starting implementation"},
-            )
-            self.assertEqual(claimed["task"]["state"], "IN_PROGRESS")
-            self.assertEqual(claimed["work_order"]["status"], "CLAIMED")
-            self.assertEqual(claimed["work_order"]["claimed_by"], "AGY@HERDR (session-test)")
-
-            # 3. AGY@HERDR submits out-of-scope path (.env) -> Gemma-Prime supervision gate deterministically rejects!
-            svc.handle(
-                "work_order_submit",
-                {
-                    "work_order_id": wo_id,
-                    "summary": "Touched forbidden file accidentally",
-                    "commit_sha": "deadbeef",
-                    "changed_paths": ["src/wavelet.py", ".env"],
-                },
-            )
-            rejected = svc.handle(
-                "work_order_review",
-                {"work_order_id": wo_id, "decision": "APPROVE", "notes": "Checking scope"},
-            )
-            self.assertFalse(rejected["approved"])
-            self.assertFalse(rejected["gate_passed"])
-            self.assertEqual(rejected["task"]["state"], "READY")
-            self.assertEqual(rejected["work_order"]["status"], "CHANGES_REQUESTED")
-
-            # 4. AGY@HERDR submits clean scoped files -> Gemma-Prime approves -> DONE!
-            svc.handle(
-                "work_order_submit",
-                {
-                    "work_order_id": wo_id,
-                    "summary": "Clean scoped wavelet helper + 6 passing tests",
-                    "commit_sha": "cafef00d",
-                    "changed_paths": ["src/wavelet.py", "tests/test_wavelet.py"],
-                },
-            )
-            approved = svc.handle(
-                "work_order_review",
-                {"work_order_id": wo_id, "decision": "APPROVE", "notes": "Verified clean diff and tests"},
-            )
-            self.assertTrue(approved["approved"])
-            self.assertTrue(approved["gate_passed"])
-            self.assertEqual(approved["task"]["state"], "DONE")
-            self.assertEqual(approved["work_order"]["status"], "APPROVED")
-
-            # Verify work_orders.log captured every lifecycle transition
-            wo_log = os.path.join(self.cfg.log_dir, "work_orders.log")
-            self.assertTrue(os.path.isfile(wo_log))
-            with open(wo_log, "r", encoding="utf-8") as lfh:
-                log_txt = lfh.read()
-            self.assertIn("CLAIMED", log_txt)
-            self.assertIn("SUBMITTED", log_txt)
-            self.assertIn("APPROVED", log_txt)
-
-            # 5. Verify rule_add, memory_store, and loop_close tools on GemmaToolHarness
-            r_res = svc.handle(
-                "rule_add",
-                {"rule_id": "R-ELEGANCE", "summary": "Elegance = simplicity = genius"},
-            )
-            self.assertTrue(r_res["ok"], f"rule_add failed: {r_res}")
-            self.assertEqual(r_res["rule_id"], "R-ELEGANCE")
-
-            m_res = svc.handle(
-                "memory_store",
-                {"kind": "OPEN_LOOP", "priority": "OPERATIONAL_HIGH", "summary": "Verify loop closure tool"},
-            )
-            self.assertTrue(m_res["ok"], f"memory_store failed: {m_res}")
-            loop_nid = m_res["node_id"]
-
-            c_res = svc.handle(
-                "loop_close",
-                {"loop_id": loop_nid, "resolution_summary": "Verified end-to-end"},
-            )
-            self.assertTrue(c_res["ok"], f"loop_close failed: {c_res}")
-        finally:
-            svc.close()
-
-    def test_pm_dag_dependencies_atomic_leases_terminal_done_gate_and_readonly_audit(self) -> None:
+    def test_attention_audit_and_sandbox_boundaries(self):
         from gemma_os.gates import GateViolationError
-
-        repo_dir = os.path.join(self.test_root, "pm_gate_repo")
-        os.makedirs(repo_dir, exist_ok=True)
-        subprocess.run(["git", "init", repo_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        subprocess.run(["git", "-C", repo_dir, "checkout", "-b", "feat/pm-gate"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-
         svc = GemmaOSService(self.cfg)
         try:
-            proj = svc.handle("project_upsert", {"name": "dexter-cyberwave", "repo_path": repo_dir})
-            pid = proj["project_id"]
-
-            # 1. Parent epic + subordinate tasks with DAG dependencies & cycle rejection
-            epic = svc.handle(
-                "task_create",
-                {
-                    "title": "Dexter Aloha Mini 2 Cyberwave Cohort 3 Epic",
-                    "project_id": pid,
-                    "state": "READY",
-                    "priority": "P0_CRITICAL",
-                },
-            )["task"]
-            sub1 = svc.handle(
-                "task_create",
-                {
-                    "title": "Package Dexter URDF + meshes",
-                    "project_id": pid,
-                    "parent_task_id": epic["task_id"],
-                    "description": "Export carbon-fiber Aloha Mini 2 URDF zip",
-                    "acceptance_check": f"{sys.executable} -c 'import os; assert os.environ.get(\"TMPDIR\")'",
-                    "state": "READY",
-                    "priority": "P0_CRITICAL",
-                },
-            )["task"]
-            sub2 = svc.handle(
-                "task_create",
-                {
-                    "title": "Run Cyberwave Playground twin mission",
-                    "project_id": pid,
-                    "parent_task_id": epic["task_id"],
-                    "depends_on": [sub1["task_id"]],
-                    "description": "Connect Cyberwave SDK to Dexter twin",
-                    "state": "READY",
-                    "priority": "P0_CRITICAL",
-                },
-            )["task"]
-            # sub2 depends on unfinished sub1 -> automatically coerced to BLOCKED!
-            self.assertEqual(sub2["state"], "BLOCKED")
-            self.assertEqual(sub2["depends_on"], [sub1["task_id"]])
-
-            # Dependency cycle sub1 -> sub2 -> sub1 must be rejected!
-            with self.assertRaises(ValueError):
-                svc.coordinator.spine.update_task(sub1["task_id"], depends_on=[sub2["task_id"]])
-
-            # Parent epic cannot be marked DONE while subordinate tasks remain open!
-            with self.assertRaises(GateViolationError):
-                svc.coordinator.spine.update_task(epic["task_id"], state="DONE", actor="GEMMA_26B")
-
-            # Blocked sub2 cannot be claimed before prerequisite sub1 finishes!
-            with self.assertRaises(GateViolationError):
-                svc.coordinator.spine.claim_task_lease(sub2["task_id"], owner="AGY@HERDR")
-
-            # 2. Assign Work Order on sub1 -> blocks direct task_update(DONE) bypass!
-            wo_res = svc.handle(
-                "work_order_assign",
-                {
-                    "task_id": sub1["task_id"],
-                    "project_id": pid,
-                    "allowed_paths": ["urdf/", "tests/"],
-                    "git_branch_required": "feat/pm-gate",
-                },
-            )
-            wo_id = wo_res["work_order"]["work_order_id"]
-            with self.assertRaises(GateViolationError):
-                svc.coordinator.spine.update_task(sub1["task_id"], state="DONE", actor="GEMMA_26B")
-
-            # 3. Atomic claim + competing worker rejection + lease renewal + stale token fencing
-            c1 = svc.handle("work_order_claim", {"work_order_id": wo_id, "claimed_by": "WORKER_A"})
-            tok_a = c1["lease_token"]
-            att_a = c1["attempt_id"]
-            self.assertTrue(tok_a.startswith("lease_"))
-            self.assertTrue(att_a.startswith("att_"))
-            with self.assertRaises(GateViolationError):
-                svc.handle("work_order_claim", {"work_order_id": wo_id, "claimed_by": "WORKER_B"})
-
-            ren = svc.handle(
-                "task_renew_lease",
-                {"task_id": sub1["task_id"], "owner": "WORKER_A", "lease_token": tok_a, "lease_ttl_sec": 900.0},
-            )
-            self.assertTrue(ren["ok"])
-            with self.assertRaises(GateViolationError):
-                svc.handle(
-                    "work_order_submit",
-                    {"work_order_id": wo_id, "summary": "stale", "lease_token": "lease_stale_bad", "actor": "WORKER_A"},
-                )
-
-            # 4. Valid submit + review_work_order(run_acceptance_check=True) executes acceptance_check on SSD TMPDIR
-            # and automatically unblocks dependent sub2 (BLOCKED -> READY)!
-            svc.handle(
-                "work_order_submit",
-                {
-                    "work_order_id": wo_id,
-                    "summary": "Packaged Dexter URDF",
-                    "commit_sha": "abc12345",
-                    "changed_paths": ["urdf/dexter.urdf"],
-                    "lease_token": tok_a,
-                    "attempt_id": att_a,
-                    "actor": "WORKER_A",
-                },
-            )
-            rev = svc.coordinator.tool_harness.execute_tool(
-                "work_order_review",
-                {"work_order_id": wo_id, "decision": "APPROVE", "run_acceptance_check": True, "notes": "Tests green"},
-            )
-            self.assertTrue(rev["approved"], f"Expected approval, got: {rev}")
-            att_row = svc.graph._conn.execute(
-                "SELECT status, verification_exit_code FROM task_attempts WHERE attempt_id = ?",
-                (att_a,),
-            ).fetchone()
-            self.assertEqual(att_row["status"], "VERIFIED")
-            self.assertEqual(att_row["verification_exit_code"], 0)
-
-            sub2_after = [t for t in svc.coordinator.spine.list_tasks(project_id=pid) if t["task_id"] == sub2["task_id"]][0]
-            self.assertEqual(sub2_after["state"], "READY")
-
             # 5. Read-only audit_attention_fidelity MUST NOT mutate memory_nodes, recall_count, or attention_frames!
             m_id = svc.graph.ingest_node(
                 kind="CONCEPT",
@@ -520,119 +287,12 @@ class ProjectSpineAndMcpClientTest(unittest.TestCase):
             self.assertEqual(before_frames, after_frames)
             self.assertEqual(before_rc, after_rc)
 
-            # 6. Codex P1/P2 regressions:
-            # (a) Cannot claim lease on DONE or BACKLOG task!
-            with self.assertRaises(GateViolationError):
-                svc.coordinator.spine.claim_task_lease(sub1["task_id"], owner="WORKER_A")
-            backlog_t = svc.handle(
-                "task_create",
-                {"title": "Tomorrow Dexter task", "project_id": pid, "state": "BACKLOG"},
-            )["task"]
-            with self.assertRaises(GateViolationError):
-                svc.coordinator.spine.claim_task_lease(backlog_t["task_id"], owner="WORKER_A")
-
-            # (b) Task without WO cannot reach DONE without artifact_or_commit, or with unverified acceptance_check!
-            with self.assertRaises(GateViolationError):
-                svc.coordinator.spine.update_task(sub2["task_id"], state="DONE", actor="GEMMA_26B")
-            t_chk = svc.handle(
-                "task_create",
-                {
-                    "title": "Check-gated task",
-                    "project_id": pid,
-                    "acceptance_check": "false",
-                    "state": "READY",
-                },
-            )["task"]
-            with self.assertRaises(GateViolationError):
-                svc.coordinator.spine.update_task(
-                    t_chk["task_id"], state="DONE", artifact_or_commit="abc", actor="GEMMA_26B"
-                )
-
-            # (c) Reassignment requires explicit lease_token/attempt_id on submit_work_order!
-            wo2 = svc.handle(
-                "work_order_assign",
-                {"task_id": sub2["task_id"], "project_id": pid, "git_branch_required": "feat/pm-gate"},
-            )["work_order"]["work_order_id"]
-            c_old = svc.handle("work_order_claim", {"work_order_id": wo2, "claimed_by": "AGY@HERDR (old)"})
-            # Expire old lease and claim as second worker
-            svc.graph._conn.execute(
-                "UPDATE job_tasks SET lease_expires_epoch = 1.0 WHERE task_id = ?", (sub2["task_id"],)
-            )
-            svc.graph._conn.commit()
-            c_new = svc.handle("work_order_claim", {"work_order_id": wo2, "claimed_by": "AGY@HERDR (new)"})
-            # Omitting lease_token/attempt_id after reassignment MUST fail!
-            with self.assertRaises(GateViolationError):
-                svc.handle(
-                    "work_order_submit",
-                    {"work_order_id": wo2, "summary": "late old worker", "actor": "AGY@HERDR"},
-                )
-            # Stale token from old worker MUST fail!
-            with self.assertRaises(GateViolationError):
-                svc.handle(
-                    "work_order_submit",
-                    {
-                        "work_order_id": wo2,
-                        "summary": "late old worker",
-                        "lease_token": c_old["lease_token"],
-                        "actor": "AGY@HERDR (old)",
-                    },
-                )
-            # Valid active token from new worker succeeds!
-            sub_ok = svc.handle(
-                "work_order_submit",
-                {
-                    "work_order_id": wo2,
-                    "summary": "new worker clean",
-                    "commit_sha": "beef1234",
-                    "changed_paths": ["src/mission.py"],
-                    "lease_token": c_new["lease_token"],
-                    "actor": "AGY@HERDR (new)",
-                },
-            )
-            self.assertEqual(sub_ok["work_order"]["status"], "SUBMITTED")
-
             # 7. Claude Stage-2 regressions:
             # (a) Restricted repo_path in project_upsert (/etc, ~/.ssh, data_dir) MUST raise GateViolationError!
             with self.assertRaises(GateViolationError):
                 svc.handle("project_upsert", {"name": "bad-etc", "repo_path": "/etc"})
             with self.assertRaises(GateViolationError):
                 svc.handle("project_upsert", {"name": "bad-data", "repo_path": self.cfg.data_dir})
-
-            # (b) Acceptance check runs isolated inside bwrap (data_dir masked + read-only repo + --unshare-net)!
-            secret_probe = os.path.join(self.cfg.data_dir, "vault_probe.txt")
-            with open(secret_probe, "w", encoding="utf-8") as sfh:
-                sfh.write("TOP_SECRET")
-            t_bwrap = svc.handle(
-                "task_create",
-                {
-                    "title": "Verify bwrap acceptance isolation",
-                    "project_id": pid,
-                    "acceptance_check": (
-                        f"test ! -e {secret_probe} && test ! -w {repo_dir} && hostname | grep -q gemma-sandbox"
-                    ),
-                    "state": "READY",
-                },
-            )["task"]
-            wo_bw = svc.handle(
-                "work_order_assign",
-                {"task_id": t_bwrap["task_id"], "project_id": pid, "git_branch_required": "feat/pm-gate"},
-            )["work_order"]["work_order_id"]
-            c_bw = svc.handle("work_order_claim", {"work_order_id": wo_bw, "claimed_by": "AGY@HERDR"})
-            svc.handle(
-                "work_order_submit",
-                {
-                    "work_order_id": wo_bw,
-                    "summary": "Verify sandbox isolation",
-                    "commit_sha": "11223344",
-                    "changed_paths": ["src/clean.py"],
-                    "lease_token": c_bw["lease_token"],
-                },
-            )
-            rev_bw = svc.coordinator.tool_harness.execute_tool(
-                "work_order_review",
-                {"work_order_id": wo_bw, "decision": "APPROVE", "run_acceptance_check": True},
-            )
-            self.assertTrue(rev_bw["approved"], f"bwrap acceptance_check failed: {rev_bw}")
 
             # (b2) Timeout inside bwrap kills entire process group so background grandchildren holding pipes cannot hang!
             from gemma_os.sandbox import GemmaBubblewrapSandbox
@@ -647,60 +307,5 @@ class ProjectSpineAndMcpClientTest(unittest.TestCase):
             self.assertEqual(sb_hang["return_code"], 124)
             self.assertLess(sb_hang["duration_ms"], 3000.0)
 
-            # (c) Editing note/priority on an already-DONE task preserves completed_at_epoch & does not trip DONE gate!
-            orig_comp = rev_bw["task"]["completed_at_epoch"]
-            noted_done = svc.handle(
-                "task_update",
-                {"task_id": t_bwrap["task_id"], "note": "Post-completion audit note", "priority": "P2_NORMAL"},
-            )["task"]
-            self.assertEqual(noted_done["state"], "DONE")
-            self.assertEqual(noted_done["completed_at_epoch"], orig_comp)
-
-            # (d) Reopening a DONE task supersedes historical VERIFIED attempt so it cannot immediately flip back to DONE!
-            reopened = svc.handle(
-                "task_update",
-                {"task_id": t_bwrap["task_id"], "state": "READY", "acceptance_check": "false"},
-            )["task"]
-            self.assertEqual(reopened["state"], "READY")
-            with self.assertRaises(GateViolationError):
-                svc.coordinator.spine.update_task(
-                    t_bwrap["task_id"], state="DONE", artifact_or_commit="11223344", actor="GEMMA_26B"
-                )
-
-            # (e) Stale summary after CHANGES_REQUESTED + re-claim CANNOT approve a CLAIMED work order!
-            rej_wo2 = svc.handle(
-                "work_order_review",
-                {"work_order_id": wo2, "decision": "REQUEST_CHANGES", "notes": "Add one more assertion"},
-            )
-            self.assertFalse(rej_wo2["approved"])
-            reclaimed_wo2 = svc.handle("work_order_claim", {"work_order_id": wo2, "claimed_by": "AGY@HERDR (rev2)"})
-            self.assertEqual(reclaimed_wo2["work_order"]["status"], "CLAIMED")
-            premature_approve = svc.handle(
-                "work_order_review",
-                {"work_order_id": wo2, "decision": "APPROVE", "notes": "Premature approve while CLAIMED"},
-            )
-            self.assertFalse(premature_approve["approved"])
-            self.assertIn("SUBMITTED", premature_approve["gate_error"] or "")
-
-            # (f) Revoking a lease (IN_PROGRESS -> READY) resets CLAIMED work order -> QUEUED and blocks old worker submit!
-            svc.handle("task_update", {"task_id": sub2["task_id"], "state": "READY", "actor": "ALAN"})
-            with self.assertRaises(GateViolationError):
-                svc.handle(
-                    "work_order_submit",
-                    {"work_order_id": wo2, "summary": "revoked worker without token"},
-                )
-            with self.assertRaises(GateViolationError):
-                svc.handle(
-                    "work_order_submit",
-                    {
-                        "work_order_id": wo2,
-                        "summary": "revoked worker with revoked token",
-                        "lease_token": reclaimed_wo2["lease_token"],
-                    },
-                )
         finally:
             svc.close()
-
-
-if __name__ == "__main__":
-    unittest.main()

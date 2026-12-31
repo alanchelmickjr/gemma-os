@@ -69,7 +69,7 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "gemma_store_memory",
         "description": (
-            "Store a salient EPISODE, DECISION, CORRECTION, OPEN_LOOP, or CONCEPT in GemmaOS's "
+            "Store a sourced EPISODE, DECISION or CONCEPT in GemmaOS's "
             "temporal graph. Unanchored subjective importance is clamped by Invariant I."
         ),
         "inputSchema": {
@@ -77,49 +77,13 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "kind": {
                     "type": "string",
-                    "enum": ["EPISODE", "DECISION", "CORRECTION", "OPEN_LOOP", "CONCEPT"],
+                    "enum": ["EPISODE", "DECISION", "CONCEPT"],
                 },
-                "priority": {
-                    "type": "string",
-                    "enum": ["CRITICAL_LOCKED", "OPERATIONAL_HIGH", "EPISODIC_STANDARD", "EPHEMERAL_NOISE"],
-                    "description": "Retention priority tier (default: EPISODIC_STANDARD).",
-                },
-                "summary": {"type": "string", "description": "Concise factual/causal summary."},
-                "prediction_error": {"type": "number", "description": "Novelty/surprise in [0, 1]."},
-                "consequence": {"type": "number", "description": "Fault/outcome severity in [0, 1]."},
-                "user_correction": {"type": "number", "description": "Operator correction signal in [0, 1]."},
-                "commitment_loop": {"type": "number", "description": "Open commitment weight in [0, 1]."},
-                "rule_touch": {"type": "number", "description": "Standing rule relevance in [0, 1]."},
+                "summary": {"type": "string", "description": "Exact quote from the cited source."},
+                "source_ref": {"type": "string"},
+                "project_id": {"type": "string"},
             },
-            "required": ["kind", "summary"],
-        },
-    },
-    {
-        "name": "gemma_add_rule",
-        "description": "Register or update an operator standing rule (locked at decay=0 until superseded).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "rule_id": {"type": "string", "description": "Short identifier such as R-003."},
-                "summary": {"type": "string", "description": "Clear, enforceable rule text."},
-            },
-            "required": ["rule_id", "summary"],
-        },
-    },
-    {
-        "name": "gemma_supersede_belief",
-        "description": (
-            "Cooperatively change GemmaOS's mind: insert an updated belief/decision, link a "
-            "SUPERSEDES edge to old_node_id, and retire the outdated node from active recall while keeping lineage."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "old_node_id": {"type": "string", "description": "Node ID being superseded."},
-                "new_summary": {"type": "string", "description": "Updated factual/architectural truth."},
-                "rationale": {"type": "string", "description": "Why the belief changed."},
-            },
-            "required": ["old_node_id", "new_summary", "rationale"],
+            "required": ["kind", "summary", "source_ref"],
         },
     },
     {
@@ -131,18 +95,6 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
                 "node_id": {"type": "string", "description": "Current or historical node ID."}
             },
             "required": ["node_id"],
-        },
-    },
-    {
-        "name": "gemma_close_loop",
-        "description": "Resolve an active OPEN_LOOP commitment and record optional verification summary.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "loop_id": {"type": "string", "description": "Node ID of the open loop."},
-                "resolution_summary": {"type": "string", "description": "How the loop was verified/closed."},
-            },
-            "required": ["loop_id"],
         },
     },
     {
@@ -344,6 +296,8 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "title": {"type": "string"},
                 "project_id": {"type": "string"},
+                "source_ref": {"type":"string","description":"repo:tracked/path or turn:ID containing the task brief"},
+                "decision_question": {"type":"string"},
                 "parent_task_id": {"type": "string", "description": "Optional parent epic task_id (e.g. TSK-019)."},
                 "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Prerequisite task_ids that must be DONE first."},
                 "description": {"type": "string"},
@@ -364,6 +318,8 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
                 "task_id": {"type": "string"},
                 "title": {"type": "string"},
                 "project_id": {"type": "string"},
+                "source_ref": {"type":"string","description":"repo:tracked/path or turn:ID containing the task brief"},
+                "decision_question": {"type":"string"},
                 "parent_task_id": {"type": "string"},
                 "depends_on": {"type": "array", "items": {"type": "string"}},
                 "description": {"type": "string"},
@@ -410,11 +366,13 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "work_order_id": {"type": "string"},
                 "summary": {"type": "string"},
+                "lease_token": {"type": "string"},
+                "attempt_id": {"type": "string"},
                 "commit_sha": {"type": "string"},
                 "changed_paths": {"type": "array", "items": {"type": "string"}},
                 "actor": {"type": "string"},
             },
-            "required": ["work_order_id", "summary"],
+            "required": ["work_order_id", "summary", "lease_token", "commit_sha"],
         },
     },
     {
@@ -434,17 +392,12 @@ _MCP_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
-        "name": "gemma_work_order_review",
-        "description": "Supervise a SUBMITTED Work Order against git branch/path gates and APPROVE (-> DONE) or REQUEST_CHANGES (-> READY).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "work_order_id": {"type": "string"},
-                "decision": {"type": "string", "enum": ["APPROVE", "REQUEST_CHANGES"]},
-                "notes": {"type": "string"},
-            },
-            "required": ["work_order_id", "decision"],
-        },
+        "name": "gemma_task_renew_lease",
+        "description": "Renew the current worker's claim before it expires.",
+        "inputSchema": {"type": "object", "properties": {
+            "task_id": {"type": "string"}, "owner": {"type": "string"},
+            "lease_token": {"type": "string"}, "lease_ttl_sec": {"type": "number"}},
+            "required": ["task_id", "owner", "lease_token"]},
     },
     {
         "name": "gemma_orchestrator_diagnostics",
@@ -586,11 +539,8 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_status": "status",
     "gemma_attention_frame": "attention_frame",
     "gemma_recall": "recall",
-    "gemma_store_memory": "store_memory",
-    "gemma_add_rule": "add_rule",
-    "gemma_supersede_belief": "supersede_belief",
+    "gemma_store_memory": "memory_store",
     "gemma_explain_lineage": "explain_lineage",
-    "gemma_close_loop": "close_loop",
     "gemma_consolidate": "consolidate",
     "gemma_consult_architect": "consult_architect",
     "gemma_training_status": "training_status",
@@ -614,7 +564,7 @@ _TOOL_TO_RPC_METHOD = {
     "gemma_work_order_claim": "work_order_claim",
     "gemma_work_order_submit": "work_order_submit",
     "gemma_work_order_assign": "work_order_assign",
-    "gemma_work_order_review": "work_order_review",
+    "gemma_task_renew_lease": "task_renew_lease",
     "gemma_orchestrator_diagnostics": "orchestrator_diagnostics",
     "gemma_herdr_status": "herdr_status",
     "gemma_herdr_heal": "herdr_heal",
@@ -703,12 +653,17 @@ class GemmaOSMcpServer:
         if method == "tools/call":
             tool_name = str(params.get("name") or "")
             tool_args = dict(params.get("arguments") or {})
+            if tool_name == "gemma_attention_frame":
+                tool_args["read_only"] = True
             if tool_name == "gemma_sandbox_exec":
                 # Never allow external MCP callers to self-grant a WriteLease outside an approved Work Order
                 tool_args.pop("write_granted", None)
                 tool_args.pop("allowed_paths", None)
             elif tool_name in ("gemma_task_create", "gemma_task_update"):
-                tool_args.setdefault("actor", "AGY@HERDR")
+                tool_args.pop("actor", None)
+            elif tool_name == "gemma_consult_architect":
+                tool_args.update(channel="MCP", enable_sandbox_tools=False)
+                tool_args.pop("attention_frame", None)
             rpc_method = _TOOL_TO_RPC_METHOD.get(tool_name)
             if not rpc_method:
                 return {
@@ -725,7 +680,7 @@ class GemmaOSMcpServer:
                         "content": [
                             {"type": "text", "text": json.dumps(result, indent=2, sort_keys=True)}
                         ],
-                        "isError": False,
+                        "isError": result.get("ok") is False,
                     },
                 }
             except Exception as exc:
