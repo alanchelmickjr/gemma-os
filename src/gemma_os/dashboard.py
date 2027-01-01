@@ -598,6 +598,8 @@ class DashboardStateController:
             res = self.client.call("dashboard_reconcile", payload)
             if not res.get("ok"):
                 raise ValueError(res.get("error") or "Reconciliation failed")
+            if act == "verify_task":
+                self._append_dash_log(f"Verified Job Spine task {payload.get('task_id')} on HEAD ({str(res.get('commit_sha') or '')[:8]})")
             board = self.client.call("spine_board", {"project_id": payload.get("filter_project_id")})
             if res.get("prompt"):
                 board["manual_prompt"] = res["prompt"]
@@ -649,6 +651,10 @@ class DashboardStateController:
             want = not bool(cur.get("claude_enabled", True))
             self._append_dash_log(f"Operator toggled 'claude' Herdr tab access -> {want}")
             return self.client.call("pulse_set_controls", {"claude_enabled": want})
+        if act == "toggle_intake":
+            want = not bool(cur.get("intake_enabled", True))
+            self._append_dash_log(f"Operator toggled background file intake sieve -> {want}")
+            return self.client.call("pulse_set_controls", {"intake_enabled": want})
         if act == "toggle_tab_permission":
             lbl = str(payload.get("tab_label") or "").strip().lower()
             if not lbl:

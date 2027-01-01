@@ -153,6 +153,10 @@ class ProjectScheduler:
             if existing:
                 if (existing["revision"] != revision or existing["attempt_id"] != task["active_attempt_id"]):
                     raise GateViolationError("Pending request belongs to a different revision or attempt")
+                if existing["state"] == "QUEUED" and existing["target"] != target:
+                    self.db.execute("UPDATE pm_calls SET target=?,updated=? WHERE call_id=? AND state='QUEUED'",
+                                    (target, time.time(), existing["call_id"]))
+                    return dict(self.db.execute("SELECT * FROM pm_calls WHERE call_id=?", (existing["call_id"],)).fetchone())
                 return dict(existing)
             cid = "PM-" + uuid.uuid4().hex[:16]
             key = uuid.uuid4().hex if stage == "BUILD" else None

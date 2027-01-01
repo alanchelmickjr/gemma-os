@@ -1812,6 +1812,13 @@ class ProjectJobSpine:
                 raise GateViolationError("No matching submitted attempt")
             if want_approve:
                 self._assert_done_gate_locked(t_cur, reviewed=True)
+                blocking = db.execute(
+                    "SELECT stage,state FROM pm_calls WHERE task_id=? AND work_order_id=? AND attempt_id=? "
+                    "AND revision=? AND generation=? AND state IN ('CHANGES','HOLD')",
+                    (wo["task_id"], wo["work_order_id"], reviewed_attempt_id, wo["commit_sha"], t_cur["generation"])
+                ).fetchone()
+                if blocking:
+                    raise GateViolationError(f"Unresolved {blocking['stage']} {blocking['state']} verdict on this commit")
                 approvals = db.execute(
                     "SELECT stage,target,pane,terminal_id FROM pm_calls WHERE task_id=? AND work_order_id=? AND attempt_id=? "
                     "AND revision=? AND generation=? AND state='APPROVE'",
@@ -1994,43 +2001,92 @@ class ProjectJobSpine:
         if not tid:
             raise ValueError("task_id is required")
         db = self.graph._conn
-        with self._immediate_tx():
-            row = db.execute("SELECT * FROM job_tasks WHERE task_id=?", (tid,)).fetchone()
-            if row is None:
+        now0 = time.time()
+        v_tok = "vlease_" + uuid.uuid4().hex[:12]
+
+        def _validate_verifiable_locked(r: Any) -> Tuple[str, bool]:
+            if r is None:
                 raise KeyError(f"Task '{tid}' not found")
-            if db.execute("SELECT 1 FROM job_tasks WHERE parent_task_id=? AND state!='DONE'", (tid,)).fetchone():
-                raise GateViolationError(f"{tid} has open children")
-            if self._unfinished_prerequisites_locked(json.loads(row["depends_on_json"] or "[]")):
-                raise GateViolationError(f"{tid} has unfinished prerequisites")
+            if db.execute("SELECT 1 FROM job_tasks WHERE parent_task_id=?", (tid,)).fetchone():
+                raise GateViolationError(f"{tid} is a parent epic; use epic roll-up after children are verified")
+            st_cur = str(r["state"] or "").strip().upper()
+            was_done_flag = st_cur == "DONE"
+            if was_done_flag and r["active_attempt_id"]:
+                ver_ok = db.execute(
+                    "SELECT 1 FROM task_attempts WHERE attempt_id=? AND status='VERIFIED' AND verification_exit_code=0",
+                    (r["active_attempt_id"],),
+                ).fetchone()
+                if ver_ok:
+                    raise GateViolationError(f"{tid} already has a VERIFIED attempt '{r['active_attempt_id']}'")
+            elif not was_done_flag and st_cur != "READY":
+                raise GateViolationError(f"{tid} must be READY (or historical unverified DONE) to verify on HEAD (state={st_cur})")
             if db.execute(
                 "SELECT 1 FROM work_orders WHERE task_id=? AND cancelled_at IS NULL AND status!='APPROVED'",
                 (tid,),
             ).fetchone():
                 raise GateViolationError(f"{tid} has an open unapproved work order; review or cancel it first")
-            if not (row["acceptance_check"] or "").strip():
+            if not (r["acceptance_check"] or "").strip():
                 raise GateViolationError(f"{tid} has no acceptance_check configured")
-            if not row["evidence_json"]:
-                ev = self.steward.task_evidence(
-                    row["project_id"], row["title"], row["description"], row["acceptance_check"], None, confirmed=True
-                )
-                if ev:
-                    db.execute("UPDATE job_tasks SET evidence_json=? WHERE task_id=?", (json.dumps(ev), tid))
-                    row = db.execute("SELECT * FROM job_tasks WHERE task_id=?", (tid,)).fetchone()
-            project = db.execute("SELECT * FROM projects WHERE project_id=?", (row["project_id"],)).fetchone()
-            if not project or project["status"] != "ACTIVE":
-                raise GateViolationError("An active registered project is required")
-            repo = self._assert_safe_repo_path(project["repo_path"])
-            sha = repository_head(repo)
-            gen = row["generation"]
-            check_cmd = str(row["acceptance_check"])
+            repo_p = self._assert_eligible(r)
+            return repo_p, was_done_flag
 
-        code, output = run_check(self.cfg, repo, sha, check_cmd)
+        with self._immediate_tx():
+            row = db.execute("SELECT * FROM job_tasks WHERE task_id=?", (tid,)).fetchone()
+            repo, orig_was_done = _validate_verifiable_locked(row)
+            cur_tok = str(row["lease_token"] or "").strip()
+            cur_exp = float(row["lease_expires_epoch"] or 0.0)
+            if cur_tok and cur_exp > now0:
+                raise GateViolationError(f"{tid} is already leased by '{row['lease_owner']}'")
+            orig_state = str(row["state"])
+            sha = repository_head(repo)
+            expected_gen = int(row["generation"]) + 1
+            check_cmd = str(row["acceptance_check"])
+            # Hold exclusive verification lease + bump generation so scheduler/workers cannot race during run_check!
+            db.execute(
+                "UPDATE job_tasks SET state=?,lease_owner='OPERATOR_VERIFY',lease_token=?,lease_expires_epoch=?,"
+                "generation=?,updated_at_epoch=? WHERE task_id=?",
+                ("DONE" if orig_was_done else "IN_PROGRESS", v_tok, now0 + 300.0, expected_gen, now0, tid),
+            )
+
+        code = -1
+        output = ""
+        run_exc: Optional[Exception] = None
+        try:
+            code, output = run_check(self.cfg, repo, sha, check_cmd)
+        except Exception as exc:
+            run_exc = exc
 
         with self._immediate_tx():
             cur = db.execute("SELECT * FROM job_tasks WHERE task_id=?", (tid,)).fetchone()
-            if cur is None or cur["generation"] != gen or repository_head(repo) != sha:
-                raise GateViolationError(f"{tid} or repository HEAD changed during verification")
             now = time.time()
+            if cur is None or cur["generation"] != expected_gen or cur["lease_token"] != v_tok:
+                raise GateViolationError(f"{tid} was modified concurrently during verification")
+            if run_exc is not None:
+                db.execute(
+                    "UPDATE job_tasks SET state=?,lease_owner=NULL,lease_token=NULL,lease_expires_epoch=0.0,"
+                    "updated_at_epoch=? WHERE task_id=?",
+                    (orig_state, now, tid),
+                )
+                raise run_exc
+            try:
+                if repository_head(repo) != sha:
+                    raise GateViolationError(f"Repository HEAD changed from {sha[:8]} during verification")
+                if db.execute(
+                    "SELECT 1 FROM work_orders WHERE task_id=? AND cancelled_at IS NULL AND status!='APPROVED'",
+                    (tid,),
+                ).fetchone():
+                    raise GateViolationError(f"{tid} acquired an open work order during verification")
+                if db.execute("SELECT 1 FROM job_tasks WHERE parent_task_id=?", (tid,)).fetchone():
+                    raise GateViolationError(f"{tid} became a parent epic during verification")
+                self._assert_eligible(cur)
+            except Exception:
+                db.execute(
+                    "UPDATE job_tasks SET state=?,lease_owner=NULL,lease_token=NULL,lease_expires_epoch=0.0,"
+                    "updated_at_epoch=? WHERE task_id=?",
+                    (orig_state, now, tid),
+                )
+                raise
+
             aid = "att_" + uuid.uuid4().hex[:12]
             ok = code == 0
             db.execute(
@@ -2041,7 +2097,7 @@ class ProjectJobSpine:
                     aid,
                     tid,
                     scrub_potential_secrets(actor)[:40],
-                    uuid.uuid4().hex,
+                    v_tok,
                     now,
                     "VERIFIED" if ok else "FAILED",
                     json.dumps({"verified_on_head": sha}),
@@ -2062,7 +2118,14 @@ class ProjectJobSpine:
                     (aid, sha, now, comp_ts, tid),
                 )
                 self._finish_runs(tid, True, now)
-                self._auto_unblock_dependents_locked(tid, now)
+                if not orig_was_done:
+                    self._auto_unblock_dependents_locked(tid, now)
+            else:
+                db.execute(
+                    "UPDATE job_tasks SET state=?,lease_owner=NULL,lease_token=NULL,lease_expires_epoch=0.0,"
+                    "updated_at_epoch=? WHERE task_id=?",
+                    (orig_state, now, tid),
+                )
             db.execute(
                 "INSERT INTO job_runs(run_id,task_id,actor,status,summary,artifact_or_commit,started_at_epoch,finished_at_epoch) "
                 "VALUES(?,?,?,?,?,?,?,?)",
@@ -2079,7 +2142,16 @@ class ProjectJobSpine:
             )
             task_dict = self._fetch_enriched_task_locked(tid)
         append_work_order_log(self.cfg, f"{actor} verified {tid} on HEAD {sha[:8]} (rc={code})")
-        return {"ok": ok, "exit_code": code, "output": output, "attempt_id": aid, "commit_sha": sha, "task": task_dict}
+        err_msg = None if ok else f"Acceptance check exited {code}: {(output or '').strip()[-240:]}"
+        return {
+            "ok": ok,
+            "error": err_msg,
+            "exit_code": code,
+            "output": output,
+            "attempt_id": aid,
+            "commit_sha": sha,
+            "task": task_dict,
+        }
 
     def complete_epic(self, tid):
         """Roll up only verified children, then run the epic's own acceptance check."""

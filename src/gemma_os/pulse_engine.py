@@ -146,6 +146,7 @@ _DEFAULT_PULSE_CONTROLS: Dict[str, Any] = {
     "schema_version": 2,
     "armed": False,
     "paused": False,
+    "intake_enabled": True,
     "agy_enabled": True,
     "codex_enabled": True,
     "claude_enabled": True,
@@ -305,8 +306,11 @@ class AutonomousPulseEngine:
                 with open(self.control_path, "r", encoding="utf-8") as fh:
                     loaded = json.load(fh)
                 if isinstance(loaded, dict):
+                    was_coding_only = bool(loaded.get("coding_only", False))
                     migrated = HerdrOrchestrationBridge.normalize_target_permissions(loaded)
                     migrated.pop("coding_only", None)
+                    if was_coding_only and "intake_enabled" not in migrated:
+                        migrated["intake_enabled"] = False
                     ctrl.update(migrated)
                     ctrl["app_o_matic_enabled"] = bool(ctrl.get("codex_enabled", True))
             except (OSError, ValueError):
@@ -333,10 +337,10 @@ class AutonomousPulseEngine:
             if "app_o_matic_enabled" in updates and "codex_enabled" not in updates:
                 updates = dict(updates)
                 updates["codex_enabled"] = bool(updates["app_o_matic_enabled"])
-            for key in ("armed", "paused"):
+            for key in ("armed", "paused", "intake_enabled"):
                 if key in updates and type(updates[key]) is not bool:
                     raise ValueError(f"{key} must be a boolean")
-            for b_key in ("armed", "paused", "agy_enabled", "codex_enabled", "claude_enabled"):
+            for b_key in ("armed", "paused", "intake_enabled", "agy_enabled", "codex_enabled", "claude_enabled"):
                 if b_key in updates and updates[b_key] is not None:
                     ctrl[b_key] = bool(updates[b_key])
             ctrl["app_o_matic_enabled"] = bool(ctrl.get("codex_enabled", True))

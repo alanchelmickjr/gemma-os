@@ -91,6 +91,7 @@ impl PulseConfig {
 pub struct PulseControl {
     pub armed: bool,
     pub paused: bool,
+    pub intake_enabled: bool,
     pub agy_enabled: bool,
     pub codex_enabled: bool,
     pub claude_enabled: bool,
@@ -107,6 +108,7 @@ impl Default for PulseControl {
         Self {
             armed: false, // Hard operator-safety invariant: ALWAYS boots DISARMED!
             paused: false,
+            intake_enabled: true,
             agy_enabled: true,
             codex_enabled: true,
             claude_enabled: true,
@@ -208,6 +210,11 @@ pub fn load_or_init_control(path: &Path) -> PulseControl {
         if let Some(v) = extract_json_bool(&raw, "paused") {
             ctrl.paused = v;
         }
+        if let Some(v) = extract_json_bool(&raw, "intake_enabled") {
+            ctrl.intake_enabled = v;
+        } else if extract_json_bool(&raw, "coding_only") == Some(true) {
+            ctrl.intake_enabled = false;
+        }
         if let Some(v) = extract_json_bool(&raw, "agy_enabled") {
             ctrl.agy_enabled = v;
         }
@@ -246,6 +253,7 @@ pub fn load_or_init_control(path: &Path) -> PulseControl {
             "  \"armed\": false,\n",
             "  \"claude_enabled\": true,\n",
             "  \"codex_enabled\": true,\n",
+            "  \"intake_enabled\": true,\n",
             "  \"mail_mode\": \"DRAFT_OUTBOX\",\n",
             "  \"mail_poll_interval_sec\": 3600,\n",
             "  \"open_loop_interval_sec\": 60,\n",
@@ -469,6 +477,7 @@ fn write_pulse_state(
             "  \"codex_enabled\": {},\n",
             "  \"engine\": \"gemma-pulse-rust-0.2.0\",\n",
             "  \"inbox_ingested\": {},\n",
+            "  \"intake_enabled\": {},\n",
             "  \"last_event\": \"{}\",\n",
             "  \"mail_polls\": {},\n",
             "  \"open_loop_paces\": {},\n",
@@ -489,6 +498,7 @@ fn write_pulse_state(
         ctrl.claude_enabled,
         ctrl.codex_enabled,
         counters.inbox_ingested,
+        ctrl.intake_enabled,
         json_escape(&counters.last_event),
         counters.mail_polls,
         counters.open_loop_paces,
@@ -593,89 +603,89 @@ fn run_reactor_tick(
         }
     }
 
-    // 3. Ingest any newly dropped resume / email files in data/intake/inbox/ (<50 ms)
-    if inbox_files > 0 {
-        write_pulse_state(cfg, "INGESTING_INBOX", &ctrl, counters, inbox_files);
+    // 3–5. Optional Inbox File Intake, Steward Sieve & 26B Evaluation (gated by intake_enabled switch)
+    if ctrl.intake_enabled {
+        if inbox_files > 0 {
+            write_pulse_state(cfg, "INGESTING_INBOX", &ctrl, counters, inbox_files);
+            match call_socket_preemptible(
+                &cfg.socket_path,
+                "pulse_ingest_inbox",
+                "{}",
+                Duration::from_secs(20),
+                make_preempt_check(),
+            ) {
+                RpcOutcome::Completed(resp) => {
+                    let n = extract_json_f64(&resp, "ingested_count").unwrap_or(0.0) as u64;
+                    if n > 0 {
+                        counters.inbox_ingested += n;
+                        counters.last_event = format!("Ingested {} new inbox resume/email packet(s)", n);
+                    }
+                }
+                RpcOutcome::Preempted(why) => {
+                    counters.preemptions += 1;
+                    counters.last_event = format!("Preempted inbox ingest ({})", why);
+                    write_pulse_state(cfg, "P0_YIELDING_TO_OPERATOR", &ctrl, counters, inbox_files);
+                    return;
+                }
+                RpcOutcome::TransportErr(e) => {
+                    counters.last_event = format!("Socket wait: {}", e);
+                    write_pulse_state(cfg, "WAITING_FOR_SOCKET", &ctrl, counters, inbox_files);
+                    return;
+                }
+            }
+        }
+
+        write_pulse_state(cfg, "P1_STEWARD_TRIAGE", &ctrl, counters, 0);
         match call_socket_preemptible(
             &cfg.socket_path,
-            "pulse_ingest_inbox",
+            "pulse_triage_next",
             "{}",
-            Duration::from_secs(20),
+            Duration::from_secs(45),
             make_preempt_check(),
         ) {
             RpcOutcome::Completed(resp) => {
-                let n = extract_json_f64(&resp, "ingested_count").unwrap_or(0.0) as u64;
-                if n > 0 {
-                    counters.inbox_ingested += n;
-                    counters.last_event = format!("Ingested {} new inbox resume/email packet(s)", n);
+                if extract_json_bool(&resp, "processed").unwrap_or(false) {
+                    counters.p1_triaged += 1;
+                    let summary = extract_json_str(&resp, "summary").unwrap_or_else(|| "triaged item".to_string());
+                    counters.last_event = format!("P1 Steward Sieve: {}", summary);
+                    write_pulse_state(cfg, "IDLE_WATCHING", &ctrl, counters, 0);
+                    return;
                 }
             }
             RpcOutcome::Preempted(why) => {
                 counters.preemptions += 1;
-                counters.last_event = format!("Preempted inbox ingest ({})", why);
-                write_pulse_state(cfg, "P0_YIELDING_TO_OPERATOR", &ctrl, counters, inbox_files);
+                counters.last_event = format!("Preempted P1 Steward Sieve in <25ms ({})", why);
+                write_pulse_state(cfg, "P0_YIELDING_TO_OPERATOR", &ctrl, counters, 0);
                 return;
             }
-            RpcOutcome::TransportErr(e) => {
-                counters.last_event = format!("Socket wait: {}", e);
-                write_pulse_state(cfg, "WAITING_FOR_SOCKET", &ctrl, counters, inbox_files);
-                return;
-            }
+            RpcOutcome::TransportErr(_) => {}
         }
-    }
 
-    // 4. Lane P1 (Steward E4B :8091 Sieve): fast <0.8s rubric triage of next NEW resume/email
-    write_pulse_state(cfg, "P1_STEWARD_TRIAGE", &ctrl, counters, 0);
-    match call_socket_preemptible(
-        &cfg.socket_path,
-        "pulse_triage_next",
-        "{}",
-        Duration::from_secs(45),
-        make_preempt_check(),
-    ) {
-        RpcOutcome::Completed(resp) => {
-            if extract_json_bool(&resp, "processed").unwrap_or(false) {
-                counters.p1_triaged += 1;
-                let summary = extract_json_str(&resp, "summary").unwrap_or_else(|| "triaged item".to_string());
-                counters.last_event = format!("P1 Steward Sieve: {}", summary);
-                write_pulse_state(cfg, "IDLE_WATCHING", &ctrl, counters, 0);
+        write_pulse_state(cfg, "P2_EXECUTIVE_EVAL", &ctrl, counters, 0);
+        match call_socket_preemptible(
+            &cfg.socket_path,
+            "pulse_evaluate_next",
+            "{}",
+            Duration::from_secs(125),
+            make_preempt_check(),
+        ) {
+            RpcOutcome::Completed(resp) => {
+                if extract_json_bool(&resp, "processed").unwrap_or(false) {
+                    counters.p2_evaluated += 1;
+                    let summary = extract_json_str(&resp, "summary").unwrap_or_else(|| "evaluated candidate".to_string());
+                    counters.last_event = format!("P2 Gemma-Prime 26B: {}", summary);
+                    write_pulse_state(cfg, "IDLE_WATCHING", &ctrl, counters, 0);
+                    return;
+                }
+            }
+            RpcOutcome::Preempted(why) => {
+                counters.preemptions += 1;
+                counters.last_event = format!("Preempted P2 Gemma-Prime 26B in <25ms ({})", why);
+                write_pulse_state(cfg, "P0_YIELDING_TO_OPERATOR", &ctrl, counters, 0);
                 return;
             }
+            RpcOutcome::TransportErr(_) => {}
         }
-        RpcOutcome::Preempted(why) => {
-            counters.preemptions += 1;
-            counters.last_event = format!("Preempted P1 Steward Sieve in <25ms ({})", why);
-            write_pulse_state(cfg, "P0_YIELDING_TO_OPERATOR", &ctrl, counters, 0);
-            return;
-        }
-        RpcOutcome::TransportErr(_) => {}
-    }
-
-    // 5. Lane P2a (Executive 26B :8090 Deep Evaluation & Draft Outbox): evaluate next shortlisted item
-    write_pulse_state(cfg, "P2_EXECUTIVE_EVAL", &ctrl, counters, 0);
-    match call_socket_preemptible(
-        &cfg.socket_path,
-        "pulse_evaluate_next",
-        "{}",
-        Duration::from_secs(125),
-        make_preempt_check(),
-    ) {
-        RpcOutcome::Completed(resp) => {
-            if extract_json_bool(&resp, "processed").unwrap_or(false) {
-                counters.p2_evaluated += 1;
-                let summary = extract_json_str(&resp, "summary").unwrap_or_else(|| "evaluated candidate".to_string());
-                counters.last_event = format!("P2 Gemma-Prime 26B: {}", summary);
-                write_pulse_state(cfg, "IDLE_WATCHING", &ctrl, counters, 0);
-                return;
-            }
-        }
-        RpcOutcome::Preempted(why) => {
-            counters.preemptions += 1;
-            counters.last_event = format!("Preempted P2 Gemma-Prime 26B in <25ms ({})", why);
-            write_pulse_state(cfg, "P0_YIELDING_TO_OPERATOR", &ctrl, counters, 0);
-            return;
-        }
-        RpcOutcome::TransportErr(_) => {}
     }
 
     // 6. Standing Recurring Loops (e.g. LOOP-MAIL-HOURLY every 3600s via 'codex', or custom Gemma-Prime loops)
@@ -787,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn armed_runs_pm_pacer_before_triage_and_respects_pause() {
+    fn armed_runs_pm_pacer_skips_intake_when_disabled_and_respects_pause() {
         let root = temp_ssd_dir("armed_pm");
         let sock = root.join("s.sock");
         let dir = fs::File::open(&root).unwrap();
@@ -796,6 +806,7 @@ mod tests {
                         "--socket".into(), sock.display().to_string()];
         let (cfg, _) = PulseConfig::from_env_and_args(&args);
         fs::create_dir_all(&cfg.inbox_dir).unwrap();
+        fs::write(cfg.inbox_dir.join("mail.txt"), "pending").unwrap();
         let srv = thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
             let mut requests = Vec::new();
@@ -816,14 +827,16 @@ mod tests {
         fs::write(&cfg.control_path, r#"{"armed":true,"paused":true}"#).unwrap();
         run_reactor_tick(&cfg, &mut counters, &mut mail, &mut pace, &mut seq);
         assert_eq!(counters.open_loop_paces, 0);
-        fs::write(&cfg.control_path, r#"{"armed":true,"paused":false}"#).unwrap();
+        fs::write(&cfg.control_path, r#"{"armed":true,"paused":false,"intake_enabled":false}"#).unwrap();
         run_reactor_tick(&cfg, &mut counters, &mut mail, &mut pace, &mut seq);
         let seen = srv.join().unwrap();
-        assert_eq!(seen.first().map(|s| s.as_str()), Some("pulse_pace_open_loops"));
+        assert_eq!(seen, vec!["pulse_pace_open_loops", "pulse_fire_due_loops"]);
         assert_eq!(counters.open_loop_paces, 1);
+        assert_eq!(counters.inbox_ingested, 0);
         let state = fs::read_to_string(cfg.state_path).unwrap();
         assert_eq!(extract_json_str(&state, "phase").as_deref(), Some("IDLE_WATCHING"));
         assert_eq!(extract_json_bool(&state, "armed"), Some(true));
+        assert_eq!(extract_json_bool(&state, "intake_enabled"), Some(false));
         fs::remove_dir_all(root).unwrap();
     }
 

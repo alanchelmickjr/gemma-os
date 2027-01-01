@@ -1859,6 +1859,7 @@
             <button class="brass-btn ghost active" id="btnPulseAgy" onclick="triggerPulseAction('toggle_agy')" title="Permit or block Gemma/Pulse access to all AGY agents">AGY: ON</button>
             <button class="brass-btn ghost active" id="btnPulseCodex" onclick="triggerPulseAction('toggle_codex')" title="Permit or block Gemma/Pulse access to all Codex agents">CODEX: ON</button>
             <button class="brass-btn ghost active" id="btnPulseClaude" onclick="triggerPulseAction('toggle_claude')" title="Permit or block Gemma/Pulse access to all Claude agents">CLAUDE: ON</button>
+            <button class="brass-btn ghost active" id="btnPulseIntake" onclick="triggerPulseAction('toggle_intake')" title="Enable or pause background data/intake/inbox/ file triage while Pulse is armed">INTAKE: ON</button>
           </div>
           <div class="mini-stats-strip">
             <div class="mini-stat"><div class="v cyan" id="pulseStatPhase">DISARMED</div><div class="l">Rust Core</div></div>
@@ -2668,6 +2669,12 @@
       bClaude.textContent = `CLAUDE: ${claudeOn ? "ON" : "OFF"}`;
       bClaude.className = claudeOn ? "brass-btn ghost active" : "brass-btn danger-active";
     }
+    const intakeOn = ctrl.intake_enabled !== false;
+    const bIntake = document.getElementById("btnPulseIntake");
+    if (bIntake) {
+      bIntake.textContent = `INTAKE: ${intakeOn ? "ON" : "OFF"}`;
+      bIntake.className = intakeOn ? "brass-btn ghost active" : "brass-btn ghost";
+    }
     const stPhase = document.getElementById("pulseStatPhase");
     if (stPhase) stPhase.textContent = phase.replace("P0_YIELDING_TO_OPERATOR", "P0 YIELD").replace("IDLE_WATCHING", "WATCHING").replace("RECURRING_LOOPS_CHECK", "LOOP SYNC");
     const box = document.getElementById("pulseBoardList");
@@ -2889,7 +2896,7 @@
         } else if (!wo || ["APPROVED","CANCELLED"].includes(wo.status)) {
           actionBtns += cmd("EDIT", "editBrief(" + ident + ")");
           if (t.assignee === "OPERATOR" && !t.acceptance_check) actionBtns += cmd("DONE", move("DONE"));
-          if (t.acceptance_check && st === "READY" && !t.subtask_ids?.length)
+          if (t.acceptance_check && st === "READY" && t.evidence && !t.subtask_ids?.length)
             actionBtns += cmd("VERIFY HEAD", "resolveSpine('verify_task'," + ident + ",'')");
           if (t.assignee === "FRONTIER_SUBAGENT" && st === "READY" && t.evidence && !t.decision_question)
             actionBtns += cmd("QUEUE", "assignTaskToAgy(" + ident + ")");

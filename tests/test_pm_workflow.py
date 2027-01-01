@@ -568,11 +568,27 @@ class ProjectWorkflowTest(SpineFixture):
         for w in self.terminal.wires:
             self.assertNotEqual(w[2], "codex")
 
-        # Operator verify_task_on_head verifies an existing task on clean checkout HEAD!
+        # Operator verify_task_on_head verifies an existing task on clean checkout HEAD,
+        # while rejecting unconfirmed BACKLOG proposals, parent epics, and tasks with open work orders!
+        t_unconfirmed = self.new("Unconfirmed agent proposal", operator=False, acceptance_check="test")
+        self.assertEqual(self.task(t_unconfirmed)["state"], "BACKLOG")
+        with self.assertRaises(GateViolationError):
+            self.spine.verify_task_on_head(t_unconfirmed)
+        t_epic = self.new("Parent epic cannot shortcut rollup", assignee="GEMMA_26B")
+        self.new("Child under epic", parent_task_id=t_epic)
+        with self.assertRaises(GateViolationError):
+            self.spine.verify_task_on_head(t_epic)
         t_head = self.new("Verify existing commit on HEAD")
         v_res = dash.handle_spine_action({"action": "verify_task", "task_id": t_head})
         t_after = [t for t in v_res["tasks"] if t["task_id"] == t_head][0]
         self.assertEqual(t_after["state"], "DONE")
+        # Already-VERIFIED DONE task cannot have its verified attempt overwritten by a duplicate verify_task_on_head
+        with self.assertRaises(GateViolationError):
+            self.spine.verify_task_on_head(t_head)
+
+        # Intake switch toggles independently of armed state (and legacy coding_only:true migrates to intake_enabled:false)
+        toggled_intake = dash.handle_pulse_action({"action": "toggle_intake"})["controls"]
+        self.assertFalse(toggled_intake["intake_enabled"])
 
         ctrl = dash.handle_pulse_action({"action": "toggle_arm"})["controls"]
         self.assertFalse(ctrl["armed"])
