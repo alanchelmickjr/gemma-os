@@ -227,7 +227,7 @@ class ProjectScheduler:
                     raise GateViolationError("Drift review needs a different reviewer tab")
                 reserved = self.db.execute(
                     "SELECT 1 FROM pm_calls c JOIN job_tasks t ON c.task_id=t.task_id AND c.generation=t.generation "
-                    "WHERE c.pane=? AND c.state IN ('SENT','SENDING','UNCERTAIN') AND "
+                    "WHERE c.pane=? AND c.state IN ('SENT','SENDING','UNCERTAIN') AND t.state!='DONE' AND "
                     "(c.stage!='BUILD' OR t.state='READY') LIMIT 1", (pane,)).fetchone()
                 if reserved or repository_head(repo) != revision:
                     return "WAIT", ""
@@ -301,7 +301,8 @@ class ProjectScheduler:
         if task["state"] == "VERIFYING":
             if order.get("status") != "SUBMITTED" or head != order["commit_sha"]:
                 raise GateViolationError("Submission needs reconciliation with main")
-            stages = list(agent_pen.active_review_stages(self.pulse.get_controls()))
+            with self.spine.graph._lock:
+                stages = list(self.spine.required_review_stages_locked(task, order, task["active_attempt_id"]))
         else:
             if not order:
                 with self.spine.graph._lock:

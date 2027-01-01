@@ -108,7 +108,7 @@ impl Default for PulseControl {
         Self {
             armed: false, // Hard operator-safety invariant: ALWAYS boots DISARMED!
             paused: false,
-            intake_enabled: true,
+            intake_enabled: false, // Background inbox intake defaults OFF until explicitly enabled!
             agy_enabled: true,
             codex_enabled: true,
             claude_enabled: true,
@@ -145,12 +145,24 @@ pub fn json_escape(input: &str) -> String {
     out
 }
 
+/// Helper locating `"<key>"` followed by `:` (skipping string-value occurrences of `"<key>"` inside arrays).
+fn find_json_key_value<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{}\"", key);
+    let mut offset = 0usize;
+    while let Some(rel) = raw[offset..].find(&pat) {
+        let after_idx = offset + rel + pat.len();
+        let after = raw[after_idx..].trim_start();
+        if let Some(after_colon) = after.strip_prefix(':') {
+            return Some(after_colon.trim_start());
+        }
+        offset = after_idx;
+    }
+    None
+}
+
 /// Lightweight zero-dependency flat JSON field extractor for control/state files & RPC replies.
 pub fn extract_json_bool(raw: &str, key: &str) -> Option<bool> {
-    let pat = format!("\"{}\"", key);
-    let idx = raw.find(&pat)?;
-    let after = raw[idx + pat.len()..].trim_start();
-    let after_colon = after.strip_prefix(':')?.trim_start();
+    let after_colon = find_json_key_value(raw, key)?;
     if after_colon.starts_with("true") {
         Some(true)
     } else if after_colon.starts_with("false") {
@@ -161,10 +173,7 @@ pub fn extract_json_bool(raw: &str, key: &str) -> Option<bool> {
 }
 
 pub fn extract_json_f64(raw: &str, key: &str) -> Option<f64> {
-    let pat = format!("\"{}\"", key);
-    let idx = raw.find(&pat)?;
-    let after = raw[idx + pat.len()..].trim_start();
-    let after_colon = after.strip_prefix(':')?.trim_start();
+    let after_colon = find_json_key_value(raw, key)?;
     let end = after_colon
         .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))
         .unwrap_or(after_colon.len());
@@ -175,10 +184,7 @@ pub fn extract_json_f64(raw: &str, key: &str) -> Option<f64> {
 }
 
 pub fn extract_json_str(raw: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{}\"", key);
-    let idx = raw.find(&pat)?;
-    let after = raw[idx + pat.len()..].trim_start();
-    let after_colon = after.strip_prefix(':')?.trim_start();
+    let after_colon = find_json_key_value(raw, key)?;
     let inner = after_colon.strip_prefix('"')?;
     let mut out = String::new();
     let mut chars = inner.chars();
@@ -253,7 +259,7 @@ pub fn load_or_init_control(path: &Path) -> PulseControl {
             "  \"armed\": false,\n",
             "  \"claude_enabled\": true,\n",
             "  \"codex_enabled\": true,\n",
-            "  \"intake_enabled\": true,\n",
+            "  \"intake_enabled\": false,\n",
             "  \"mail_mode\": \"DRAFT_OUTBOX\",\n",
             "  \"mail_poll_interval_sec\": 3600,\n",
             "  \"open_loop_interval_sec\": 60,\n",
@@ -603,8 +609,32 @@ fn run_reactor_tick(
         }
     }
 
-    // 3–5. Optional Inbox File Intake, Steward Sieve & 26B Evaluation (gated by intake_enabled switch)
+    let make_intake_preempt_check = || {
+        let cfg_cl = cfg.clone();
+        move || -> Option<&'static str> {
+            let live_ctrl = load_or_init_control(&cfg_cl.control_path);
+            if !live_ctrl.armed || live_ctrl.paused {
+                return Some("operator_disarmed_or_paused");
+            }
+            if !live_ctrl.intake_enabled {
+                return Some("operator_disabled_intake");
+            }
+            is_p0_operator_preempting(&cfg_cl, &live_ctrl, now_epoch_sec())
+        }
+    };
+
+    // 3–5. Optional Inbox File Intake, Steward Sieve & 26B Evaluation (re-read live control after PM_CHECK)
+    let ctrl = load_or_init_control(&cfg.control_path);
+    if !ctrl.armed {
+        write_pulse_state(cfg, "DISARMED", &ctrl, counters, inbox_files);
+        return;
+    }
+    if ctrl.paused {
+        write_pulse_state(cfg, "PAUSED", &ctrl, counters, inbox_files);
+        return;
+    }
     if ctrl.intake_enabled {
+        let inbox_files = has_unprocessed_inbox_files(&cfg.inbox_dir);
         if inbox_files > 0 {
             write_pulse_state(cfg, "INGESTING_INBOX", &ctrl, counters, inbox_files);
             match call_socket_preemptible(
@@ -612,7 +642,7 @@ fn run_reactor_tick(
                 "pulse_ingest_inbox",
                 "{}",
                 Duration::from_secs(20),
-                make_preempt_check(),
+                make_intake_preempt_check(),
             ) {
                 RpcOutcome::Completed(resp) => {
                     let n = extract_json_f64(&resp, "ingested_count").unwrap_or(0.0) as u64;
@@ -624,8 +654,10 @@ fn run_reactor_tick(
                 RpcOutcome::Preempted(why) => {
                     counters.preemptions += 1;
                     counters.last_event = format!("Preempted inbox ingest ({})", why);
-                    write_pulse_state(cfg, "P0_YIELDING_TO_OPERATOR", &ctrl, counters, inbox_files);
-                    return;
+                    if why != "operator_disabled_intake" {
+                        write_pulse_state(cfg, "P0_YIELDING_TO_OPERATOR", &ctrl, counters, inbox_files);
+                        return;
+                    }
                 }
                 RpcOutcome::TransportErr(e) => {
                     counters.last_event = format!("Socket wait: {}", e);
@@ -635,56 +667,64 @@ fn run_reactor_tick(
             }
         }
 
-        write_pulse_state(cfg, "P1_STEWARD_TRIAGE", &ctrl, counters, 0);
-        match call_socket_preemptible(
-            &cfg.socket_path,
-            "pulse_triage_next",
-            "{}",
-            Duration::from_secs(45),
-            make_preempt_check(),
-        ) {
-            RpcOutcome::Completed(resp) => {
-                if extract_json_bool(&resp, "processed").unwrap_or(false) {
-                    counters.p1_triaged += 1;
-                    let summary = extract_json_str(&resp, "summary").unwrap_or_else(|| "triaged item".to_string());
-                    counters.last_event = format!("P1 Steward Sieve: {}", summary);
-                    write_pulse_state(cfg, "IDLE_WATCHING", &ctrl, counters, 0);
-                    return;
+        if load_or_init_control(&cfg.control_path).intake_enabled {
+            write_pulse_state(cfg, "P1_STEWARD_TRIAGE", &ctrl, counters, 0);
+            match call_socket_preemptible(
+                &cfg.socket_path,
+                "pulse_triage_next",
+                "{}",
+                Duration::from_secs(45),
+                make_intake_preempt_check(),
+            ) {
+                RpcOutcome::Completed(resp) => {
+                    if extract_json_bool(&resp, "processed").unwrap_or(false) {
+                        counters.p1_triaged += 1;
+                        let summary = extract_json_str(&resp, "summary").unwrap_or_else(|| "triaged item".to_string());
+                        counters.last_event = format!("P1 Steward Sieve: {}", summary);
+                        write_pulse_state(cfg, "IDLE_WATCHING", &ctrl, counters, 0);
+                        return;
+                    }
                 }
+                RpcOutcome::Preempted(why) => {
+                    counters.preemptions += 1;
+                    counters.last_event = format!("Preempted P1 Steward Sieve in <25ms ({})", why);
+                    if why != "operator_disabled_intake" {
+                        write_pulse_state(cfg, "P0_YIELDING_TO_OPERATOR", &ctrl, counters, 0);
+                        return;
+                    }
+                }
+                RpcOutcome::TransportErr(_) => {}
             }
-            RpcOutcome::Preempted(why) => {
-                counters.preemptions += 1;
-                counters.last_event = format!("Preempted P1 Steward Sieve in <25ms ({})", why);
-                write_pulse_state(cfg, "P0_YIELDING_TO_OPERATOR", &ctrl, counters, 0);
-                return;
-            }
-            RpcOutcome::TransportErr(_) => {}
         }
 
-        write_pulse_state(cfg, "P2_EXECUTIVE_EVAL", &ctrl, counters, 0);
-        match call_socket_preemptible(
-            &cfg.socket_path,
-            "pulse_evaluate_next",
-            "{}",
-            Duration::from_secs(125),
-            make_preempt_check(),
-        ) {
-            RpcOutcome::Completed(resp) => {
-                if extract_json_bool(&resp, "processed").unwrap_or(false) {
-                    counters.p2_evaluated += 1;
-                    let summary = extract_json_str(&resp, "summary").unwrap_or_else(|| "evaluated candidate".to_string());
-                    counters.last_event = format!("P2 Gemma-Prime 26B: {}", summary);
-                    write_pulse_state(cfg, "IDLE_WATCHING", &ctrl, counters, 0);
-                    return;
+        if load_or_init_control(&cfg.control_path).intake_enabled {
+            write_pulse_state(cfg, "P2_EXECUTIVE_EVAL", &ctrl, counters, 0);
+            match call_socket_preemptible(
+                &cfg.socket_path,
+                "pulse_evaluate_next",
+                "{}",
+                Duration::from_secs(125),
+                make_intake_preempt_check(),
+            ) {
+                RpcOutcome::Completed(resp) => {
+                    if extract_json_bool(&resp, "processed").unwrap_or(false) {
+                        counters.p2_evaluated += 1;
+                        let summary = extract_json_str(&resp, "summary").unwrap_or_else(|| "evaluated candidate".to_string());
+                        counters.last_event = format!("P2 Gemma-Prime 26B: {}", summary);
+                        write_pulse_state(cfg, "IDLE_WATCHING", &ctrl, counters, 0);
+                        return;
+                    }
                 }
+                RpcOutcome::Preempted(why) => {
+                    counters.preemptions += 1;
+                    counters.last_event = format!("Preempted P2 Gemma-Prime 26B in <25ms ({})", why);
+                    if why != "operator_disabled_intake" {
+                        write_pulse_state(cfg, "P0_YIELDING_TO_OPERATOR", &ctrl, counters, 0);
+                        return;
+                    }
+                }
+                RpcOutcome::TransportErr(_) => {}
             }
-            RpcOutcome::Preempted(why) => {
-                counters.preemptions += 1;
-                counters.last_event = format!("Preempted P2 Gemma-Prime 26B in <25ms ({})", why);
-                write_pulse_state(cfg, "P0_YIELDING_TO_OPERATOR", &ctrl, counters, 0);
-                return;
-            }
-            RpcOutcome::TransportErr(_) => {}
         }
     }
 
@@ -762,12 +802,52 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     fn temp_ssd_dir(tag: &str) -> PathBuf {
-        let base = env::var("TMPDIR")
-            .unwrap_or_else(|_| "/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f/dexter-work-20260912/tmp".to_string());
+        let ssd_root = env::var("GEMMA_OS_STORAGE_ROOT")
+            .unwrap_or_else(|_| "/media/robot/c60f3495-69e9-4df7-aac4-0e1fc33e873f".to_string());
+        assert!(
+            ssd_root.starts_with("/media/"),
+            "GEMMA_OS_STORAGE_ROOT must point to a mounted external SSD (/media/...), got: {}",
+            ssd_root
+        );
+        let default_tmp = format!("{}/dexter-work-20260912/tmp", ssd_root.trim_end_matches('/'));
+        let raw_base = env::var("TMPDIR").unwrap_or_else(|_| default_tmp.clone());
+        let base = if raw_base.starts_with(&ssd_root) {
+            raw_base
+        } else {
+            default_tmp
+        };
+        assert!(
+            Path::new(&ssd_root).is_dir(),
+            "Verified SSD mount is missing at {}",
+            ssd_root
+        );
         let dir = Path::new(&base).join(format!("gp_{}_{}", tag, process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create SSD test dir");
+        let canon = fs::canonicalize(&dir).expect("canonicalize SSD test dir");
+        let canon_ssd = fs::canonicalize(&ssd_root).expect("canonicalize SSD root");
+        assert!(
+            canon.starts_with(&canon_ssd),
+            "Rust test scratch escaped verified SSD: {:?}",
+            canon
+        );
         dir
+    }
+
+    #[test]
+    fn test_json_key_shadowing_and_default_intake_disabled() {
+        let def = PulseControl::default();
+        assert!(!def.armed);
+        assert!(!def.intake_enabled);
+        let shadowed = r#"{
+            "allowed_tab_labels": ["agy", "intake_enabled", "armed"],
+            "armed": true,
+            "intake_enabled": false,
+            "quiet_gap_sec": 3.5
+        }"#;
+        assert_eq!(extract_json_bool(shadowed, "armed"), Some(true));
+        assert_eq!(extract_json_bool(shadowed, "intake_enabled"), Some(false));
+        assert_eq!(extract_json_f64(shadowed, "quiet_gap_sec"), Some(3.5));
     }
 
     #[test]

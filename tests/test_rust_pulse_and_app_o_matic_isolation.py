@@ -446,12 +446,14 @@ print('{{"result":{{}}}}')
             )
             st0 = svc.handle("pulse_status")
             self.assertFalse(st0["controls"]["armed"])
+            self.assertFalse(st0["controls"]["intake_enabled"])
             self.assertEqual(st0["rust_daemon"]["phase"], "DISARMED")
             self.assertEqual(st0["counts"]["NEW"], 0)
             self.assertEqual(len(dispatched_prompts), 0)
             self.assertTrue(os.path.isfile(docx_path))
 
-            # 3. Operator explicitly ARMS Pulse via Command Deck /api/pulse
+            # 3. Operator explicitly ARMS Pulse via Command Deck /api/pulse.
+            #    Because intake_enabled defaults to False (Codex P1 #1), an armed tick skips inbox files until enabled!
             arm_req = urllib.request.Request(
                 f"{dash.url}/api/pulse",
                 data=b'{"action":"arm"}',
@@ -461,12 +463,30 @@ print('{{"result":{{}}}}')
             with urllib.request.urlopen(arm_req, timeout=5.0) as aresp:
                 self.assertTrue(json.loads(aresp.read().decode("utf-8"))["ok"])
 
-            # 4. Run 4 ticks of real Rust gemma-pulse binary:
+            subprocess.run(
+                [rust_bin, "--data-dir", self.cfg.data_dir, "--socket", self.cfg.socket_path, "--once"],
+                check=True,
+                timeout=15.0,
+            )
+            st_no_intake = svc.handle("pulse_status")
+            self.assertEqual(st_no_intake["counts"]["NEW"], 0)
+            self.assertTrue(os.path.isfile(docx_path))
+
+            # Operator explicitly enables background intake in Pulse switchboard:
+            intake_req = urllib.request.Request(
+                f"{dash.url}/api/pulse",
+                data=b'{"action":"set_controls","intake_enabled":true}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(intake_req, timeout=5.0) as iresp:
+                self.assertTrue(json.loads(iresp.read().decode("utf-8"))["ok"])
+
+            # 4. Run 3 ticks of real Rust gemma-pulse binary now that intake_enabled=True:
             #    Tick 1: ingests .docx + .eml and runs P1 Steward Sieve on item #1
             #    Tick 2: runs P1 Steward Sieve on item #2
             #    Tick 3: runs P2 Gemma-Prime 26B evaluation + Draft Outbox on shortlisted Maya Lin
-            #    Tick 4: fires due LOOP-MAIL-HOURLY -> codex (w7:p1) and advances next_run_epoch by +3600s!
-            for _ in range(4):
+            for _ in range(3):
                 subprocess.run(
                     [rust_bin, "--data-dir", self.cfg.data_dir, "--socket", self.cfg.socket_path, "--once"],
                     check=True,
@@ -620,6 +640,24 @@ print('{{"result":{{}}}}')
                 )
 
             mcp = GemmaOSMcpServer(self.cfg, client=BridgeClient(self.cfg))
+            # Codex P1 #2: While intake_enabled defaults to False, MCP gemma_pulse_ingest (even with spoofed
+            # manual_override=True) MUST refuse to ingest inbox files!
+            blocked_resp = mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 76,
+                    "method": "tools/call",
+                    "params": {"name": "gemma_pulse_ingest", "arguments": {"manual_override": True}},
+                }
+            )
+            assert blocked_resp is not None
+            self.assertTrue(blocked_resp["result"]["isError"])
+            blocked_payload = json.loads(blocked_resp["result"]["content"][0]["text"])
+            self.assertEqual(blocked_payload["reason"], "intake_disabled")
+            self.assertTrue(os.path.isfile(batch_path))
+
+            # Operator explicitly enables intake_enabled -> MCP push callback ingests & evaluates immediately:
+            svc.pulse.update_controls({"intake_enabled": True})
             mcp_resp = mcp.handle_jsonrpc(
                 {
                     "jsonrpc": "2.0",

@@ -83,7 +83,7 @@ class GemmaOSService:
 
         self.coordinator.tool_harness.herdr_bridge.delivery_allowed = self._delivery_allowed
 
-    def _delivery_allowed(self, caller, target):
+    def _delivery_allowed(self, caller, target, wire_msg=""):
         if self._closed.is_set():
             return False
         if caller != "GEMMA-PULSE":
@@ -91,6 +91,16 @@ class GemmaOSService:
         ctrl = self.pulse.get_controls()
         if not ctrl["armed"] or ctrl["paused"]:
             return False
+        if "[GEMMA-PULSE RECURRING MAIL LOOP]" in str(wire_msg or ""):
+            loops = {lp["loop_id"]: lp for lp in self.pulse.list_recurring_loops()}
+            if not loops.get("LOOP-MAIL-HOURLY", {}).get("enabled", False):
+                return False
+        elif "[RECURRING LOOP " in str(wire_msg or ""):
+            m_lid = re.search(r"\[RECURRING LOOP ([A-Z0-9_-]+):", str(wire_msg or ""))
+            if m_lid:
+                loops = {lp["loop_id"]: lp for lp in self.pulse.list_recurring_loops()}
+                if not loops.get(m_lid.group(1), {}).get("enabled", False):
+                    return False
         if target.startswith("skill:"):
             try:
                 agent_pen.route(ctrl, target[6:])
@@ -449,15 +459,17 @@ class GemmaOSService:
             return {"ok": True, "created": created, "pulse": self.pulse.get_status()}
 
         if method == "pulse_ingest_inbox":
+            manual_ov = bool(p.get("manual_override", False))
             if bool(p.get("triage", False)) or bool(p.get("evaluate", False)) or p.get("items"):
                 return self.pulse.ingest_and_triage_now(
                     inline_items=list(p.get("items") or []),
                     run_triage=True if "triage" not in p else bool(p.get("triage")),
                     run_evaluate=True if "evaluate" not in p else bool(p.get("evaluate")),
                     max_items=int(p.get("max_items", 3)),
+                    manual_override=manual_ov,
                     should_abort=should_abort,
                 )
-            return self.pulse.ingest_inbox_directory()
+            return self.pulse.ingest_inbox_directory(manual_override=manual_ov)
 
         if method == "pulse_ingest_and_triage":
             return self.pulse.ingest_and_triage_now(
@@ -465,6 +477,7 @@ class GemmaOSService:
                 run_triage=True if "triage" not in p else bool(p.get("triage")),
                 run_evaluate=True if "evaluate" not in p else bool(p.get("evaluate")),
                 max_items=int(p.get("max_items", 3)),
+                manual_override=bool(p.get("manual_override", False)),
                 should_abort=should_abort,
             )
 
@@ -1272,7 +1285,7 @@ class BridgeClient:
             connected_and_sent = False
             try:
                 timeout = self.cfg.socket_request_timeout_seconds
-                if method in ("work_order_review", "pulse_pace_open_loops"):
+                if method in ("work_order_review", "pulse_pace_open_loops", "dashboard_reconcile"):
                     timeout = max(260, timeout)
                 sock.settimeout(timeout)
                 with _short_unix_socket_addr(self.cfg.socket_path) as conn_addr:

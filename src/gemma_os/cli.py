@@ -471,16 +471,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _print_json(
                     client.call(
                         "pulse_ingest_and_triage",
-                        {"triage": True, "evaluate": not bool(getattr(args, "no_evaluate", False))},
+                        {
+                            "triage": True,
+                            "evaluate": not bool(getattr(args, "no_evaluate", False)),
+                            "manual_override": True,
+                        },
                     )
                 )
             else:
-                _print_json(client.call("pulse_ingest_inbox"))
+                _print_json(client.call("pulse_ingest_inbox", {"manual_override": True}))
     elif args.cmd == "pulse-ingest":
         _print_json(
             client.call(
                 "pulse_ingest_and_triage",
-                {"triage": True, "evaluate": not bool(getattr(args, "no_evaluate", False))},
+                {
+                    "triage": True,
+                    "evaluate": not bool(getattr(args, "no_evaluate", False)),
+                    "manual_override": True,
+                },
             )
         )
     return 0

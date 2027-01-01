@@ -678,6 +678,9 @@ class GemmaOSMcpServer:
             elif tool_name == "gemma_consult_architect":
                 tool_args.update(channel="MCP", enable_sandbox_tools=False)
                 tool_args.pop("attention_frame", None)
+            elif tool_name == "gemma_pulse_ingest":
+                # Never allow subagents calling MCP to spoof manual_override when operator set INTAKE: OFF!
+                tool_args.pop("manual_override", None)
             rpc_method = _TOOL_TO_RPC_METHOD.get(tool_name)
             if not rpc_method:
                 return {

@@ -1855,11 +1855,11 @@
         <!-- TAB -0.5: PULSE SCHEDULER AND AGENT PEN -->
         <div class="tab-pane" id="panePulse">
           <div class="probe-bar" style="flex-wrap:wrap;">
-            <button class="brass-btn ghost" id="btnDeckPulseArm" onclick="triggerPulseAction('toggle_arm')">&#9889; PULSE: DISARMED</button>
-            <button class="brass-btn ghost active" id="btnPulseAgy" onclick="triggerPulseAction('toggle_agy')" title="Permit or block Gemma/Pulse access to all AGY agents">AGY: ON</button>
-            <button class="brass-btn ghost active" id="btnPulseCodex" onclick="triggerPulseAction('toggle_codex')" title="Permit or block Gemma/Pulse access to all Codex agents">CODEX: ON</button>
-            <button class="brass-btn ghost active" id="btnPulseClaude" onclick="triggerPulseAction('toggle_claude')" title="Permit or block Gemma/Pulse access to all Claude agents">CLAUDE: ON</button>
-            <button class="brass-btn ghost active" id="btnPulseIntake" onclick="triggerPulseAction('toggle_intake')" title="Enable or pause background data/intake/inbox/ file triage while Pulse is armed">INTAKE: ON</button>
+            <button class="brass-btn ghost" id="btnDeckPulseArm" onclick="triggerPulseAction('arm')">&#9889; PULSE: DISARMED</button>
+            <button class="brass-btn ghost active" id="btnPulseAgy" onclick="triggerPulseAction('set_controls', { agy_enabled: false })" title="Permit or block Gemma/Pulse access to all AGY agents">AGY: ON</button>
+            <button class="brass-btn ghost active" id="btnPulseCodex" onclick="triggerPulseAction('set_controls', { codex_enabled: false })" title="Permit or block Gemma/Pulse access to all Codex agents">CODEX: ON</button>
+            <button class="brass-btn ghost active" id="btnPulseClaude" onclick="triggerPulseAction('set_controls', { claude_enabled: false })" title="Permit or block Gemma/Pulse access to all Claude agents">CLAUDE: ON</button>
+            <button class="brass-btn ghost" id="btnPulseIntake" onclick="triggerPulseAction('set_controls', { intake_enabled: true })" title="Enable or pause background data/intake/inbox/ file triage while Pulse is armed">INTAKE: OFF</button>
           </div>
           <div class="mini-stats-strip">
             <div class="mini-stat"><div class="v cyan" id="pulseStatPhase">DISARMED</div><div class="l">Rust Core</div></div>
@@ -2652,28 +2652,32 @@
       el.textContent = armed ? "⚡ PULSE: ARMED" : "⚡ PULSE: DISARMED";
       el.className = armed ? "brass-btn voice-on" : "brass-btn ghost";
       el.title = armed ? "Disarm Rust gemma-pulse autonomous core" : "Arm Rust gemma-pulse autonomous core (respects per-loop ON/OFF toggles)";
-      el.onclick = () => triggerPulseAction("toggle_arm");
+      el.onclick = () => triggerPulseAction(armed ? "disarm" : "arm");
     });
     const bAgy = document.getElementById("btnPulseAgy");
     if (bAgy) {
       bAgy.textContent = `AGY: ${agyOn ? "ON" : "OFF"}`;
       bAgy.className = agyOn ? "brass-btn ghost active" : "brass-btn danger-active";
+      bAgy.onclick = () => triggerPulseAction("set_controls", { agy_enabled: !agyOn });
     }
     const bCodex = document.getElementById("btnPulseCodex");
     if (bCodex) {
       bCodex.textContent = `CODEX: ${codexOn ? "ON" : "OFF"}`;
       bCodex.className = codexOn ? "brass-btn ghost active" : "brass-btn danger-active";
+      bCodex.onclick = () => triggerPulseAction("set_controls", { codex_enabled: !codexOn });
     }
     const bClaude = document.getElementById("btnPulseClaude");
     if (bClaude) {
       bClaude.textContent = `CLAUDE: ${claudeOn ? "ON" : "OFF"}`;
       bClaude.className = claudeOn ? "brass-btn ghost active" : "brass-btn danger-active";
+      bClaude.onclick = () => triggerPulseAction("set_controls", { claude_enabled: !claudeOn });
     }
-    const intakeOn = ctrl.intake_enabled !== false;
+    const intakeOn = Boolean(ctrl.intake_enabled);
     const bIntake = document.getElementById("btnPulseIntake");
     if (bIntake) {
       bIntake.textContent = `INTAKE: ${intakeOn ? "ON" : "OFF"}`;
       bIntake.className = intakeOn ? "brass-btn ghost active" : "brass-btn ghost";
+      bIntake.onclick = () => triggerPulseAction("set_controls", { intake_enabled: !intakeOn });
     }
     const stPhase = document.getElementById("pulseStatPhase");
     if (stPhase) stPhase.textContent = phase.replace("P0_YIELDING_TO_OPERATOR", "P0 YIELD").replace("IDLE_WATCHING", "WATCHING").replace("RECURRING_LOOPS_CHECK", "LOOP SYNC");
@@ -2769,7 +2773,7 @@
             </span>
           </div>
           <div style="color:var(--brass-bright);font-weight:700;">${escHtml(d.subject)}</div>
-          <div style="white-space:pre-wrap;font-size:10.3px;margin-top:2px;">${escHtml(d.body.slice(0, 320))}</div>
+          <div style="white-space:pre-wrap;font-size:10.3px;margin-top:2px;max-height:180px;overflow-y:auto;">${escHtml(d.body)}</div>
         </div>
       `;
     }
@@ -2885,8 +2889,13 @@
       const claimInfo = (wo && wo.claimed_by) ? ` [${wo.claimed_by}]` : "";
 
       let actionBtns = "";
+      const hasUnreviewedCancel = Boolean(wo && wo.status === "CANCELLED" && wo.commit_sha);
+      const hasUnresolvedDecision = Boolean(t.decision_question && !(t.pm_calls || []).some(c => c.stage === "DECIDE" && c.state === "APPROVE"));
       if (isDone) {
-        actionBtns = `<button class="fold-btn" onclick="setSpineTaskState('${escHtml(t.task_id)}','READY')">&#8634; REOPEN</button>`;
+        if (t.acceptance_check && t.evidence && !t.subtask_ids?.length && !t.active_attempt_id && !hasUnreviewedCancel && !hasUnresolvedDecision) {
+          actionBtns += `<button class="fold-btn" onclick="resolveSpine('verify_task','${escHtml(t.task_id)}','')">VERIFY HEAD</button> `;
+        }
+        actionBtns += `<button class="fold-btn" onclick="setSpineTaskState('${escHtml(t.task_id)}','READY')">&#8634; REOPEN</button>`;
       } else {
         const cmd = (label, fn) => '<button class="fold-btn" onclick="' + fn + '">' + label + '</button> ';
         const ident = "'" + escHtml(t.task_id) + "'";
@@ -2896,7 +2905,7 @@
         } else if (!wo || ["APPROVED","CANCELLED"].includes(wo.status)) {
           actionBtns += cmd("EDIT", "editBrief(" + ident + ")");
           if (t.assignee === "OPERATOR" && !t.acceptance_check) actionBtns += cmd("DONE", move("DONE"));
-          if (t.acceptance_check && st === "READY" && t.evidence && !t.subtask_ids?.length)
+          if (t.acceptance_check && st === "READY" && t.evidence && !t.subtask_ids?.length && !hasUnreviewedCancel && !hasUnresolvedDecision)
             actionBtns += cmd("VERIFY HEAD", "resolveSpine('verify_task'," + ident + ",'')");
           if (t.assignee === "FRONTIER_SUBAGENT" && st === "READY" && t.evidence && !t.decision_question)
             actionBtns += cmd("QUEUE", "assignTaskToAgy(" + ident + ")");

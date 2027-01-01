@@ -1010,7 +1010,7 @@ class HerdrOrchestrationBridge:
         self._heal_lock = threading.Lock()
         self._allow_regular_file_socket_for_tests = False
         self.journal = DeliveryJournal(cfg)
-        self.delivery_allowed = lambda caller, target: True
+        self.delivery_allowed = lambda caller, target, wire_msg="": True
         self.shutdown_spool = threading.Event()
         self._spool_lock = threading.Lock()
         self._spool_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
@@ -1884,7 +1884,11 @@ class HerdrOrchestrationBridge:
                 st_now = "unknown"
                 pane_id = ""
                 try:
-                    if self.delivery_allowed(eff_caller, target) and self.is_available():
+                    try:
+                        allowed_now = self.delivery_allowed(eff_caller, target, wire_msg)
+                    except TypeError:
+                        allowed_now = self.delivery_allowed(eff_caller, target)
+                    if allowed_now and self.is_available():
                         pane_id, ag_info = self.resolve_target(target)
                         st_now = str((ag_info or {}).get("agent_status") or "unknown").lower()
                 except (GateViolationError, OSError, ValueError) as exc:

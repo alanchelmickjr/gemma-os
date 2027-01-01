@@ -14,7 +14,7 @@
 [![Voice: Full-Duplex AEC](https://img.shields.io/badge/Voice-Full--Duplex_AEC_%E2%80%A2_3.3s_Stream-2EE5A8?style=flat-square)](#4-full-duplex-hardware-aec-voice-microwakeword--lifting-wavelets)
 [![Memory: Salience Graph + Free-RAM](https://img.shields.io/badge/Memory-Salience_Graph_%E2%80%A2_95.5%25_KV_Hit-FFAE42?style=flat-square)](#3-salience-weighted-graph-memory-attention-audit--free-ram-scene)
 [![Sandbox: Bubblewrap + Vault](https://img.shields.io/badge/Security-bwrap_VFS_%2B_CSRF%2FSSRF_%2B_AES--256--GCM-C89B3C?style=flat-square)](#6-deterministic-safety-gates-coffee-shop-security--crypto-vault)
-[![Verification: 99/99 Tests Passing](https://img.shields.io/badge/Tests-95_Python_%2B_4_Rust_Passing-2EE5A8?style=flat-square)](#-turnkey-open-source-jetson--linux-quickstart)
+[![Verification: 102 Tests Passing](https://img.shields.io/badge/Tests-97_Python_%2B_5_Rust_Passing-2EE5A8?style=flat-square)](#-turnkey-open-source-jetson--linux-quickstart)
 
 ---
 
@@ -126,7 +126,7 @@ claude mcp add -s user gemma-os -- ~/.local/bin/gemma-os mcp
 # Call Gemma-Prime directly over the White House Red Phone from any terminal
 ~/.local/bin/gemma-os red-phone "Status check on Job Spine and recurring loops"
 
-# Run the full 64-Python + 2-Rust SSD verification suite
+# Run the full Python + Rust SSD verification suite
 ./scripts/build_gemma_pulse.sh
 TMPDIR=/path/to/mounted/ssd/gemma-os/tmp PYTHONPATH=src python3 -B -m unittest discover -s tests -p "test_*.py" -v
 ```
@@ -183,7 +183,7 @@ TMPDIR=/path/to/mounted/ssd/gemma-os/tmp PYTHONPATH=src python3 -B -m unittest d
 
 ## 🔁 Progressive Multi-Agent Engineering Workflow
 
-[Run coding tasks and epics from Spine & PM](docs/HERDR_MANUAL_WORK_ORDER_SUPERVISION.md). The steward checks cited requirements. Pulse queues a single bounded action on each eligible tick. Gemma asks Codex about uncertain work, assigns AGY, gathers separate verification, code review and drift verdicts, and runs acceptance on the exact commit before releasing dependent work. All commits stay local unless the operator separately requests a push.
+[Run coding tasks and epics from Spine & PM](docs/HERDR_MANUAL_WORK_ORDER_SUPERVISION.md). The steward checks cited requirements. Pulse queues a single bounded action on each eligible tick. Gemma resolves open decision questions via the assigned decision skill, assigns AGY, gathers independent code review and drift verdicts (plus optional verification when assigned), and runs acceptance on the exact commit before releasing dependent work. All commits stay local unless the operator separately requests a push.
 
 Pulse also controls recurring mail. Verify the switchboard before arming it. Older tasks require source confirmation before dispatch.
 
@@ -221,7 +221,7 @@ gemma-os/
 │   ├── build_gemma_pulse.sh  # Reproducible SSD-only Cargo test + release build (auto-cleans scratch)
 │   └── train_microwakeword_5080.py
 ├── docs/                     # 13 deep-dive architecture & mathematical specifications
-├── tests/                    # 64 Python + 2 Rust end-to-end & unit verification tests (SSD-isolated)
+├── tests/                    # End-to-end & unit Python + Rust verification tests (SSD-isolated)
 └── .env.example              # Complete typed configuration template (zero magic numbers)
 ```
 

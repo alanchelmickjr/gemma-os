@@ -146,7 +146,7 @@ _DEFAULT_PULSE_CONTROLS: Dict[str, Any] = {
     "schema_version": 2,
     "armed": False,
     "paused": False,
-    "intake_enabled": True,
+    "intake_enabled": False,
     "agy_enabled": True,
     "codex_enabled": True,
     "claude_enabled": True,
@@ -368,6 +368,13 @@ class AutonomousPulseEngine:
                         raise GateViolationError("Refresh live Herdr tabs before assigning a skill")
                     agents = live["agents"]
                 ctrl["skill_routes"] = agent_pen.reassign(ctrl, binding.get("skill"), label, agents)
+                if agent_pen.skill_name(binding.get("skill")) == "verification" and not label.strip():
+                    with self.graph._lock:
+                        self.graph._conn.execute(
+                            "UPDATE pm_calls SET state='SUPERSEDED', updated=? WHERE stage='CODEX' AND state='QUEUED'",
+                            (time.time(),),
+                        )
+                        self.graph._conn.commit()
             saved = self._write_controls_locked(ctrl)
         if "mail_poll_interval_sec" in updates and updates["mail_poll_interval_sec"] is not None:
             with self.graph._lock:
@@ -524,8 +531,10 @@ class AutonomousPulseEngine:
             return packets_eml
         return []
 
-    def ingest_inbox_directory(self) -> Dict[str, Any]:
+    def ingest_inbox_directory(self, *, manual_override: bool = False) -> Dict[str, Any]:
         """Normalizes all newly arrived files in data/intake/inbox/ into SQLite queue."""
+        if not manual_override and not bool(self.get_controls().get("intake_enabled", False)):
+            return {"ok": False, "ingested_count": 0, "items": [], "skipped": True, "reason": "intake_disabled"}
         ingested: List[Dict[str, Any]] = []
         saw_gmail_batch = False
         for entry in sorted(os.listdir(self.inbox_dir)):
@@ -566,9 +575,22 @@ class AutonomousPulseEngine:
         run_triage: bool = True,
         run_evaluate: bool = True,
         max_items: int = 3,
+        manual_override: bool = False,
         should_abort: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """Zero-latency push callback for Codex/MCP: ingests inbox/inline items & runs bounded E4B + 26B evaluation."""
+        if not manual_override and not bool(self.get_controls().get("intake_enabled", False)):
+            return {
+                "ok": False,
+                "skipped": True,
+                "reason": "intake_disabled",
+                "inline_enqueued_count": 0,
+                "inbox_ingested_count": 0,
+                "triaged_count": 0,
+                "evaluated_count": 0,
+                "triaged": [],
+                "evaluated": [],
+            }
         enqueued_inline: List[Dict[str, Any]] = []
         for pkt in (inline_items or []):
             if not isinstance(pkt, dict):
@@ -584,7 +606,7 @@ class AutonomousPulseEngine:
             if created is not None:
                 enqueued_inline.append(created)
 
-        ing = self.ingest_inbox_directory()
+        ing = self.ingest_inbox_directory(manual_override=manual_override)
         cap = max(1, min(6, int(max_items)))
         triaged: List[Dict[str, Any]] = []
         evaluated: List[Dict[str, Any]] = []
@@ -595,7 +617,7 @@ class AutonomousPulseEngine:
             for _ in range(cap):
                 if should_abort is not None and should_abort():
                     break
-                tr = self.triage_next_item(should_abort=should_abort)
+                tr = self.triage_next_item(manual_override=manual_override, should_abort=should_abort)
                 if not tr.get("processed"):
                     break
                 triaged.append(tr)
@@ -606,7 +628,7 @@ class AutonomousPulseEngine:
                     break
                 if self.coordinator.arbiter.active_phase:
                     break
-                ev = self.evaluate_next_item(should_abort=should_abort)
+                ev = self.evaluate_next_item(manual_override=manual_override, should_abort=should_abort)
                 if not ev.get("processed"):
                     break
                 evaluated.append(ev)
@@ -624,11 +646,14 @@ class AutonomousPulseEngine:
     def triage_next_item(
         self,
         *,
+        manual_override: bool = False,
         should_abort: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """Lane P1 (Steward E4B :8091 Sieve): triages one NEW resume/email with tools=OFF."""
         if should_abort is not None and should_abort():
             return {"ok": True, "processed": False, "aborted": True}
+        if not manual_override and not bool(self.get_controls().get("intake_enabled", False)):
+            return {"ok": True, "processed": False, "skipped": True, "reason": "intake_disabled"}
 
         now_claim = time.time()
         with self.graph._lock:
@@ -753,11 +778,14 @@ class AutonomousPulseEngine:
     def evaluate_next_item(
         self,
         *,
+        manual_override: bool = False,
         should_abort: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """Lane P2 (Gemma-Prime 26B :8090): deep candidate dossier & Draft Outbox with tools=OFF."""
         if should_abort is not None and should_abort():
             return {"ok": True, "processed": False, "aborted": True}
+        if not manual_override and not bool(self.get_controls().get("intake_enabled", False)):
+            return {"ok": True, "processed": False, "skipped": True, "reason": "intake_disabled"}
 
         now_claim = time.time()
         with self.graph._lock:
@@ -1015,17 +1043,25 @@ class AutonomousPulseEngine:
                 pass
 
         out_json = os.path.join(self.inbox_dir, f"gmail_batch_{int(time.time())}.json")
-        prompt = (
-            f"[GEMMA-PULSE RECURRING MAIL LOOP] Check connected Gmail (READ-ONLY — never send/delete/modify emails) "
-            f"for unread resume, job-applicant, program/cohort deadline, or direct priority messages received after "
-            f"'{last_cursor or 'last 24h'}'. "
-            f"1) If new messages exist, write them as a JSON array of objects "
-            f"`[{{\"source_kind\":\"RESUME\"|\"EMAIL\",\"sender\":\"...\",\"subject\":\"...\",\"candidate_name\":\"...\",\"raw_text\":\"...\"}}]` "
-            f"to `{out_json}` on the SSD (use `\"EMAIL\"` for non-resume deadlines/direct messages, `\"RESUME\"` for applicants). "
-            f"2) Trigger GemmaOS untrusted-isolated intake immediately (`0 ms` push callback — do NOT wait for the next hourly poll!) "
-            f"by calling MCP tool `gemma_pulse_ingest` (or running `~/.local/bin/gemma-os pulse ingest --triage`). "
-            f"Reply concisely with the count processed."
-        )
+        if bool(ctrl.get("intake_enabled", False)):
+            prompt = (
+                f"[GEMMA-PULSE RECURRING MAIL LOOP] Check connected Gmail (READ-ONLY — never send/delete/modify emails) "
+                f"for unread resume, job-applicant, program/cohort deadline, or direct priority messages received after "
+                f"'{last_cursor or 'last 24h'}'. "
+                f"1) If new messages exist, write them as a JSON array of objects "
+                f"`[{{\"source_kind\":\"RESUME\"|\"EMAIL\",\"sender\":\"...\",\"subject\":\"...\",\"candidate_name\":\"...\",\"raw_text\":\"...\"}}]` "
+                f"to `{out_json}` on the SSD (use `\"EMAIL\"` for non-resume deadlines/direct messages, `\"RESUME\"` for applicants). "
+                f"2) Trigger GemmaOS untrusted-isolated intake immediately (`0 ms` push callback — do NOT wait for the next hourly poll!) "
+                f"by calling MCP tool `gemma_pulse_ingest` (or running `~/.local/bin/gemma-os pulse ingest --triage`). "
+                f"Reply concisely with the count processed."
+            )
+        else:
+            prompt = (
+                f"[GEMMA-PULSE RECURRING MAIL LOOP] Check connected Gmail (READ-ONLY — never send/delete/modify emails) "
+                f"for urgent program/cohort deadline or direct priority messages received after '{last_cursor or 'last 24h'}'. "
+                f"Background file/resume intake is currently OFF (`intake_enabled=false`): do NOT write files into `{self.inbox_dir}` "
+                f"or invoke `gemma_pulse_ingest`. Reply concisely with any urgent messages found."
+            )
 
         rp_res = hb.call_red_phone(
             prompt,
@@ -1168,6 +1204,13 @@ class AutonomousPulseEngine:
                 (1 if new_en else 0, 1 if new_en else 0, now_ts, nxt, now_ts, lid),
             )
             self.graph._conn.commit()
+        if not new_en:
+            hb = getattr(getattr(self.coordinator, "tool_harness", None), "herdr_bridge", None)
+            if hb is not None and hasattr(hb, "journal"):
+                tag = "[GEMMA-PULSE RECURRING MAIL LOOP]" if lid == "LOOP-MAIL-HOURLY" else f"[RECURRING LOOP {lid}:"
+                for qrow in hb.journal.pending():
+                    if qrow.get("state") == "QUEUED" and tag in str(qrow.get("wire_message") or ""):
+                        hb.journal.finish(qrow["call_id"], "CLOSED")
         loops = [lp for lp in self.list_recurring_loops() if lp["loop_id"] == lid]
         return loops[0]
 
@@ -1380,6 +1423,23 @@ class AutonomousPulseEngine:
             ).fetchone()
             if row is None:
                 raise KeyError(f"Unknown draft_id '{draft_id}'")
+
+        # Stage Gmail Draft BEFORE committing APPROVED so a disabled/offline communication bridge never drops drafts!
+        if verdict == "APPROVED":
+            hb = self.coordinator.tool_harness.herdr_bridge
+            if not hb.is_available():
+                raise GateViolationError("Herdr communication bridge is offline; draft kept in Draft Outbox")
+            agent_pen.route(self.get_controls(), "communication")
+            rp = hb.call_red_phone(
+                f"[OPERATOR APPROVED GMAIL DRAFT {draft_id}] Create a Gmail DRAFT (do not send yet unless operator clicks send) "
+                f"to `{row['recipient']}` with subject `{row['subject']}` and body:\n{row['body']}",
+                target="skill:communication",
+                wait_for_reply=False,
+            )
+            if not rp.get("ok") or rp.get("delivery") == "LOGGED_TO_HOTLINE_SPOOL":
+                raise GateViolationError("Could not stage approved draft to communication agent; draft kept in Draft Outbox")
+
+        with self.graph._lock:
             self.graph._conn.execute(
                 """
                 UPDATE autonomous_draft_outbox
@@ -1390,19 +1450,6 @@ class AutonomousPulseEngine:
             )
             self.graph._conn.commit()
 
-        # If operator explicitly APPROVED and codex is enabled, stage a Gmail Draft via codex!
-        ctrl = self.get_controls()
-        if verdict == "APPROVED" and self.coordinator.tool_harness.herdr_bridge.is_available():
-            try:
-                hb = self.coordinator.tool_harness.herdr_bridge
-                hb.call_red_phone(
-                    f"[OPERATOR APPROVED GMAIL DRAFT {draft_id}] Create a Gmail DRAFT (do not send yet unless operator clicks send) "
-                    f"to `{row['recipient']}` with subject `{row['subject']}` and body:\n{row['body']}",
-                    target="skill:communication",
-                    wait_for_reply=False,
-                )
-            except GateViolationError:
-                pass
         self._emit_pulse_stream_card(
             f"[DRAFT OUTBOX • {draft_id}] Operator marked draft to {row['recipient']} -> {verdict}",
             f"Subject: {row['subject']}",

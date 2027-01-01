@@ -652,7 +652,7 @@ class DashboardStateController:
             self._append_dash_log(f"Operator toggled 'claude' Herdr tab access -> {want}")
             return self.client.call("pulse_set_controls", {"claude_enabled": want})
         if act == "toggle_intake":
-            want = not bool(cur.get("intake_enabled", True))
+            want = not bool(cur.get("intake_enabled", False))
             self._append_dash_log(f"Operator toggled background file intake sieve -> {want}")
             return self.client.call("pulse_set_controls", {"intake_enabled": want})
         if act == "toggle_tab_permission":

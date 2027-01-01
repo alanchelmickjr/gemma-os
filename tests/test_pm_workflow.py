@@ -586,15 +586,64 @@ class ProjectWorkflowTest(SpineFixture):
         with self.assertRaises(GateViolationError):
             self.spine.verify_task_on_head(t_head)
 
-        # Intake switch toggles independently of armed state (and legacy coding_only:true migrates to intake_enabled:false)
-        toggled_intake = dash.handle_pulse_action({"action": "toggle_intake"})["controls"]
-        self.assertFalse(toggled_intake["intake_enabled"])
+        # Intake switch defaults OFF and toggles independently of armed state
+        self.assertFalse(dash.collect_pulse_status()["controls"]["intake_enabled"])
+        toggled_on = dash.handle_pulse_action({"action": "toggle_intake"})["controls"]
+        self.assertTrue(toggled_on["intake_enabled"])
+        toggled_off = dash.handle_pulse_action({"action": "toggle_intake"})["controls"]
+        self.assertFalse(toggled_off["intake_enabled"])
 
         ctrl = dash.handle_pulse_action({"action": "toggle_arm"})["controls"]
         self.assertFalse(ctrl["armed"])
         self.tick("disarmed_paused_or_busy")
         with self.assertRaises(ValueError):
             self.svc.pulse.update_controls(dict(armed="false"))
+
+    def test_codex_review_regressions_lease_rollback_cancelled_bypass_and_dispatched_stage(self):
+        self.pen()
+        # 1. P1 #3 + P2 #4: Exception during verify_task_on_head MUST commit lease cleanup and preserve generation!
+        t_err = self.new("Verify exception rollback safety")
+        gen0 = self.task(t_err)["generation"]
+        with patch("gemma_os.project_spine.run_check", side_effect=RuntimeError("sandbox boom")):
+            with self.assertRaisesRegex(RuntimeError, "sandbox boom"):
+                self.spine.verify_task_on_head(t_err)
+        after_err = self.task(t_err)
+        self.assertEqual(after_err["state"], "READY")
+        self.assertIsNone(after_err["lease_owner"])
+        self.assertEqual(after_err["generation"], gen0)
+        self.spine.update_task(t_err, state="BLOCKED", operator=True)
+
+        # 2. P1 #4: Unresolved decision_question or cancelled AGY submission on HEAD cannot bypass Claude reviews!
+        t_dec = self.new("Needs architectural decision first", decision_question="Use Zenoh or DDS?")
+        with self.assertRaisesRegex(GateViolationError, "decision_question"):
+            self.spine.verify_task_on_head(t_dec)
+        self.spine.update_task(t_dec, state="BLOCKED", operator=True)
+
+        t_cancel = self.new("Cancelled coding submission cannot shortcut review")
+        self.tick("QUEUED")
+        self.tick("BUILD_SENT")
+        claim = self.svc.handle("work_order_claim", {"work_order_id": t_cancel,
+                                "claim_key": self.terminal.packet()["claim_key"]})
+        unreviewed_sha = self.commit("src/result.py", "result = 'unreviewed'\n")
+        wo_id = self.submit(t_cancel, claim, unreviewed_sha)["work_order"]["work_order_id"]
+        self.spine.reconcile_dispatch(t_cancel, "cancel_order", work_order_id=wo_id)
+        self.spine.update_task(t_cancel, state="READY", operator=True)
+        with self.assertRaisesRegex(GateViolationError, "unreviewed coding submission"):
+            self.spine.verify_task_on_head(t_cancel)
+        self.spine.update_task(t_cancel, state="BLOCKED", operator=True)
+
+        # 3. P1 #5 + P1 #6: Dispatched verification call cannot be silently abandoned by unassigning verification!
+        t_ver = self.new("Preserve dispatched verification stage")
+        self.tick("QUEUED")
+        self.tick("BUILD_SENT")
+        claim_v = self.svc.handle("work_order_claim", {"work_order_id": t_ver,
+                                  "claim_key": self.terminal.packet()["claim_key"]})
+        self.submit(t_ver, claim_v, self.commit("src/result.py", "result = 'v2'\n"))
+        self.tick("CODEX_SENT")
+        # Operator unassigns verification while CODEX call is already SENT:
+        self.assign("verification", "")
+        with self.assertRaisesRegex(GateViolationError, "CODEX"):
+            self.spine.review_work_order(t_ver, decision="APPROVE")
 
     def test_fresh_roles_never_substitute_generic_tabs(self):
         ctrl = self.svc.pulse.get_controls()
