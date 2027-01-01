@@ -1664,7 +1664,7 @@
     </div>
 
     <div class="bridge-controls">
-      <button class="brass-btn ghost" id="btnPulseArm" onclick="triggerPulseAction('toggle_arm')" title="Full Pulse includes mail and recurring jobs. Click again to disarm.">&#9889; PULSE: DISARMED</button>
+      <button class="brass-btn ghost" id="btnPulseArm" onclick="triggerPulseAction('toggle_arm')" title="Master Operator Arm/Disarm Switch for Rust gemma-pulse 24/7 Autonomous Core (Boots DISARMED)">&#9889; PULSE: DISARMED</button>
       <button class="brass-btn ghost active" id="btnSandbox" onclick="toggleSandboxTools()" title="Enable or disable Gemma's Bubblewrap (bwrap) Sandbox + LAN &amp; Internet Tools">BWRAP: ON</button>
       <button class="brass-btn ghost" id="btnThinking" onclick="toggleThinking()">THINK: OFF</button>
       <button class="brass-btn ghost" onclick="triggerOrchestrator('consolidate')">CONSOLIDATE</button>
@@ -1856,7 +1856,6 @@
         <div class="tab-pane" id="panePulse">
           <div class="probe-bar" style="flex-wrap:wrap;">
             <button class="brass-btn ghost" id="btnDeckPulseArm" onclick="triggerPulseAction('toggle_arm')">&#9889; PULSE: DISARMED</button>
-            <button class="brass-btn ghost" id="btnPulseCoding" type="button" onclick="triggerPulseAction('arm_coding')" title="Schedule coding work only. Skip mail, intake and recurring jobs.">CODING ONLY</button>
             <button class="brass-btn ghost active" id="btnPulseAgy" onclick="triggerPulseAction('toggle_agy')" title="Permit or block Gemma/Pulse access to all AGY agents">AGY: ON</button>
             <button class="brass-btn ghost active" id="btnPulseCodex" onclick="triggerPulseAction('toggle_codex')" title="Permit or block Gemma/Pulse access to all Codex agents">CODEX: ON</button>
             <button class="brass-btn ghost active" id="btnPulseClaude" onclick="triggerPulseAction('toggle_claude')" title="Permit or block Gemma/Pulse access to all Claude agents">CLAUDE: ON</button>
@@ -1913,10 +1912,10 @@
               </select>
               <textarea class="brass-field" id="pmDesc" placeholder="Requirements"></textarea>
               <input class="brass-field" id="pmCheck" placeholder="Acceptance command in a clean checkout">
-              <input class="brass-field" id="pmQuestion" placeholder="Decision for Codex before coding (optional)">
+              <input class="brass-field" id="pmQuestion" placeholder="Pre-coding decision question (optional)">
               <input class="brass-field" id="pmParent" placeholder="Parent epic ID">
               <input class="brass-field" id="pmDeps" placeholder="Prerequisite IDs separated by commas">
-              <small>Saving confirms these requirements. Coding tasks and epics need a project, description and check. Choose Coding Only in Pulse to skip mail and recurring jobs.</small>
+              <small>Saving confirms these requirements. Coding tasks and epics need a project, description and check. Arm Pulse for automatic dispatch; toggle individual recurring loops (e.g. Gmail sync) ON/OFF in Pulse.</small>
               <button class="brass-btn" onclick="createSpineTask()" id="pmSave">Save task</button>
               <button class="fold-btn" onclick="editBrief()">Clear</button>
             </div>
@@ -2596,7 +2595,8 @@
     document.getElementById("penNew").hidden = Boolean(skill);
     const select = document.getElementById("penTarget");
     const eligible = penCards.filter(c => c.enabled && c.permitted &&
-      (!role?.required_agent || role.required_agent === c.type));
+      (Array.isArray(role?.allowed_agents) ? role.allowed_agents.includes(c.type)
+        : (!role?.required_agent || role.required_agent === c.type)));
     select.replaceChildren(new Option(eligible.length ? "Select tab" : "No eligible agent", ""));
     for (const c of eligible) {
       const opt = new Option(c.label + " · " + c.type, c.label);
@@ -2639,25 +2639,19 @@
     const ctrl = pulse.controls || {};
     const rd = pulse.rust_daemon || {};
     updateAgentPen(pulse);
-    const coding = Boolean(ctrl.coding_only);
     const armed = Boolean(ctrl.armed);
-    const running = coding || armed;
-    const codingButton = document.getElementById("btnPulseCoding");
-    codingButton.textContent = coding ? "STOP CODING" : "CODING ONLY";
-    codingButton.className = coding ? "brass-btn voice-on" : "brass-btn ghost";
-    codingButton.onclick = () => triggerPulseAction(coding ? "disarm" : "arm_coding");
     const agyOn = ctrl.agy_enabled !== false;
     const codexOn = (ctrl.codex_enabled !== undefined) ? (ctrl.codex_enabled !== false) : (ctrl.app_o_matic_enabled !== false);
     const claudeOn = ctrl.claude_enabled !== false;
-    const phase = String(rd.phase || (running ? "IDLE_WATCHING" : "DISARMED"));
+    const phase = String(rd.phase || (armed ? "IDLE_WATCHING" : "DISARMED"));
 
     ["btnPulseArm", "btnDeckPulseArm"].forEach(id => {
       const el = document.getElementById(id);
       if (!el) return;
-      el.textContent = coding ? "⚡ PM ONLY" : (armed ? "⚡ PULSE: FULL" : "⚡ PULSE: DISARMED");
-      el.className = running ? "brass-btn voice-on" : "brass-btn ghost";
-      el.title = running ? "Disarm all automatic work" : "Arm all work including hourly mail and recurring jobs";
-      el.onclick = () => triggerPulseAction(running ? "disarm" : "arm");
+      el.textContent = armed ? "⚡ PULSE: ARMED" : "⚡ PULSE: DISARMED";
+      el.className = armed ? "brass-btn voice-on" : "brass-btn ghost";
+      el.title = armed ? "Disarm Rust gemma-pulse autonomous core" : "Arm Rust gemma-pulse autonomous core (respects per-loop ON/OFF toggles)";
+      el.onclick = () => triggerPulseAction("toggle_arm");
     });
     const bAgy = document.getElementById("btnPulseAgy");
     if (bAgy) {
@@ -2686,7 +2680,7 @@
     const held = penSkills.filter(r => r.reason);
     document.getElementById("pulseStatHeld").textContent = held.length;
     const pm = pulse.pm_status || {};
-    if (running && pm.checked_at_epoch) {
+    if (armed && pm.checked_at_epoch) {
       const when = new Date(pm.checked_at_epoch * 1000).toLocaleTimeString();
       const step = [pm.task_id, pm.action || pm.reason].filter(Boolean).join(" · ");
       html += `<div class="pen-note">Last PM check · ${escHtml(when)} · ${escHtml(step)}</div>`;
@@ -2737,13 +2731,12 @@
     }
     const rLoops = pulse.recurring_loops || [];
     for (const lp of rLoops) {
-      if (!armed && lp.kind === "MAIL_SYNC") continue;
       const en = Boolean(lp.enabled);
       const ivMin = Math.max(1, Math.round(Number(lp.interval_sec || 3600) / 60));
       const ivLabel = ivMin >= 60 && (ivMin % 60 === 0) ? `every ${ivMin / 60}h` : `every ${ivMin}m`;
-      const dueStr = (!armed)
-        ? (coding ? "off in coding mode" : "awaiting ARM")
-        : (en ? (lp.due_in_sec > 0 ? `due in ${Math.ceil(lp.due_in_sec / 60)}m` : "due next tick") : "paused");
+      const dueStr = (!en)
+        ? "OFF"
+        : (!armed ? "awaiting ARM" : (lp.due_in_sec > 0 ? `due in ${Math.ceil(lp.due_in_sec / 60)}m` : "due next tick"));
       html += `
         <div class="mem-item ${en ? 'locked' : ''}">
           <div class="mem-meta">
@@ -2757,7 +2750,7 @@
         </div>
       `;
     }
-    const drafts = armed ? (pulse.draft_outbox || []) : [];
+    const drafts = pulse.draft_outbox || [];
     for (const d of drafts) {
       html += `
         <div class="mem-item vault-ptr">
@@ -2896,6 +2889,8 @@
         } else if (!wo || ["APPROVED","CANCELLED"].includes(wo.status)) {
           actionBtns += cmd("EDIT", "editBrief(" + ident + ")");
           if (t.assignee === "OPERATOR" && !t.acceptance_check) actionBtns += cmd("DONE", move("DONE"));
+          if (t.acceptance_check && st === "READY" && !t.subtask_ids?.length)
+            actionBtns += cmd("VERIFY HEAD", "resolveSpine('verify_task'," + ident + ",'')");
           if (t.assignee === "FRONTIER_SUBAGENT" && st === "READY" && t.evidence && !t.decision_question)
             actionBtns += cmd("QUEUE", "assignTaskToAgy(" + ident + ")");
         } else if (st === "READY" && !(t.pm_calls || []).some(c =>

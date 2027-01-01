@@ -594,7 +594,7 @@ class DashboardStateController:
                 f"Queued {wo.get('work_order_id')} ({wo.get('task_id')}) -> AGY@HERDR manual-read inbox"
             )
             return self.client.call("spine_board", {"project_id": payload.get("filter_project_id")})
-        if act in ("manual_brief", "cancel_order", "retry_call"):
+        if act in ("manual_brief", "cancel_order", "retry_call", "verify_task"):
             res = self.client.call("dashboard_reconcile", payload)
             if not res.get("ok"):
                 raise ValueError(res.get("error") or "Reconciliation failed")
@@ -630,14 +630,11 @@ class DashboardStateController:
         if act == "disarm":
             self._append_dash_log("Operator DISARMED Rust gemma-pulse autonomous core")
             return self.client.call("pulse_set_controls", {"armed": False})
-        if act == "arm_coding":
-            self._append_dash_log("Operator selected coding only in Pulse")
-            return self.client.call("pulse_set_controls", {"coding_only": True, "paused": False})
         if act == "assign_skill":
             binding = {"skill": payload.get("skill"), "label": payload.get("tab_label")}
             return self.client.call("pulse_set_controls", {"skill_assignment": binding})
         if act == "toggle_arm":
-            want = not (cur.get("armed") or cur.get("coding_only"))
+            want = not bool(cur.get("armed"))
             self._append_dash_log(f"Operator toggled gemma-pulse -> {'ARMED' if want else 'DISARMED'}")
             return self.client.call("pulse_set_controls", {"armed": want, "paused": False})
         if act == "toggle_agy":

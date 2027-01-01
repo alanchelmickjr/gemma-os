@@ -3,16 +3,33 @@ import re
 
 from .gates import GateViolationError
 
-# Existing work orders require an AGY claim and distinct Codex and Claude verdicts.
-# Keep those identities separate from the operator's changeable Herdr tab labels.
+# Builder skills belong to AGY; review & decision skills never allow AGY self-review,
+# and decision/verification can be routed to either Claude or Codex (or verification unassigned).
 PM_SKILLS = {"DECIDE": "decision", "BUILD": "implementation",
              "CODEX": "verification", "CLAUDE": "code_review", "DRIFT": "drift_review"}
-REQUIRED_AGENT = {"implementation": "agy", "code_planning": "agy", "decision": "codex",
-                  "verification": "codex", "code_review": "claude", "drift_review": "claude"}
+ALLOWED_AGENTS = {
+    "implementation": ("agy",),
+    "code_planning": ("agy",),
+    "decision": ("codex", "claude"),
+    "verification": ("codex", "claude"),
+    "code_review": ("claude",),
+    "drift_review": ("claude",),
+}
+DEFAULT_AGENT = {
+    "implementation": "agy",
+    "code_planning": "agy",
+    "decision": "codex",
+    "verification": "codex",
+    "code_review": "claude",
+    "drift_review": "claude",
+    "communication": "codex",
+    "scheduling": "codex",
+}
 BUILTINS = ("code_planning", "implementation", "decision", "verification",
             "code_review", "communication", "scheduling", "drift_review")
 AGENTS = ("agy", "codex", "claude")
 REVIEW_STAGES = ("CODEX", "CLAUDE", "DRIFT")
+MANDATORY_REVIEW_STAGES = ("CLAUDE", "DRIFT")
 DEFAULT_LABELS = {"code_review": "claude_code_reviewer", "communication": "communication_scheduling",
                   "scheduling": "communication_scheduling"}
 
@@ -31,10 +48,21 @@ def skill_name(value):
 def assignments(ctrl):
     if "skill_routes" not in ctrl:
         # A missing or private specialist must never fall back to the general tab.
-        return {s: {"label": DEFAULT_LABELS.get(s, REQUIRED_AGENT.get(s)), "agent": REQUIRED_AGENT.get(s, "codex")}
+        return {s: {"label": DEFAULT_LABELS.get(s, DEFAULT_AGENT.get(s)), "agent": DEFAULT_AGENT.get(s, "codex")}
                 for s in BUILTINS}
     raw = ctrl["skill_routes"]
     return dict(raw) if isinstance(raw, dict) else {}
+
+
+def active_review_stages(ctrl):
+    """Mandatory Claude code & drift reviews, plus verification ('CODEX' stage) when assigned."""
+    routes = assignments(ctrl)
+    stages = []
+    ver = routes.get("verification")
+    if isinstance(ver, dict) and normalize_label(ver.get("label")):
+        stages.append("CODEX")
+    stages.extend(MANDATORY_REVIEW_STAGES)
+    return tuple(stages)
 
 
 def route(ctrl, skill):
@@ -43,7 +71,8 @@ def route(ctrl, skill):
     if not isinstance(entry, dict) or not normalize_label(entry.get("label")):
         raise GateViolationError(f"{name} is unassigned in Pulse")
     label, agent = normalize_label(entry["label"]), entry.get("agent")
-    if agent not in AGENTS or agent != REQUIRED_AGENT.get(name, agent):
+    allowed_kinds = ALLOWED_AGENTS.get(name, AGENTS)
+    if agent not in AGENTS or agent not in allowed_kinds:
         raise GateViolationError(f"{name} has an incompatible agent")
     allowed = ctrl.get("allowed_tab_labels")
     if not isinstance(allowed, list) or label not in {normalize_label(v) for v in allowed}:
@@ -81,10 +110,11 @@ def reassign(ctrl, skill, label, agents):
     target = next((a for a in agents if normalize_label(a.get("tab_label")) == label), {})
     routes[name] = {"label": label, "agent": target.get("agent")}
     resolve(dict(ctrl, skill_routes=routes), name, agents)
-    if name in ("code_review", "drift_review"):
-        other = "drift_review" if name == "code_review" else "code_review"
-        if routes.get(other, {}).get("label") == label:
-            raise GateViolationError("Use separate tabs for code review and drift review")
+    review_skills = ("verification", "code_review", "drift_review")
+    if name in review_skills:
+        for other in review_skills:
+            if other != name and normalize_label(routes.get(other, {}).get("label")) == label:
+                raise GateViolationError("Use separate tabs for each active review role")
     return routes
 
 
@@ -94,7 +124,14 @@ def roster(ctrl, agents):
     for name in dict.fromkeys((*BUILTINS, *sorted(routes))):
         entry = routes.get(name)
         label = entry.get("label") if isinstance(entry, dict) else ""
-        row = {"skill": name, "label": label, "required_agent": REQUIRED_AGENT.get(name)}
+        allowed_kinds = ALLOWED_AGENTS.get(name)
+        req_single = allowed_kinds[0] if (allowed_kinds and len(allowed_kinds) == 1) else None
+        row = {
+            "skill": name,
+            "label": label,
+            "required_agent": req_single,
+            "allowed_agents": list(allowed_kinds or AGENTS),
+        }
         try:
             match = resolve(ctrl, name, agents)
             row.update(pane_id=match["pane_id"], status=match.get("agent_status") or "unknown")

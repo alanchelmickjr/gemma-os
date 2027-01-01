@@ -14,7 +14,7 @@
 [![Voice: Full-Duplex AEC](https://img.shields.io/badge/Voice-Full--Duplex_AEC_%E2%80%A2_3.3s_Stream-2EE5A8?style=flat-square)](#4-full-duplex-hardware-aec-voice-microwakeword--lifting-wavelets)
 [![Memory: Salience Graph + Free-RAM](https://img.shields.io/badge/Memory-Salience_Graph_%E2%80%A2_95.5%25_KV_Hit-FFAE42?style=flat-square)](#3-salience-weighted-graph-memory-attention-audit--free-ram-scene)
 [![Sandbox: Bubblewrap + Vault](https://img.shields.io/badge/Security-bwrap_VFS_%2B_CSRF%2FSSRF_%2B_AES--256--GCM-C89B3C?style=flat-square)](#6-deterministic-safety-gates-coffee-shop-security--crypto-vault)
-[![Verification: 67/67 Tests Passing](https://img.shields.io/badge/Tests-65_Python_%2B_2_Rust_Passing-2EE5A8?style=flat-square)](#-turnkey-open-source-jetson--linux-quickstart)
+[![Verification: 99/99 Tests Passing](https://img.shields.io/badge/Tests-95_Python_%2B_4_Rust_Passing-2EE5A8?style=flat-square)](#-turnkey-open-source-jetson--linux-quickstart)
 
 ---
 
@@ -154,7 +154,7 @@ TMPDIR=/path/to/mounted/ssd/gemma-os/tmp PYTHONPATH=src python3 -B -m unittest d
 * **`Executive-26B-A4B` (`127.0.0.1:8090`):** Runs `Gemma-4-26B-A4B-it` (`UD-Q4_K_M`) with `--swa-full` KV cache, zero-stall execution rules, and a 33-tool harness spanning Red Phone, recurring loops, Bubblewrap, Project Spine, outbound MCP, and LAN/web search.
 
 ### 2. Native Rust `gemma-pulse` 24/7 Preemptive Core & Recurring Loops
-* **Zero-Crate Native Rust Reactor (`rust/gemma_pulse/src/main.rs`):** Compiles in `< 45 s` with 100% Rust stdlib (`~430 KB` binary, `< 3 MB` RSS). Defaults to **disarmed**. Choose **Coding Only** in Pulse to schedule work without intake, mail or recurring loops. Saved controls persist across restarts.
+* **Zero-Crate Native Rust Reactor (`rust/gemma_pulse/src/main.rs`):** Compiles in `< 45 s` with 100% Rust stdlib (`~430 KB` binary, `< 3 MB` RSS). Defaults to **disarmed**. Individual recurring loops (such as `LOOP-MAIL-HOURLY`) can be toggled **ON** or **OFF** independently in Pulse so PM pacing can run while Gmail sync stays off. Saved controls persist across restarts.
 * **Standing Recurring Loops (`autonomous_recurring_loops`):** Seeded with **`LOOP-MAIL-HOURLY`** (`3600 s` interval via the communication skill for read-only Gmail sync) and extensible by Gemma-Prime herself (`recurring_loop_list` / `upsert` / `toggle` / `run`) with atomic SQLite lease claiming and 5-minute failure/timeout backoff.
 * **Untrusted-Document Firewall (`tools=OFF`):** Resumes and emails dropped in `data/intake/inbox/` (`.pdf`, `.docx`, `.eml`, `.json`, `.txt`, `.html`) are wrapped inside `<untrusted_external_document>` and evaluated strictly with tool execution disabled, staging shortlisted candidate dossiers and `DRAFT_OUTBOX` replies for 1-tap operator approval.
 

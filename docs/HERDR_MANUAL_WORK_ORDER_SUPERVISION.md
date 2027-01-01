@@ -7,8 +7,8 @@ Open **Pulse** and expand **Agent Pen**. The cards show live Herdr sessions, ass
 | Gemma's request | Default tab | Responsibility |
 | --- | --- | --- |
 | `code_planning`, `implementation` | `agy` | Plan changes and tests. Claim the order before editing. |
-| `decision`, `verification` | `codex` | Resolve the question and independently check requirements and tests. |
-| `communication`, `scheduling` | `communication_scheduling` | Handle correspondence, résumés and calendar requests. |
+| `decision`, `verification` | `codex` (or `claude`, or unassign `verification`) | Resolve open architectural questions and optionally verify requirements; unassign `verification` to review solely with the two Claude reviewers. |
+| `communication`, `scheduling` | `communication_scheduling` | Handle correspondence and calendar requests. |
 | `code_review` | `claude_code_reviewer` | Check the submitted change for defects and regressions. |
 | `drift_review` | `claude` | Check the same change for missing or extra work against the source. |
 
@@ -22,8 +22,8 @@ The Claude cards compare registrations and local source fingerprints for the dri
 
 1. Open **Spine & PM**, select an active project and open **Task details and acceptance**.
 2. Choose **Epic for Gemma** for the parent. Give it a description and an acceptance command. Add **Coding task for AGY** children with the parent ID, any prerequisite IDs, and a command that checks each change. A plain manual task belongs to the operator.
-3. Enter a decision for Codex when the requirements need judgment. Agent-created coding tasks and critical coding tasks request a decision by default. Codex also reviews each submitted revision.
-4. Choose **Coding Only** in Pulse or run `gemma-os pulse coding` for the project scheduler. Automatic mail, resume intake and recurring loops stay off. Full Pulse also enables the intake and recurring jobs. The controls persist across restarts. Use the lit Pulse button or `gemma-os pulse disarm` to stop automatic work. Explicit manual controls remain available.
+3. Enter an optional pre-coding decision question when requirements need judgment before implementation. Agent-created coding proposals include a decision question by default; operator-created tasks do not unless specified.
+4. Arm **Pulse** (or run `gemma-os pulse arm`) to activate the project scheduler. Toggle individual recurring loops (such as `LOOP-MAIL-HOURLY`) **ON** or **OFF** directly in the **Pulse** tab so Gmail sync only runs when wanted. The controls persist across restarts. Use the lit Pulse button or `gemma-os pulse disarm` to stop automatic work. Explicit manual controls remain available.
 
 The steward checks the title and requirements against operator text or tracked repository content. Commands must be backed by the source or the registered project test command. Saving the complete brief in the dashboard is an explicit operator confirmation. Unsupported proposals stay in backlog. Older rows without evidence remain visible and ineligible for automatic dispatch. Check for existing work before confirming any legacy brief.
 

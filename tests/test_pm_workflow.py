@@ -529,27 +529,56 @@ class ProjectWorkflowTest(SpineFixture):
         self.assertEqual(len(self.terminal.wires), 1)
         self.assertIsNone(self.task(tid)["work_order"])
 
-    def test_dashboard_disarms_coding_without_starting_mail(self):
+    def test_dashboard_arm_with_mail_loop_off_and_codex_free_review(self):
         from gemma_os.dashboard import DashboardStateController
         class Local:
             def call(local, method, params=None):
                 return self.svc.handle(method, params or {})
         dash = DashboardStateController(self.cfg, client=Local())
-        ctrl = dash.handle_pulse_action({"action": "arm_coding"})["controls"]
-        self.assertFalse(ctrl["armed"])
-        self.assertTrue(ctrl["coding_only"])
-        self.new()
-        self.tick("QUEUED")
+        # Toggle LOOP-MAIL-HOURLY OFF directly in Pulse, then ARM Pulse:
+        dash.handle_pulse_action({"action": "toggle_loop", "loop_id": "LOOP-MAIL-HOURLY"})
+        loops = {lp["loop_id"]: lp for lp in self.svc.pulse.list_recurring_loops()}
+        self.assertFalse(loops["LOOP-MAIL-HOURLY"]["enabled"])
+
+        # Relegate Codex out of code reviews: unassign verification & disable codex!
+        self.pen()
+        self.assign("verification", "")
+        self.svc.pulse.update_controls({"codex_enabled": False})
+
+        ctrl = dash.handle_pulse_action({"action": "arm"})["controls"]
+        self.assertTrue(ctrl["armed"])
+        self.assertNotIn("coding_only", ctrl)
+
+        # Operator P0_CRITICAL coding task does NOT auto-inject a blocking Codex decision_question!
+        tid = self.new(priority="P0_CRITICAL")
+        self.assertIsNone(self.task(tid)["decision_question"])
         self.assertFalse(self.svc.pulse.fire_due_recurring_loops()["fired"])
-        self.assertFalse(self.svc.pulse.poll_mail_via_codex()["polled"])
+        self.tick("QUEUED")
+        self.tick("BUILD_SENT")
+        claim = self.svc.handle("work_order_claim", {"work_order_id": tid,
+                                "claim_key": self.terminal.packet()["claim_key"]})
+        self.submit(tid, claim, self.commit())
+        # Completes end-to-end via claude_code_reviewer + claude with ZERO Codex calls!
+        self.tick("CLAUDE_SENT")
+        self.terminal.respond()
+        self.tick("DRIFT_SENT")
+        self.terminal.respond()
+        self.tick("VERIFIED")
+        self.assertEqual(self.task(tid)["state"], "DONE")
+        for w in self.terminal.wires:
+            self.assertNotEqual(w[2], "codex")
+
+        # Operator verify_task_on_head verifies an existing task on clean checkout HEAD!
+        t_head = self.new("Verify existing commit on HEAD")
+        v_res = dash.handle_spine_action({"action": "verify_task", "task_id": t_head})
+        t_after = [t for t in v_res["tasks"] if t["task_id"] == t_head][0]
+        self.assertEqual(t_after["state"], "DONE")
+
         ctrl = dash.handle_pulse_action({"action": "toggle_arm"})["controls"]
-        self.assertFalse(ctrl["armed"] or ctrl["coding_only"])
+        self.assertFalse(ctrl["armed"])
         self.tick("disarmed_paused_or_busy")
         with self.assertRaises(ValueError):
-            self.svc.pulse.update_controls(dict(coding_only=True, armed=True))
-        with self.assertRaises(ValueError):
             self.svc.pulse.update_controls(dict(armed="false"))
-        self.assertFalse(self.terminal.wires)
 
     def test_fresh_roles_never_substitute_generic_tabs(self):
         ctrl = self.svc.pulse.get_controls()

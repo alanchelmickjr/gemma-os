@@ -666,7 +666,7 @@ class ProjectJobSpine:
             acceptance_check = scrub_potential_secrets((acceptance_check or "").strip()) or None
             evidence = self.steward.task_evidence(
                 eff_proj, clean_title, description, acceptance_check, source_ref, confirmed=operator)
-            if who == "FRONTIER_SUBAGENT" and (not operator or prio == "P0_CRITICAL") and not (decision_question or "").strip():
+            if who == "FRONTIER_SUBAGENT" and not operator and not (decision_question or "").strip():
                 decision_question = DEFAULT_DECISION
             if st in ("DONE", "VERIFYING", "IN_PROGRESS"):
                 raise GateViolationError("Start with a proposal or a ready task, then claim it")
@@ -811,11 +811,10 @@ class ProjectJobSpine:
                             or new_proj != cur["project_id"] or new_parent != cur["parent_task_id"]
                             or deps_clean != json.loads(cur["depends_on_json"])
                             or new_who != cur["assignee"] or source_ref is not None)
-            if (new_who == "FRONTIER_SUBAGENT" and not new_question and
-                    (brief_changed and not operator or new_prio == "P0_CRITICAL" and not was_done)):
+            if new_who == "FRONTIER_SUBAGENT" and not new_question and brief_changed and not operator:
                 new_question = DEFAULT_DECISION
             if not operator and cur["decision_question"] and new_question != cur["decision_question"]:
-                raise GateViolationError("An open Codex decision can only be replaced by the operator")
+                raise GateViolationError("An open architectural decision can only be replaced by the operator")
             spec_changed = brief_changed or new_question != cur["decision_question"]
             has_order = db.execute("SELECT 1 FROM work_orders WHERE task_id=? AND cancelled_at IS NULL AND status!='APPROVED'", (tid,)).fetchone()
             if not operator and (reopening_from_done or
@@ -1260,10 +1259,10 @@ class ProjectJobSpine:
             if task["decision_question"]:
                 decision = db.execute(
                     "SELECT reply FROM pm_calls WHERE task_id=? AND generation=? AND stage='DECIDE' "
-                    "AND target='codex' AND state='APPROVE' AND revision=?",
+                    "AND target IN ('codex','claude') AND state='APPROVE' AND revision=?",
                     (tid, task["generation"], base)).fetchone()
                 if not decision:
-                    raise GateViolationError("Pending Codex decision for this revision")
+                    raise GateViolationError("Pending decision for this revision")
             if db.execute("SELECT 1 FROM work_orders WHERE repo_path=? AND cancelled_at IS NULL AND status!='APPROVED'", (repo_path,)).fetchone():
                 raise GateViolationError("This repository already has an open work order")
             clean_allowed = [str(p).strip() for p in (allowed_paths if allowed_paths is not None
@@ -1447,7 +1446,7 @@ class ProjectJobSpine:
             }
             if isinstance(extra_context, dict):
                 ctx_snap.update(extra_context)
-            ctx_snap["review_stages"] = agent_pen.REVIEW_STAGES
+            ctx_snap["review_stages"] = agent_pen.active_review_stages(self._load_pulse_controls_dict())
             ctx_json = json.dumps(ctx_snap, sort_keys=True)
 
             self.graph._conn.execute(
@@ -1818,11 +1817,11 @@ class ProjectJobSpine:
                     "AND revision=? AND generation=? AND state='APPROVE'",
                     (wo["task_id"], wo["work_order_id"], reviewed_attempt_id, wo["commit_sha"],
                      t_cur["generation"])).fetchall()
-                required = agent_pen.REVIEW_STAGES
+                required = agent_pen.active_review_stages(self._load_pulse_controls_dict())
                 identities = set()
                 for stage in required:
-                    expected = agent_pen.REQUIRED_AGENT[agent_pen.PM_SKILLS[stage]]
-                    matching = [a for a in approvals if a["stage"] == stage and a["target"] == expected]
+                    allowed_targets = agent_pen.ALLOWED_AGENTS[agent_pen.PM_SKILLS[stage]]
+                    matching = [a for a in approvals if a["stage"] == stage and a["target"] in allowed_targets]
                     if len(matching) != 1 or not matching[0]["pane"]:
                         raise GateViolationError(f"Pending independent {stage} review of this commit")
                     identities.add(matching[0]["terminal_id"] or matching[0]["pane"])
@@ -1976,6 +1975,111 @@ class ProjectJobSpine:
             "work_order": updated_wo,
             "task": task_dict,
         }
+
+    def _load_pulse_controls_dict(self) -> Dict[str, Any]:
+        cpath = os.path.join(self.cfg.data_dir, "pulse_control.json")
+        if os.path.isfile(cpath):
+            try:
+                with open(cpath, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    return loaded
+            except (OSError, ValueError):
+                pass
+        return {}
+
+    def verify_task_on_head(self, task_id: str, *, actor: str = "OPERATOR") -> Dict[str, Any]:
+        """Operator-triggered clean-checkout Bubblewrap acceptance verification on current main HEAD."""
+        tid = (task_id or "").strip().upper()
+        if not tid:
+            raise ValueError("task_id is required")
+        db = self.graph._conn
+        with self._immediate_tx():
+            row = db.execute("SELECT * FROM job_tasks WHERE task_id=?", (tid,)).fetchone()
+            if row is None:
+                raise KeyError(f"Task '{tid}' not found")
+            if db.execute("SELECT 1 FROM job_tasks WHERE parent_task_id=? AND state!='DONE'", (tid,)).fetchone():
+                raise GateViolationError(f"{tid} has open children")
+            if self._unfinished_prerequisites_locked(json.loads(row["depends_on_json"] or "[]")):
+                raise GateViolationError(f"{tid} has unfinished prerequisites")
+            if db.execute(
+                "SELECT 1 FROM work_orders WHERE task_id=? AND cancelled_at IS NULL AND status!='APPROVED'",
+                (tid,),
+            ).fetchone():
+                raise GateViolationError(f"{tid} has an open unapproved work order; review or cancel it first")
+            if not (row["acceptance_check"] or "").strip():
+                raise GateViolationError(f"{tid} has no acceptance_check configured")
+            if not row["evidence_json"]:
+                ev = self.steward.task_evidence(
+                    row["project_id"], row["title"], row["description"], row["acceptance_check"], None, confirmed=True
+                )
+                if ev:
+                    db.execute("UPDATE job_tasks SET evidence_json=? WHERE task_id=?", (json.dumps(ev), tid))
+                    row = db.execute("SELECT * FROM job_tasks WHERE task_id=?", (tid,)).fetchone()
+            project = db.execute("SELECT * FROM projects WHERE project_id=?", (row["project_id"],)).fetchone()
+            if not project or project["status"] != "ACTIVE":
+                raise GateViolationError("An active registered project is required")
+            repo = self._assert_safe_repo_path(project["repo_path"])
+            sha = repository_head(repo)
+            gen = row["generation"]
+            check_cmd = str(row["acceptance_check"])
+
+        code, output = run_check(self.cfg, repo, sha, check_cmd)
+
+        with self._immediate_tx():
+            cur = db.execute("SELECT * FROM job_tasks WHERE task_id=?", (tid,)).fetchone()
+            if cur is None or cur["generation"] != gen or repository_head(repo) != sha:
+                raise GateViolationError(f"{tid} or repository HEAD changed during verification")
+            now = time.time()
+            aid = "att_" + uuid.uuid4().hex[:12]
+            ok = code == 0
+            db.execute(
+                "INSERT INTO task_attempts(attempt_id,task_id,owner,lease_token,lease_expires_epoch,status,"
+                "context_snapshot_json,artifact_sha,verification_cmd,verification_exit_code,verification_output,"
+                "created_at_epoch,updated_at_epoch) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    aid,
+                    tid,
+                    scrub_potential_secrets(actor)[:40],
+                    uuid.uuid4().hex,
+                    now,
+                    "VERIFIED" if ok else "FAILED",
+                    json.dumps({"verified_on_head": sha}),
+                    sha,
+                    check_cmd,
+                    code,
+                    output,
+                    now,
+                    now,
+                ),
+            )
+            if ok:
+                comp_ts = cur["completed_at_epoch"] or now
+                db.execute(
+                    "UPDATE job_tasks SET state='DONE',active_attempt_id=?,last_artifact=?,lease_owner=NULL,"
+                    "lease_token=NULL,lease_expires_epoch=0.0,dependency_hold=0,updated_at_epoch=?,"
+                    "completed_at_epoch=? WHERE task_id=?",
+                    (aid, sha, now, comp_ts, tid),
+                )
+                self._finish_runs(tid, True, now)
+                self._auto_unblock_dependents_locked(tid, now)
+            db.execute(
+                "INSERT INTO job_runs(run_id,task_id,actor,status,summary,artifact_or_commit,started_at_epoch,finished_at_epoch) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    f"run_{uuid.uuid4().hex[:10]}",
+                    tid,
+                    scrub_potential_secrets(actor)[:40],
+                    "SUCCEEDED" if ok else "FAILED",
+                    f"Clean-checkout bwrap verification rc={code} on {sha[:8]}",
+                    sha,
+                    now,
+                    now,
+                ),
+            )
+            task_dict = self._fetch_enriched_task_locked(tid)
+        append_work_order_log(self.cfg, f"{actor} verified {tid} on HEAD {sha[:8]} (rc={code})")
+        return {"ok": ok, "exit_code": code, "output": output, "attempt_id": aid, "commit_sha": sha, "task": task_dict}
 
     def complete_epic(self, tid):
         """Roll up only verified children, then run the epic's own acceptance check."""

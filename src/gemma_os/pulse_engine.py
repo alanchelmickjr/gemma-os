@@ -145,7 +145,6 @@ _EXECUTIVE_EVAL_SYSTEM_PROMPT = (
 _DEFAULT_PULSE_CONTROLS: Dict[str, Any] = {
     "schema_version": 2,
     "armed": False,
-    "coding_only": False,
     "paused": False,
     "agy_enabled": True,
     "codex_enabled": True,
@@ -307,6 +306,7 @@ class AutonomousPulseEngine:
                     loaded = json.load(fh)
                 if isinstance(loaded, dict):
                     migrated = HerdrOrchestrationBridge.normalize_target_permissions(loaded)
+                    migrated.pop("coding_only", None)
                     ctrl.update(migrated)
                     ctrl["app_o_matic_enabled"] = bool(ctrl.get("codex_enabled", True))
             except (OSError, ValueError):
@@ -333,16 +333,10 @@ class AutonomousPulseEngine:
             if "app_o_matic_enabled" in updates and "codex_enabled" not in updates:
                 updates = dict(updates)
                 updates["codex_enabled"] = bool(updates["app_o_matic_enabled"])
-            for key in ("armed", "coding_only", "paused"):
+            for key in ("armed", "paused"):
                 if key in updates and type(updates[key]) is not bool:
                     raise ValueError(f"{key} must be a boolean")
-            if updates.get("armed") and updates.get("coding_only"):
-                raise ValueError("Choose full Pulse or coding only")
-            if "armed" in updates:
-                ctrl["coding_only"] = False
-            if updates.get("coding_only"):
-                ctrl["armed"] = False
-            for b_key in ("armed", "coding_only", "paused", "agy_enabled", "codex_enabled", "claude_enabled"):
+            for b_key in ("armed", "paused", "agy_enabled", "codex_enabled", "claude_enabled"):
                 if b_key in updates and updates[b_key] is not None:
                     ctrl[b_key] = bool(updates[b_key])
             ctrl["app_o_matic_enabled"] = bool(ctrl.get("codex_enabled", True))
@@ -999,7 +993,7 @@ class AutonomousPulseEngine:
     def poll_mail_via_codex(self, *, force: bool = False) -> Dict[str, Any]:
         """Poll unread items through the operator-assigned communication agent."""
         ctrl = self.get_controls()
-        if not force and (not ctrl["armed"] or ctrl["paused"] or ctrl["coding_only"]):
+        if not force and (not ctrl["armed"] or ctrl["paused"]):
             return {"ok": True, "polled": False, "reason": "disarmed_or_codex_disabled"}
         if self._is_unmocked_nonprod_herdr():
             return {"ok": True, "polled": False, "reason": "isolated_test_env"}
@@ -1342,7 +1336,7 @@ class AutonomousPulseEngine:
         if should_abort is not None and should_abort():
             return {"ok": True, "fired": False, "aborted": True}
         ctrl = self.get_controls()
-        if not force_mail and (not ctrl["armed"] or ctrl["coding_only"] or ctrl["paused"]):
+        if not force_mail and (not ctrl["armed"] or ctrl["paused"]):
             return {"ok": True, "fired": False, "reason": "disarmed_or_paused"}
         if force_mail:
             return self.fire_recurring_loop("LOOP-MAIL-HOURLY", force=True, should_abort=should_abort)
@@ -1413,7 +1407,7 @@ class AutonomousPulseEngine:
 
     def get_status(self) -> Dict[str, Any]:
         ctrl = self.get_controls()
-        rust_state: Dict[str, Any] = {"phase": "STARTING" if ctrl["armed"] or ctrl["coding_only"] else "DISARMED", "pid": None}
+        rust_state: Dict[str, Any] = {"phase": "STARTING" if ctrl["armed"] else "DISARMED", "pid": None}
         if os.path.isfile(self.state_path):
             try:
                 with open(self.state_path, "r", encoding="utf-8") as sfh:

@@ -90,7 +90,6 @@ impl PulseConfig {
 #[derive(Clone, Debug)]
 pub struct PulseControl {
     pub armed: bool,
-    pub coding_only: bool,
     pub paused: bool,
     pub agy_enabled: bool,
     pub codex_enabled: bool,
@@ -106,7 +105,6 @@ pub struct PulseControl {
 impl Default for PulseControl {
     fn default() -> Self {
         Self {
-            coding_only: false,
             armed: false, // Hard operator-safety invariant: ALWAYS boots DISARMED!
             paused: false,
             agy_enabled: true,
@@ -207,10 +205,6 @@ pub fn load_or_init_control(path: &Path) -> PulseControl {
         if let Some(v) = extract_json_bool(&raw, "armed") {
             ctrl.armed = v;
         }
-        ctrl.coding_only = extract_json_bool(&raw, "coding_only").unwrap_or(false);
-        if ctrl.coding_only {
-            ctrl.armed = false;
-        }
         if let Some(v) = extract_json_bool(&raw, "paused") {
             ctrl.paused = v;
         }
@@ -250,7 +244,6 @@ pub fn load_or_init_control(path: &Path) -> PulseControl {
             "  \"agy_enabled\": true,\n",
             "  \"allowed_tab_labels\": [\"agy\", \"codex\", \"claude\"],\n",
             "  \"armed\": false,\n",
-            "  \"coding_only\": false,\n",
             "  \"claude_enabled\": true,\n",
             "  \"codex_enabled\": true,\n",
             "  \"mail_mode\": \"DRAFT_OUTBOX\",\n",
@@ -472,7 +465,6 @@ fn write_pulse_state(
             "{{\n",
             "  \"agy_enabled\": {},\n",
             "  \"armed\": {},\n",
-            "  \"coding_only\": {},\n",
             "  \"claude_enabled\": {},\n",
             "  \"codex_enabled\": {},\n",
             "  \"engine\": \"gemma-pulse-rust-0.2.0\",\n",
@@ -494,7 +486,6 @@ fn write_pulse_state(
         ),
         ctrl.agy_enabled,
         ctrl.armed,
-        ctrl.coding_only,
         ctrl.claude_enabled,
         ctrl.codex_enabled,
         counters.inbox_ingested,
@@ -531,7 +522,7 @@ fn run_reactor_tick(
     let inbox_files = has_unprocessed_inbox_files(&cfg.inbox_dir);
 
     // 1. Hard Operator Gate: NEVER run autonomous loops when DISARMED or PAUSED!
-    if !ctrl.armed && !ctrl.coding_only {
+    if !ctrl.armed {
         if counters.last_event.is_empty() {
             counters.last_event = "Booted DISARMED (awaiting operator ARM in Command Deck)".to_string();
         }
@@ -551,13 +542,11 @@ fn run_reactor_tick(
         return;
     }
 
-    let coding_only = ctrl.coding_only;
     let make_preempt_check = || {
         let cfg_cl = cfg.clone();
         move || -> Option<&'static str> {
             let live_ctrl = load_or_init_control(&cfg_cl.control_path);
-            if live_ctrl.paused || live_ctrl.coding_only != coding_only
-                || (!live_ctrl.armed && !live_ctrl.coding_only) {
+            if !live_ctrl.armed || live_ctrl.paused {
                 return Some("operator_disarmed_or_paused");
             }
             is_p0_operator_preempting(&cfg_cl, &live_ctrl, now_epoch_sec())
@@ -602,10 +591,6 @@ fn run_reactor_tick(
                 counters.last_event = "PM held. Check assignments and task state".to_string();
             }
         }
-    }
-    if coding_only {
-        write_pulse_state(cfg, "CODING_ONLY", &ctrl, counters, inbox_files);
-        return;
     }
 
     // 3. Ingest any newly dropped resume / email files in data/intake/inbox/ (<50 ms)
@@ -802,8 +787,8 @@ mod tests {
     }
 
     #[test]
-    fn coding_only_skips_intake_and_mail_and_respects_pause() {
-        let root = temp_ssd_dir("coding");
+    fn armed_runs_pm_pacer_before_triage_and_respects_pause() {
+        let root = temp_ssd_dir("armed_pm");
         let sock = root.join("s.sock");
         let dir = fs::File::open(&root).unwrap();
         let listener = UnixListener::bind(format!("/proc/self/fd/{}/s.sock", dir.as_raw_fd())).unwrap();
@@ -811,17 +796,16 @@ mod tests {
                         "--socket".into(), sock.display().to_string()];
         let (cfg, _) = PulseConfig::from_env_and_args(&args);
         fs::create_dir_all(&cfg.inbox_dir).unwrap();
-        fs::write(cfg.inbox_dir.join("mail.txt"), "pending").unwrap();
         let srv = thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
             let mut requests = Vec::new();
             let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(1) {
+            while start.elapsed() < Duration::from_millis(600) {
                 if let Ok((mut conn, _)) = listener.accept() {
                     let mut req = String::new();
                     BufReader::new(&mut conn).read_line(&mut req).unwrap();
                     requests.push(extract_json_str(&req, "method").unwrap());
-                    let _ = conn.write_all(b"{\"paced\":true,\"action\":\"IDLE\"}\n");
+                    let _ = conn.write_all(b"{\"paced\":true,\"action\":\"IDLE\",\"processed\":false,\"fired\":false}\n");
                 }
                 thread::sleep(Duration::from_millis(4));
             }
@@ -829,19 +813,17 @@ mod tests {
         });
         let mut counters = TelemetryCounters::default();
         let (mut mail, mut pace, mut seq) = (None, None, 0);
-        fs::write(&cfg.control_path, r#"{"coding_only":true,"paused":true}"#).unwrap();
+        fs::write(&cfg.control_path, r#"{"armed":true,"paused":true}"#).unwrap();
         run_reactor_tick(&cfg, &mut counters, &mut mail, &mut pace, &mut seq);
         assert_eq!(counters.open_loop_paces, 0);
-        fs::write(&cfg.control_path, r#"{"armed":false,"coding_only":true,"poll_mail_requested_seq":3}"#).unwrap();
-        for _ in 0..2 {
-            run_reactor_tick(&cfg, &mut counters, &mut mail, &mut pace, &mut seq);
-        }
-        assert_eq!(srv.join().unwrap(), vec!["pulse_pace_open_loops"]);
+        fs::write(&cfg.control_path, r#"{"armed":true,"paused":false}"#).unwrap();
+        run_reactor_tick(&cfg, &mut counters, &mut mail, &mut pace, &mut seq);
+        let seen = srv.join().unwrap();
+        assert_eq!(seen.first().map(|s| s.as_str()), Some("pulse_pace_open_loops"));
         assert_eq!(counters.open_loop_paces, 1);
-        assert_eq!(seq, 0);
         let state = fs::read_to_string(cfg.state_path).unwrap();
-        assert_eq!(extract_json_str(&state,"phase").as_deref(), Some("CODING_ONLY"));
-        assert_eq!(extract_json_bool(&state,"coding_only"), Some(true));
+        assert_eq!(extract_json_str(&state, "phase").as_deref(), Some("IDLE_WATCHING"));
+        assert_eq!(extract_json_bool(&state, "armed"), Some(true));
         fs::remove_dir_all(root).unwrap();
     }
 

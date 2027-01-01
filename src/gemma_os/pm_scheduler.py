@@ -46,7 +46,7 @@ class ProjectScheduler:
 
     def _enabled(self, abort, agent=None):
         ctrl = self.pulse.get_controls()
-        return ((ctrl["armed"] or ctrl.get("coding_only")) and not ctrl["paused"] and not (abort and abort())
+        return (ctrl["armed"] and not ctrl["paused"] and not (abort and abort())
                 and ctrl.get("operator_active_until_epoch", 0) <= time.time()
                 and (not agent or ctrl.get(agent + "_enabled", False)))
 
@@ -186,7 +186,9 @@ class ProjectScheduler:
 
     def _advance_call(self, task, order, stage, repo, revision, abort):
         skill = agent_pen.PM_SKILLS[stage]
-        target = agent_pen.REQUIRED_AGENT[skill]
+        ctrl_now = self.pulse.get_controls()
+        entry = agent_pen.assignments(ctrl_now).get(skill)
+        target = (entry.get("agent") if isinstance(entry, dict) else None) or agent_pen.DEFAULT_AGENT[skill]
         call = self._prepare(task, order, stage, target, repo, revision)
         cid, state = call["call_id"], call["state"]
         if state in ("MANUAL", "CLAIMED"):
@@ -295,7 +297,7 @@ class ProjectScheduler:
         if task["state"] == "VERIFYING":
             if order.get("status") != "SUBMITTED" or head != order["commit_sha"]:
                 raise GateViolationError("Submission needs reconciliation with main")
-            stages = agent_pen.REVIEW_STAGES
+            stages = list(agent_pen.active_review_stages(self.pulse.get_controls()))
         else:
             if not order:
                 with self.spine.graph._lock:

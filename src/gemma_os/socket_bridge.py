@@ -89,7 +89,7 @@ class GemmaOSService:
         if caller != "GEMMA-PULSE":
             return True
         ctrl = self.pulse.get_controls()
-        if not ctrl["armed"] or ctrl["paused"] or ctrl["coding_only"]:
+        if not ctrl["armed"] or ctrl["paused"]:
             return False
         if target.startswith("skill:"):
             try:
@@ -877,6 +877,8 @@ class GemmaOSService:
         if method == "dashboard_reconcile":
             if p["action"] == "manual_brief":
                 return self.pulse.scheduler.manual_brief(p["task_id"], p["work_order_id"])
+            if p["action"] == "verify_task":
+                return self.coordinator.spine.verify_task_on_head(p["task_id"], actor="OPERATOR")
             return self.coordinator.spine.reconcile_dispatch(
                 p["task_id"], p["action"], call_id=p.get("call_id"), work_order_id=p.get("work_order_id"))
 
